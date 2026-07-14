@@ -492,41 +492,50 @@ func TestSpec_DynamicResolution_VersionCommentConsistency(t *testing.T) {
 	latestPin, ok := actionpins.GetLatestActionPinByRepo(known)
 	require.True(t, ok, "prerequisite: known repo must be in embedded data")
 
-	t.Run("shows resolved version and source version when SHA matches embedded pin", func(t *testing.T) {
-		// Simulate dynamic resolution returning the same SHA as the embedded pin,
-		// but requested with a shorter version tag (e.g. "v4" instead of "v4.1.2").
-		sourceVersion := "v4"
-		ctx := &actionpins.PinContext{
-			Resolver: &testSHAResolver{sha: latestPin.SHA},
-			Warnings: make(map[string]bool),
-		}
-		result, err := actionpins.ResolveActionPin(known, sourceVersion, ctx)
-		require.NoError(t, err)
-		assert.Contains(t, result, latestPin.SHA, "result should contain the resolved SHA")
-		assert.Contains(t, result, latestPin.Version, "result should contain the resolved version")
-		assert.Contains(t, result, sourceVersion, "result should contain the source version")
-	})
+	unknownSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-	t.Run("shows only source version when SHA is not in embedded pins", func(t *testing.T) {
-		unknownSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		sourceVersion := "v4"
-		ctx := &actionpins.PinContext{
-			Resolver: &testSHAResolver{sha: unknownSHA},
-			Warnings: make(map[string]bool),
-		}
-		result, err := actionpins.ResolveActionPin(known, sourceVersion, ctx)
-		require.NoError(t, err)
-		assert.Contains(t, result, unknownSHA, "result should contain the resolved SHA")
-		assert.Contains(t, result, sourceVersion, "result should contain the source version")
-	})
+	tests := []struct {
+		name          string
+		resolver      actionpins.SHAResolver
+		sourceVersion string
+		wantContains  []string
+	}{
+		{
+			name: "shows resolved version and source version when SHA matches embedded pin",
+			// Simulate dynamic resolution returning the same SHA as the embedded pin,
+			// but requested with a shorter version tag (e.g. "v4" instead of "v4.1.2").
+			resolver:      &testSHAResolver{sha: latestPin.SHA},
+			sourceVersion: "v4",
+			wantContains:  []string{latestPin.SHA, latestPin.Version, "v4"},
+		},
+		{
+			name:          "shows only source version when SHA is not in embedded pins",
+			resolver:      &testSHAResolver{sha: unknownSHA},
+			sourceVersion: "v4",
+			wantContains:  []string{unknownSHA, "v4"},
+		},
+		{
+			// Resolver is not called for SHA inputs; only version comment content matters.
+			name:          "skips version comment when version is already a SHA",
+			resolver:      nil,
+			sourceVersion: latestPin.SHA,
+			wantContains:  []string{latestPin.SHA},
+		},
+	}
 
-	t.Run("skips version comment when version is already a SHA", func(t *testing.T) {
-		ctx := &actionpins.PinContext{Warnings: make(map[string]bool)}
-		result, err := actionpins.ResolveActionPin(known, latestPin.SHA, ctx)
-		require.NoError(t, err)
-		assert.Contains(t, result, latestPin.SHA, "result should contain the SHA")
-		// Resolver is not called for SHA inputs; only version comment content matters
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := &actionpins.PinContext{
+				Resolver: tt.resolver,
+				Warnings: make(map[string]bool),
+			}
+			result, err := actionpins.ResolveActionPin(known, tt.sourceVersion, ctx)
+			require.NoError(t, err)
+			for _, want := range tt.wantContains {
+				assert.Contains(t, result, want, "result should contain %q", want)
+			}
+		})
+	}
 }
 
 // TestSpec_PublicAPI_GetContainerPin validates the documented GetContainerPin function.
@@ -772,6 +781,23 @@ func TestSpec_PublicAPI_ResolveActionPin_AppliesMapping(t *testing.T) {
 		assert.Equal(t, baseline, result, "invalid mapping should leave resolution behavior unchanged")
 		assert.NotContains(t, ctx.Warnings, "map:actions/checkout@v4", "invalid mappings should not record mapping notifications")
 	})
+
+	t.Run("resolver receives mapped repo and version", func(t *testing.T) {
+		resolver := &testSHAResolver{sha: testResolvedSHA}
+		ctx := &actionpins.PinContext{
+			Resolver: resolver,
+			Warnings: make(map[string]bool),
+			Mappings: map[string]string{
+				"acme-corp/checkout@v1": "actions/checkout@v4",
+			},
+		}
+		_, err := actionpins.ResolveActionPin("acme-corp/checkout", "v1", ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "actions/checkout", resolver.capturedRepo,
+			"resolver should receive the mapped repo, not the original")
+		assert.Equal(t, "v4", resolver.capturedRef,
+			"resolver should receive the mapped version, not the original")
+	})
 }
 
 // TestSpec_PublicAPI_ResolveActionPin_MappingTargetUnknown validates that mapping to a repo
@@ -789,4 +815,55 @@ func TestSpec_PublicAPI_ResolveActionPin_MappingTargetUnknown(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, result, "mapping to unknown repo should produce unresolved empty result")
 	})
+}
+
+// TestSpec_PublicAPI_RecordResolutionFailure_NotCalledOnSuccess validates that
+// PinContext.RecordResolutionFailure is NOT invoked when pin resolution succeeds.
+// Spec: "RecordResolutionFailure is called only for unresolved pins."
+func TestSpec_PublicAPI_RecordResolutionFailure_NotCalledOnSuccess(t *testing.T) {
+	called := false
+	ctx := &actionpins.PinContext{
+		Warnings: make(map[string]bool),
+		RecordResolutionFailure: func(f actionpins.ResolutionFailure) {
+			called = true
+		},
+	}
+
+	latestPin, ok := actionpins.GetLatestActionPinByRepo("actions/checkout")
+	require.True(t, ok, "prerequisite: embedded pins for actions/checkout must exist")
+
+	result, err := actionpins.ResolveActionPin("actions/checkout", latestPin.Version, ctx)
+	require.NoError(t, err, "successful resolution should not return an error")
+	require.NotEmpty(t, result, "successful resolution should return a non-empty pinned reference")
+	assert.False(t, called, "RecordResolutionFailure must not be called when resolution succeeds")
+}
+
+// TestSpec_PublicAPI_ResolveActionPin_NilWarningsAutoInitialised validates that
+// ResolveActionPin does not panic when PinContext.Warnings is nil; the field is
+// auto-initialised internally before any write.
+func TestSpec_PublicAPI_ResolveActionPin_NilWarningsAutoInitialised(t *testing.T) {
+	// An unresolved pin triggers the warning-dedup path, which calls initWarnings.
+	ctx := &actionpins.PinContext{
+		// Warnings intentionally left nil to verify auto-initialisation.
+	}
+	require.NotPanics(t, func() {
+		_, err := actionpins.ResolveActionPin("does-not-exist/unknown-action-xyzzy", "v1", ctx)
+		require.NoError(t, err, "nil Warnings should not cause an error")
+	}, "ResolveActionPin should not panic when PinContext.Warnings is nil")
+	assert.NotNil(t, ctx.Warnings, "Warnings should be initialised after ResolveActionPin returns")
+}
+
+// TestSpec_PublicAPI_ResolveActionPin_EmptyVersion validates the behavior of ResolveActionPin
+// when an empty version string is provided: it should not panic and should return an empty
+// result without error (no pin can be matched).
+func TestSpec_PublicAPI_ResolveActionPin_EmptyVersion(t *testing.T) {
+	ctx := &actionpins.PinContext{
+		StrictMode: true,
+		Warnings:   make(map[string]bool),
+	}
+	require.NotPanics(t, func() {
+		result, err := actionpins.ResolveActionPin("actions/checkout", "", ctx)
+		require.NoError(t, err, "empty version should not return an error")
+		assert.Empty(t, result, "empty version should return an empty pinned reference")
+	}, "ResolveActionPin should not panic when version is empty")
 }
