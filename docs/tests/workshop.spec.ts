@@ -483,13 +483,13 @@ test.describe('Workshop Astro rendering contract', () => {
 
 async function getFlowStepKeys(page: Page, journeyId: string, scenarioId: string): Promise<string[]> {
 	// Clear any stale session state so only the hash URL drives the flow.
-	await page.goto('/gh-aw/workshop/');
+	await page.goto(WORKSHOP_URL);
 	await page.waitForLoadState('networkidle');
 	await page.evaluate(() => sessionStorage.clear());
 
 	// Hash URL encodes journey + scenario + a known first step so the tutorial
 	// screen is rendered immediately without additional clicks.
-	await page.goto(`/gh-aw/workshop/#j=${journeyId}&s=${scenarioId}&t=00-welcome`);
+	await page.goto(`${WORKSHOP_URL}#j=${journeyId}&s=${scenarioId}&t=00-welcome`);
 	await page.waitForLoadState('networkidle');
 	await expect(page.locator('[data-workshop-tutorial]')).toBeVisible();
 
