@@ -58,7 +58,6 @@ steps:
           }
         }' > "$results/summary.json"
       fi
-post-steps:
   - name: Enforce critical vulnerability and license gates
     if: always()
     env:
