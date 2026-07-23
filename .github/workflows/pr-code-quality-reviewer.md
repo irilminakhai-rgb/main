@@ -130,27 +130,32 @@ You may use compact pseudo-language/encoding during private reasoning (examples:
 
 ### Step 4: Write Review Comments
 
-For each significant issue, create a `create-pull-request-review-comment` with:
-- **File path and line number** of the issue
+For each significant issue, call `create-pull-request-review-comment` (safe output) with:
+- `path` — repository-relative file path
+- `line` — line number in the diff (use `start_line` when the replacement spans multiple lines)
+- `body` — review comment body
+
+Body format:
 - **Immediately visible text**: one brief sentence stating the issue and its impact
-- **`<details>` block**: detailed explanation, code snippet fix, and rationale — collapsed by default
+- **GitHub suggestion** (preferred when the fix maps to the commented lines): use a ` ```suggestion ` block so the author can apply it with one click
+- **`<details>` block** (when the fix requires broader structural changes): collapsed explanation and rationale
 
-Example:
-```markdown
-**Potential nil dereference**: `user.Profile` is accessed without a nil check and will panic if the user has no profile.
-
-<details>
-<summary>💡 Suggested fix</summary>
-
-```go
-if user.Profile == nil {
-    return ErrNoProfile
+Example with suggestion (preferred):
+```json
+{
+  "path": "pkg/user/user.go",
+  "line": 42,
+  "body": "**Potential nil dereference**: `user.Profile` is accessed without a nil check and will panic if the user has no profile.\n\n```suggestion\nif user.Profile == nil {\n    return ErrNoProfile\n}\nprofile := user.Profile\n```\n\nCallers that pass users without profiles will hit this panic silently."
 }
 ```
 
-Callers that pass users without profiles (e.g., in tests) will hit this panic silently.
-
-</details>
+Example without suggestion (use when the fix requires broader changes):
+```json
+{
+  "path": "pkg/user/user.go",
+  "line": 42,
+  "body": "**Potential nil dereference**: `user.Profile` is accessed without a nil check and will panic if the user has no profile.\n\n<details>\n<summary>💡 Suggested fix</summary>\n\nValidate `user.Profile` before accessing it; the exact change depends on the caller contract.\n\nCallers that pass users without profiles will hit this panic silently.\n\n</details>"
+}
 ```
 
 **Prioritization** (use your 10-comment budget aggressively):
