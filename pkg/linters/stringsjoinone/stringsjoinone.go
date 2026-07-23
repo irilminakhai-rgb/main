@@ -85,7 +85,7 @@ func analyzeJoinOne(pass *analysis.Pass, n ast.Node, generatedFiles filecheck.Ge
 	pass.Report(analysis.Diagnostic{
 		Pos:     call.Pos(),
 		End:     call.End(),
-		Message: fmt.Sprintf("strings.Join called with a single-element slice; use %s directly", replacementText),
+		Message: fmt.Sprintf("strings.Join called with a single-element slice; use %s directly", elemText),
 		SuggestedFixes: []analysis.SuggestedFix{{
 			Message: "Replace strings.Join call with " + replacementText,
 			TextEdits: []analysis.TextEdit{{
@@ -138,7 +138,8 @@ func matchSingleElementStringSlice(pass *analysis.Pass, expr ast.Expr) (elem ast
 
 func formatReplacementText(elem ast.Expr, elemText string) string {
 	switch elem.(type) {
-	case *ast.Ident, *ast.BasicLit, *ast.ParenExpr, *ast.SelectorExpr, *ast.IndexExpr, *ast.CallExpr:
+	case *ast.Ident, *ast.BasicLit, *ast.ParenExpr, *ast.SelectorExpr,
+		*ast.IndexExpr, *ast.CallExpr, *ast.SliceExpr, *ast.TypeAssertExpr:
 		return elemText
 	default:
 		return "(" + elemText + ")"

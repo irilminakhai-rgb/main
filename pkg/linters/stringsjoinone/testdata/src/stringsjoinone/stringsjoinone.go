@@ -28,6 +28,11 @@ func joinOneSliced(a, b string) string {
 	return strings.Join([]string{a + b}, "")[1:] // want `strings\.Join called with a single-element slice`
 }
 
+// flagged: slice-expression element; fix must not add spurious parens.
+func joinOneSliceElem(s string) string {
+	return strings.Join([]string{s[1:]}, "") // want `strings\.Join called with a single-element slice`
+}
+
 // not flagged: two-element slice literal.
 func joinTwo(a, b string) string {
 	return strings.Join([]string{a, b}, ", ")
