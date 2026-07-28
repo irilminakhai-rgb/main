@@ -19,6 +19,12 @@ import (
 
 var trialRepoLog = logger.New("cli:trial_repository")
 
+// trialRepoInitDelay gives GitHub time to finish initializing a newly created repository.
+const trialRepoInitDelay = 2 * time.Second
+
+// checkoutActionPattern matches actions/checkout step lines with leading indentation
+var checkoutActionPattern = regexp.MustCompile(`^(\s*)(uses: actions/checkout@[^\s]*)(.*)$`)
+
 // ensureTrialRepository creates a host repository if it doesn't exist, or reuses existing one
 // For clone-repo mode, reusing an existing host repository is not allowed
 // If forceDeleteHostRepo is true, deletes the repository if it exists before creating it
@@ -147,7 +153,7 @@ func ensureTrialRepository(repoSlug string, cloneRepoSlug string, forceDeleteHos
 	}
 
 	// Give GitHub a moment to fully initialize the repository
-	time.Sleep(2 * time.Second)
+	time.Sleep(trialRepoInitDelay)
 
 	return nil
 }
@@ -370,7 +376,7 @@ func writeWorkflowToTrialDir(tempDir string, workflowName string, content []byte
 	if err != nil {
 		return nil, fmt.Errorf("invalid workflows directory path: %w", err)
 	}
-	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+	if err := os.MkdirAll(workflowsDir, constants.DirPermPublic); err != nil {
 		return nil, fmt.Errorf("failed to create workflows directory: %w", err)
 	}
 
@@ -392,7 +398,7 @@ func writeWorkflowToTrialDir(tempDir string, workflowName string, content []byte
 	}
 
 	// Write the content to the destination
-	if err := os.WriteFile(destPath, content, 0644); err != nil {
+	if err := os.WriteFile(destPath, content, constants.FilePermPublic); err != nil {
 		return nil, fmt.Errorf("failed to write workflow to destination: %w", err)
 	}
 
@@ -433,11 +439,10 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 		// Also replace any hardcoded checkout actions to use the simulated host repo
 		// Split content into lines to preserve indentation
 		lines := strings.Split(modifiedContent, "\n")
-		checkoutPattern := regexp.MustCompile(`^(\s*)(uses: actions/checkout@[^\s]*)(.*)$`)
 
 		var newLines []string
 		for _, line := range lines {
-			if matches := checkoutPattern.FindStringSubmatch(line); len(matches) >= 3 {
+			if matches := checkoutActionPattern.FindStringSubmatch(line); len(matches) >= 3 {
 				indentation := matches[1]
 				usesLine := matches[2]
 				remainder := matches[3]
@@ -458,7 +463,7 @@ func modifyWorkflowForTrialMode(tempDir, workflowName, logicalRepoSlug string, v
 	}
 
 	// Write the modified content back
-	if err := os.WriteFile(workflowPath, []byte(modifiedContent), 0644); err != nil {
+	if err := os.WriteFile(workflowPath, []byte(modifiedContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write modified workflow: %w", err)
 	}
 

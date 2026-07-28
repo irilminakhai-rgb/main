@@ -1,31 +1,75 @@
 import { describe, it, expect } from "vitest";
+import { spawnSync } from "child_process";
 import { createRequire } from "module";
 import fs from "fs";
 import os from "os";
 import path from "path";
 
 const require = createRequire(import.meta.url);
-const { resolveClaudePromptFileArgs, stripPromptFileArgs, isRateLimitError, isMaxTurnsExit, isNoDeferredMarkerError } = require("./claude_harness.cjs");
+const {
+  resolveClaudePromptFileArgs,
+  stripPromptFileArgs,
+  isRateLimitError,
+  isAuthenticationFailedError,
+  isMaxTurnsExit,
+  isNoDeferredMarkerError,
+  isSignalTerminationExitCode,
+  shouldRetryWithContinue,
+  countPermissionDeniedIssues,
+  hasNumerousPermissionDeniedIssues,
+  extractDeniedCommands,
+  buildMissingToolPermissionIssuePayload,
+} = require("./claude_harness.cjs");
+
+const agentTempDir = "/tmp/gh-aw/agent";
+
+function makeHarnessTempDir(name) {
+  fs.mkdirSync(agentTempDir, { recursive: true });
+  return fs.mkdtempSync(path.join(agentTempDir, name));
+}
+
+function runHarnessWithStub({ stubScript, prompt = "fix the bug", extraArgs = [] }) {
+  const tempDir = makeHarnessTempDir("claude-harness-");
+  const stubPath = path.join(tempDir, "stub.cjs");
+  const promptPath = path.join(tempDir, "prompt.txt");
+  const callsPath = path.join(tempDir, "calls.jsonl");
+  fs.writeFileSync(stubPath, stubScript, "utf8");
+  fs.writeFileSync(promptPath, prompt, "utf8");
+
+  const result = spawnSync(process.execPath, ["claude_harness.cjs", process.execPath, stubPath, "--print", ...extraArgs, "--prompt-file", promptPath], {
+    cwd: path.dirname(require.resolve("./claude_harness.cjs")),
+    env: { ...process.env, CLAUDE_HARNESS_STUB_CALLS: callsPath },
+    encoding: "utf8",
+    timeout: 45000,
+  });
+  const calls = fs
+    .readFileSync(callsPath, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map(line => JSON.parse(line));
+  return { result, calls };
+}
 
 describe("claude_harness.cjs", () => {
   describe("resolveClaudePromptFileArgs", () => {
-    it("replaces --prompt-file with the file's content as the last positional arg", () => {
+    it("replaces --prompt-file with ['--', content] as the last two positional args", () => {
       const promptFile = path.join(os.tmpdir(), `claude-harness-prompt-${Date.now()}.txt`);
       fs.writeFileSync(promptFile, "fix the bug", "utf8");
       try {
         const result = resolveClaudePromptFileArgs(["--print", "--prompt-file", promptFile, "--output-format", "stream-json"]);
-        expect(result).toEqual(["--print", "--output-format", "stream-json", "fix the bug"]);
+        expect(result).toEqual(["--print", "--output-format", "stream-json", "--", "fix the bug"]);
       } finally {
         fs.rmSync(promptFile);
       }
     });
 
-    it("appends prompt content as the last arg when other positional args precede it", () => {
+    it("appends -- and prompt content as the last two args", () => {
       const promptFile = path.join(os.tmpdir(), `claude-harness-prompt-${Date.now()}.txt`);
       fs.writeFileSync(promptFile, "my task", "utf8");
       try {
         const result = resolveClaudePromptFileArgs(["--prompt-file", promptFile]);
-        expect(result).toEqual(["my task"]);
+        expect(result).toEqual(["--", "my task"]);
       } finally {
         fs.rmSync(promptFile);
       }
@@ -53,6 +97,22 @@ describe("claude_harness.cjs", () => {
         expect(() => resolveClaudePromptFileArgs(["--prompt-file", dir])).toThrow(`--prompt-file '${dir}' is not readable`);
       } finally {
         fs.rmdirSync(dir);
+      }
+    });
+
+    it("places -- between --mcp-config and prompt to prevent ENAMETOOLONG (Claude Code 2.x variadic flag)", () => {
+      // Claude Code 2.x treats any non-flag positional argument that follows
+      // --mcp-config as a second config file path. A large prompt without the --
+      // separator would exceed PATH_MAX (~4096 bytes) and fail with ENAMETOOLONG.
+      const promptFile = path.join(os.tmpdir(), `claude-harness-prompt-${Date.now()}.txt`);
+      const longPrompt = "<system>".padEnd(5000, "x");
+      fs.writeFileSync(promptFile, longPrompt, "utf8");
+      try {
+        const result = resolveClaudePromptFileArgs(["--mcp-config", "/tmp/mcp-servers.json", "--prompt-file", promptFile]);
+        // The -- must immediately precede the prompt content, not adjacent to --mcp-config.
+        expect(result).toEqual(["--mcp-config", "/tmp/mcp-servers.json", "--", longPrompt]);
+      } finally {
+        fs.rmSync(promptFile);
       }
     });
   });
@@ -122,6 +182,17 @@ describe("claude_harness.cjs", () => {
     });
   });
 
+  describe("isAuthenticationFailedError", () => {
+    it("returns true for authentication failed with request id", () => {
+      expect(isAuthenticationFailedError("Authentication failed (Request ID: C818:3ED713:19D401B:1C446B7:69D653CA)")).toBe(true);
+    });
+
+    it("returns false for unrelated output", () => {
+      expect(isAuthenticationFailedError("No authentication information found")).toBe(false);
+      expect(isAuthenticationFailedError("rate_limit_error")).toBe(false);
+    });
+  });
+
   describe("isNoDeferredMarkerError", () => {
     it("returns true for the canonical no-deferred-marker error message", () => {
       const output =
@@ -154,6 +225,248 @@ describe("claude_harness.cjs", () => {
 
     it("returns false for a successful result output", () => {
       expect(isNoDeferredMarkerError('{"type":"result","subtype":"success","is_error":false}')).toBe(false);
+    });
+  });
+
+  describe("isSignalTerminationExitCode", () => {
+    it("returns true for SIGKILL/SIGTERM-style exit codes", () => {
+      expect(isSignalTerminationExitCode(137)).toBe(true);
+      expect(isSignalTerminationExitCode(143)).toBe(true);
+    });
+
+    it("returns false for non-signal exit codes", () => {
+      expect(isSignalTerminationExitCode(1)).toBe(false);
+      expect(isSignalTerminationExitCode(2)).toBe(false);
+    });
+  });
+
+  describe("permission-denied classification helpers", () => {
+    it("counts repeated permission-denied signals", () => {
+      const output = "permission denied\nEACCES: permission denied\npermissions denied";
+      expect(countPermissionDeniedIssues(output)).toBe(4);
+    });
+
+    it("detects numerous permission-denied issues at threshold", () => {
+      const output = "permission denied\npermission denied\npermission denied";
+      expect(hasNumerousPermissionDeniedIssues(output)).toBe(true);
+    });
+
+    it("does not classify sparse permission-denied output as numerous", () => {
+      expect(hasNumerousPermissionDeniedIssues("permission denied")).toBe(false);
+    });
+
+    it("builds missing_tool payload for permission issues", () => {
+      const payload = JSON.parse(buildMissingToolPermissionIssuePayload());
+      expect(payload.type).toBe("missing_tool");
+      expect(payload.reason).toContain("missing tool/permission issue");
+      expect(payload.denied_commands).toEqual([]);
+    });
+
+    it("builds missing_tool payload with denied commands", () => {
+      const payload = JSON.parse(buildMissingToolPermissionIssuePayload(["go version", "ls /usr/local/go"]));
+      expect(payload.type).toBe("missing_tool");
+      expect(payload.denied_commands).toEqual(["go version", "ls /usr/local/go"]);
+    });
+  });
+
+  describe("extractDeniedCommands", () => {
+    it("returns empty array for empty output", () => {
+      expect(extractDeniedCommands("")).toEqual([]);
+      expect(extractDeniedCommands(null)).toEqual([]);
+    });
+
+    it("extracts command from line with box-drawing pipe marker (│) before permission denied", () => {
+      const output = ["\u2713 Some successful step", "\u2717 Check if go command works (shell)", "  \u2502 go version 2>&1", "  \u2514 Permission denied and could not request permission from user"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual(["go version 2>&1"]);
+    });
+
+    it("extracts command with plain pipe (|) before permission denied", () => {
+      const output = ["| ls -la", "Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual(["ls -la"]);
+    });
+
+    it("deduplicates repeated denied commands", () => {
+      const output = ["  \u2502 go version", "  Permission denied", "  \u2502 go version", "  Permission denied", "  \u2502 go version", "  Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual(["go version"]);
+    });
+
+    it("extracts multiple distinct denied commands", () => {
+      const output = ["  \u2502 go version 2>&1", "  Permission denied", "  \u2502 ls /usr/local/go/bin/go", "  Permission denied", "  \u2502 which go", "  Permission denied"].join("\n");
+      const result = extractDeniedCommands(output);
+      expect(result).toContain("go version 2>&1");
+      expect(result).toContain("ls /usr/local/go/bin/go");
+      expect(result).toContain("which go");
+    });
+
+    it("returns empty array when no pipe markers are present before permission denied", () => {
+      const output = "Some output\nPermission denied\nMore output";
+      expect(extractDeniedCommands(output)).toEqual([]);
+    });
+
+    it("does not capture suffix of a command containing an internal pipe", () => {
+      // "find . -name '*.go' | sort" should not match by splitting on the internal |
+      const output = ["  find . -name '*.go' | sort", "  Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual([]);
+    });
+  });
+
+  describe("shouldRetryWithContinue", () => {
+    it("does not use --continue for signal-style termination exit codes", () => {
+      for (const exitCode of [137, 143]) {
+        const result = shouldRetryWithContinue({
+          attempt: 0,
+          maxRetries: 3,
+          exitCode,
+          hasOutput: true,
+          isNoDeferredMarker: false,
+          continueDisabledPermanently: false,
+        });
+        expect(result).toBe(false);
+      }
+    });
+
+    it("uses a fresh retry after a --continue attempt hits no-deferred-marker", () => {
+      const stubScript = `
+const fs = require("fs");
+const callsPath = process.env.CLAUDE_HARNESS_STUB_CALLS;
+const args = process.argv.slice(2);
+const priorCalls = fs.existsSync(callsPath) ? fs.readFileSync(callsPath, "utf8").trim().split("\\n").filter(Boolean).length : 0;
+fs.appendFileSync(callsPath, JSON.stringify({ args }) + "\\n", "utf8");
+
+if (priorCalls === 0) {
+  process.stdout.write("partial execution before retry\\n");
+  process.exit(1);
+}
+
+if (priorCalls === 1) {
+  if (!args.includes("--continue")) {
+    process.stderr.write("expected --continue on first retry\\n");
+    process.exit(9);
+  }
+  process.stderr.write("Error: No deferred tool marker found in the resumed session.\\n");
+  process.exit(1);
+}
+
+if (args.includes("--continue")) {
+  process.stderr.write("fresh retry unexpectedly used --continue\\n");
+  process.exit(9);
+}
+process.stdout.write("fresh retry succeeded\\n");
+process.exit(0);
+`;
+      const { result, calls } = runHarnessWithStub({ stubScript });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls.map(call => call.args.includes("--continue"))).toEqual([false, true, false]);
+      expect(calls[2].args).toContain("fix the bug");
+      expect(result.stderr).toContain("failure_reason=harness_retry_path_invalid");
+    }, 50000);
+
+    it("strips user-supplied --continue on fresh retry after invalid continue-path detection", () => {
+      const stubScript = `
+const fs = require("fs");
+const callsPath = process.env.CLAUDE_HARNESS_STUB_CALLS;
+const args = process.argv.slice(2);
+const priorCalls = fs.existsSync(callsPath) ? fs.readFileSync(callsPath, "utf8").trim().split("\\n").filter(Boolean).length : 0;
+fs.appendFileSync(callsPath, JSON.stringify({ args }) + "\\n", "utf8");
+
+if (priorCalls === 0) {
+  process.stdout.write("partial execution before retry\\n");
+  process.exit(1);
+}
+
+if (priorCalls === 1) {
+  if (args.filter(arg => arg === "--continue").length !== 1) {
+    process.stderr.write("expected exactly one --continue on first retry\\n");
+    process.exit(9);
+  }
+  process.stderr.write("Error: No deferred tool marker found in the resumed session.\\n");
+  process.exit(1);
+}
+
+if (args.includes("--continue")) {
+  process.stderr.write("fresh retry unexpectedly used --continue\\n");
+  process.exit(9);
+}
+process.stdout.write("fresh retry succeeded\\n");
+process.exit(0);
+`;
+      const { result, calls } = runHarnessWithStub({ stubScript, extraArgs: ["--continue"] });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls.map(call => call.args.includes("--continue"))).toEqual([true, true, false]);
+    }, 50000);
+
+    it("uses a fresh retry after signal-style termination instead of --continue", () => {
+      const stubScript = `
+const fs = require("fs");
+const callsPath = process.env.CLAUDE_HARNESS_STUB_CALLS;
+const args = process.argv.slice(2);
+const priorCalls = fs.existsSync(callsPath) ? fs.readFileSync(callsPath, "utf8").trim().split("\\n").filter(Boolean).length : 0;
+fs.appendFileSync(callsPath, JSON.stringify({ args }) + "\\n", "utf8");
+
+if (priorCalls === 0) {
+  process.stdout.write("partial execution before SIGTERM-style exit\\n");
+  process.exit(143);
+}
+
+if (args.includes("--continue")) {
+  process.stderr.write("signal retry unexpectedly used --continue\\n");
+  process.exit(9);
+}
+process.stdout.write("fresh retry after signal exit succeeded\\n");
+process.exit(0);
+`;
+      const { result, calls } = runHarnessWithStub({ stubScript });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls.map(call => call.args.includes("--continue"))).toEqual([false, false]);
+      expect(calls[1].args).toContain("fix the bug");
+      expect(result.stderr).toContain("failure_reason=cancelled_or_timed_out");
+    }, 30000);
+
+    it("returns true for normal partial-execution retry", () => {
+      const result = shouldRetryWithContinue({
+        attempt: 0,
+        maxRetries: 3,
+        exitCode: 1,
+        hasOutput: true,
+        isNoDeferredMarker: false,
+        continueDisabledPermanently: false,
+      });
+      expect(result).toBe(true);
+    });
+
+    it("returns false when no-deferred-marker error is present", () => {
+      const result = shouldRetryWithContinue({
+        attempt: 0,
+        maxRetries: 3,
+        exitCode: 1,
+        hasOutput: true,
+        isNoDeferredMarker: true,
+        continueDisabledPermanently: false,
+      });
+      expect(result).toBe(false);
+    });
+  });
+
+  describe("auth failure retry policy", () => {
+    const MAX_RETRIES = 3;
+
+    /**
+     * @param {{hasOutput: boolean, exitCode: number, output: string}} result
+     * @param {number} attempt
+     * @returns {boolean}
+     */
+    function shouldRetry(result, attempt) {
+      if (result.exitCode === 0) return false;
+      if (attempt === 0 && isAuthenticationFailedError(result.output)) return false;
+      return attempt < MAX_RETRIES && result.hasOutput;
+    }
+
+    it("does not retry when first attempt fails authentication", () => {
+      const result = { exitCode: 1, hasOutput: true, output: "Authentication failed (Request ID: 123)" };
+      expect(shouldRetry(result, 0)).toBe(false);
     });
   });
 });

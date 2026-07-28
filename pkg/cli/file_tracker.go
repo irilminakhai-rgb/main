@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
@@ -160,7 +162,7 @@ func (ft *FileTracker) RollbackModifiedFiles(verbose bool) error {
 		// Restore original content if we have it
 		if originalContent, exists := ft.OriginalContent[file]; exists {
 			// Use owner-only read/write permissions (0600) for security best practices
-			if err := os.WriteFile(file, originalContent, 0600); err != nil {
+			if err := os.WriteFile(file, originalContent, constants.FilePermSensitive); err != nil {
 				errors = append(errors, fmt.Sprintf("failed to restore %s: %v", file, err))
 			}
 		} else {

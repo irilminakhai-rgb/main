@@ -12,6 +12,7 @@ type RuntimeConfig struct {
 	If                string `json:"if,omitempty"`                  // Optional GitHub Actions if condition (e.g., "hashFiles('go.mod') != ''")
 	ActionRepo        string `json:"action-repo,omitempty"`         // Override the GitHub Actions repository (e.g., "actions/setup-node")
 	ActionVersion     string `json:"action-version,omitempty"`      // Override the action version (e.g., "v4")
+	Cooldown          *bool  `json:"cooldown,omitempty"`            // If false, disable the default dependency cooldown for installs associated with this runtime
 	RunInstallScripts *bool  `json:"run-install-scripts,omitempty"` // If true, allow pre/post install scripts for this runtime (supply chain risk; emits warning or error in strict mode)
 }
 
@@ -26,6 +27,7 @@ type RuntimesConfig struct {
 	Deno    *RuntimeConfig `json:"deno,omitempty"`    // Deno runtime
 	Dotnet  *RuntimeConfig `json:"dotnet,omitempty"`  // .NET runtime
 	Elixir  *RuntimeConfig `json:"elixir,omitempty"`  // Elixir runtime
+	GhAw    *RuntimeConfig `json:"gh-aw,omitempty"`   // gh-aw CLI runtime
 	Haskell *RuntimeConfig `json:"haskell,omitempty"` // Haskell runtime
 	Java    *RuntimeConfig `json:"java,omitempty"`    // Java runtime
 	Ruby    *RuntimeConfig `json:"ruby,omitempty"`    // Ruby runtime
@@ -183,10 +185,10 @@ type ExperimentConfig struct {
 // RateLimitConfig represents rate limiting configuration for workflow triggers
 // Limits how many times a user can trigger a workflow within a time window
 type RateLimitConfig struct {
-	Max          int      `json:"max,omitempty"`           // Maximum number of runs allowed per time window (default: 5)
-	Window       int      `json:"window,omitempty"`        // Time window in minutes (default: 60)
-	Events       []string `json:"events,omitempty"`        // Event types to apply rate limiting to (e.g., ["workflow_dispatch", "issue_comment"])
-	IgnoredRoles []string `json:"ignored-roles,omitempty"` // Roles that are exempt from rate limiting (e.g., ["admin", "maintainer"])
+	Max          int      `json:"max-runs-per-window,omitempty"` // Maximum runs allowed per user per time window (default: 5)
+	Window       int      `json:"window,omitempty"`              // Time window in minutes (default: 60)
+	Events       []string `json:"events,omitempty"`              // Event types to apply rate limiting to (e.g., ["workflow_dispatch", "issue_comment"])
+	IgnoredRoles []string `json:"ignored-roles,omitempty"`       // Roles that are exempt from rate limiting (e.g., ["admin", "maintainer"])
 }
 
 // OTLPEndpointConfig holds configuration for a single OTLP endpoint entry
@@ -224,6 +226,29 @@ type OTLPConfig struct {
 	//   - a comma-separated list of key=value pairs (e.g. "Authorization=Bearer <token>")
 	// Both forms are injected as the standard OTEL_EXPORTER_OTLP_HEADERS environment variable.
 	Headers any `json:"headers,omitempty"`
+
+	// IfMissing controls runtime behavior when OTLP endpoint/header values are
+	// missing (for example because a referenced secret is unset). Supported values:
+	//   - "error" (default): fail workflow startup
+	//   - "warn": log a warning and skip MCP gateway OTLP config
+	//   - "ignore": skip MCP gateway OTLP config without warning
+	// This setting affects MCP gateway setup only. Other OTLP-aware steps still
+	// receive workflow-level OTEL_* environment variables.
+	IfMissing string `json:"if-missing,omitempty"`
+
+	// Attributes defines additional custom key-value string attributes to attach
+	// to every OTLP span emitted by this workflow (setup, agent, and conclusion).
+	// Values support template variables using {{ variable }} syntax, where the
+	// variable name is any OTLP attribute key already computed for the span
+	// (e.g. {{ gh-aw.episode.id }}, {{ github.actor }}).
+	//
+	// Example – emit Langfuse session/user attributes alongside the standard ones:
+	//   attributes:
+	//     langfuse.session.id: "{{ gh-aw.episode.id }}"
+	//     session.id:          "{{ gh-aw.episode.id }}"
+	//     langfuse.user.id:    "{{ github.actor }}"
+	//     user.id:             "{{ github.actor }}"
+	Attributes map[string]string `json:"attributes,omitempty"`
 }
 
 // ObservabilityConfig represents workflow observability options.
@@ -237,6 +262,7 @@ type FrontmatterConfig struct {
 	// Core workflow fields
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
+	Emoji       string `json:"emoji,omitempty"` // Optional emoji to represent the workflow visually
 	// Engine accepts both a plain string engine name (e.g. "copilot") and an object-style
 	// configuration (e.g. {id: copilot, max-continuations: 2}).  Using any prevents
 	// JSON unmarshal failures when the engine is an object, which would otherwise cause
@@ -274,12 +300,15 @@ type FrontmatterConfig struct {
 	Sandbox *SandboxConfig      `json:"sandbox,omitempty"`
 
 	// Feature flags and other settings
-	Features map[string]any    `json:"features,omitempty"` // Dynamic feature flags
-	Env      map[string]string `json:"env,omitempty"`
-	Secrets  map[string]any    `json:"secrets,omitempty"`
+	Features map[string]any `json:"features,omitempty"` // Dynamic feature flags
+	// Deprecated: as of v1.1.0, inline sub-agents are always enabled.
+	// Remove this field from frontmatter. Setting false causes a compilation error.
+	InlineSubAgents *bool             `json:"inline-sub-agents,omitempty"`
+	Env             map[string]string `json:"env,omitempty"`
+	Secrets         map[string]any    `json:"secrets,omitempty"`
 
 	// Workflow execution settings
-	RunsOn        string         `json:"runs-on,omitempty"`
+	RunsOn        any            `json:"runs-on,omitempty"`      // Supports string, array, or object GitHub Actions runner forms
 	RunsOnSlim    string         `json:"runs-on-slim,omitempty"` // Runner for all framework/generated jobs (activation, safe-outputs, unlock, etc.)
 	RunName       string         `json:"run-name,omitempty"`
 	PreSteps      []any          `json:"pre-steps,omitempty"`       // Pre-workflow steps (run before checkout)
@@ -320,7 +349,7 @@ type FrontmatterConfig struct {
 	Models map[string][]string `json:"models,omitempty"`
 
 	// Rate limiting configuration
-	RateLimit *RateLimitConfig `json:"rate-limit,omitempty"`
+	RateLimit *RateLimitConfig `json:"user-rate-limit,omitempty"`
 
 	// Update check configuration.
 	// When set to false, the version update check step is skipped in the activation job.

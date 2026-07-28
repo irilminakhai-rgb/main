@@ -66,6 +66,7 @@ const OVERLOADED_ERROR_PATTERN = /overloaded_error|"overloaded"/i;
 //   - embedded stream-json result fields (e.g. "api_error_status":429)
 //   - human-readable message text ("rate limit")
 const RATE_LIMIT_ERROR_PATTERN = /rate_limit_error|429 Too Many Requests|"api_error_status"\s*:\s*429|request rejected \(429\)|rate limit/i;
+const AUTHENTICATION_FAILED_PATTERN = /Authentication failed(?:\s*\(Request ID:[^)]+\))?/i;
 
 // Pattern to detect a clean max-turns exit from Claude Code.
 // Claude Code emits a JSON result object with "subtype":"error_max_turns" when the
@@ -77,8 +78,11 @@ const MAX_TURNS_EXIT_PATTERN = /"subtype"\s*:\s*"error_max_turns"/;
 // This occurs when --continue is attempted but the session either was never deferred,
 // the deferred marker is stale (tool already ran), or it falls outside the tail-scan
 // window.  Retrying with --continue will always produce the same instant failure, so
-// this is a deterministic terminal condition that must not be retried.
+// this path must not be retried via --continue (fall back to a fresh run if budget remains).
 const NO_DEFERRED_MARKER_PATTERN = /No deferred tool marker found/i;
+const SIGNAL_TERMINATION_EXIT_CODES = new Set([137, 143]);
+const PERMISSION_DENIED_PATTERN = /\b(?:permission denied|permissions denied|EACCES|EPERM)\b/gi;
+const NUMEROUS_PERMISSION_DENIED_THRESHOLD = 3;
 
 /**
  * Emit a timestamped diagnostic log line to stderr.
@@ -110,6 +114,15 @@ function isRateLimitError(output) {
 }
 
 /**
+ * Determines if the collected output contains an authentication failed error.
+ * @param {string} output - Collected stdout+stderr from the process
+ * @returns {boolean}
+ */
+function isAuthenticationFailedError(output) {
+  return AUTHENTICATION_FAILED_PATTERN.test(output);
+}
+
+/**
  * Determines if the collected output signals a clean max-turns exit.
  * When Claude Code hits its turn limit it emits a result object with
  * "subtype":"error_max_turns".  This is not a transient error — retrying
@@ -126,7 +139,7 @@ function isMaxTurnsExit(output) {
  * This occurs when Claude Code is invoked with --continue but the session was never
  * deferred, the deferred marker is stale (tool already ran), or it falls outside the
  * tail-scan window.  Each retry with --continue will instantly produce the same error,
- * so this is a deterministic terminal condition that must not be retried.
+ * so this should not be retried via --continue (fall back to fresh run retries).
  * @param {string} output - Collected stdout+stderr from the process
  * @returns {boolean}
  */
@@ -135,15 +148,148 @@ function isNoDeferredMarkerError(output) {
 }
 
 /**
+ * Determines whether the exit code corresponds to signal-style termination
+ * (SIGKILL=137 / SIGTERM=143), typically from timeout/cancellation.
+ * @param {number} exitCode
+ * @returns {boolean}
+ */
+function isSignalTerminationExitCode(exitCode) {
+  return SIGNAL_TERMINATION_EXIT_CODES.has(exitCode);
+}
+
+/**
+ * Count permission-denied indicators in process output.
+ * @param {string} output
+ * @returns {number}
+ */
+function countPermissionDeniedIssues(output) {
+  if (!output) return 0;
+  const matches = output.match(PERMISSION_DENIED_PATTERN);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Detect whether output contains numerous permission-denied issues.
+ * @param {string} output
+ * @returns {boolean}
+ */
+function hasNumerousPermissionDeniedIssues(output) {
+  return countPermissionDeniedIssues(output) >= NUMEROUS_PERMISSION_DENIED_THRESHOLD;
+}
+
+/**
+ * Extract the commands that were denied from process output.
+ * Scans for lines using the Copilot CLI pipe marker (│) that appear
+ * within three lines before each "permission denied" occurrence.
+ * Returns a deduplicated array of command strings (may be empty if
+ * the output format does not contain extractable commands).
+ * @param {string} output
+ * @returns {string[]}
+ */
+function extractDeniedCommands(output) {
+  if (!output) return [];
+  const lines = output.split("\n");
+  const deniedCommands = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (/\bpermission denied\b/i.test(lines[i])) {
+      // Look back up to 3 lines for a command displayed with the
+      // Copilot CLI box-drawing pipe marker (│ U+2502) or plain pipe (|).
+      for (let j = i - 1; j >= Math.max(0, i - 3); j--) {
+        const cmdMatch = lines[j].match(/^\s*[\u2502|]\s+(.+)\s*$/);
+        if (cmdMatch && cmdMatch[1].trim()) {
+          deniedCommands.add(cmdMatch[1].trim());
+          break;
+        }
+      }
+    }
+  }
+  return [...deniedCommands];
+}
+
+/**
+ * Build a structured missing_tool payload for repeated permission-denied failures.
+ * @param {string[]} [deniedCommands] - Commands that were denied (may be empty)
+ * @returns {string}
+ */
+function buildMissingToolPermissionIssuePayload(deniedCommands) {
+  return JSON.stringify({
+    type: "missing_tool",
+    tool: "tool/permission",
+    reason: "missing tool/permission issue: numerous permission denied errors detected",
+    alternatives: "Verify token scopes, repository permissions, and MCP/tool access configuration.",
+    denied_commands: deniedCommands && deniedCommands.length > 0 ? deniedCommands : [],
+  });
+}
+
+/**
+ * Emit a structured missing_tool signal for repeated permission-denied failures.
+ * @param {{
+ *   safeOutputsPath?: string,
+ *   appendFileSync?: (path: import('node:fs').PathOrFileDescriptor, data: string, options?: import('node:fs').WriteFileOptions) => void,
+ *   logger?: (message: string) => void,
+ *   deniedCommands?: string[]
+ * }=} options
+ */
+function emitMissingToolPermissionIssue(options) {
+  const safeOutputsPath = options && typeof options.safeOutputsPath === "string" ? options.safeOutputsPath : process.env.GH_AW_SAFE_OUTPUTS || "";
+  const appendFileSync = options && options.appendFileSync ? options.appendFileSync : fs.appendFileSync;
+  const logger = options && options.logger ? options.logger : log;
+  const deniedCommands = options && options.deniedCommands ? options.deniedCommands : [];
+
+  if (!safeOutputsPath) {
+    logger("missing_tool skipped: GH_AW_SAFE_OUTPUTS is not set");
+    return;
+  }
+  try {
+    appendFileSync(safeOutputsPath, buildMissingToolPermissionIssuePayload(deniedCommands) + "\n", { encoding: "utf8" });
+    logger(`missing_tool emitted for permission issues: ${safeOutputsPath}`);
+  } catch (error) {
+    const err = /** @type {Error} */ error;
+    logger(`missing_tool emission failed: ${err.message}`);
+  }
+}
+
+/**
+ * Decide whether the next retry should use --continue.
+ * @param {{
+ *   attempt: number,
+ *   maxRetries: number,
+ *   exitCode: number,
+ *   hasOutput: boolean,
+ *   isNoDeferredMarker: boolean,
+ *   continueDisabledPermanently: boolean
+ * }} input
+ * @returns {boolean}
+ */
+function shouldRetryWithContinue({ attempt, maxRetries, exitCode, hasOutput, isNoDeferredMarker, continueDisabledPermanently }) {
+  if (attempt >= maxRetries || !hasOutput || continueDisabledPermanently) {
+    return false;
+  }
+  if (isSignalTerminationExitCode(exitCode)) {
+    return false;
+  }
+  if (isNoDeferredMarker) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Resolve --prompt-file arguments for the initial Claude run.
- * Strips the --prompt-file <path> pair from args and appends the file content
- * as the last positional argument, which is where Claude Code expects the prompt.
+ * Strips the --prompt-file <path> pair from args and appends -- followed by
+ * the file content as the last positional argument.
+ *
+ * The end-of-options marker (--) is essential: Claude Code 2.x treats any
+ * non-flag argument that follows --mcp-config as an additional config file
+ * path (variadic flag).  Without --, a long prompt appended after
+ * --mcp-config <path> would be used as a file path, producing an
+ * ENAMETOOLONG error when the prompt exceeds PATH_MAX (~4096 bytes).
  *
  * For --continue retries the prompt should be omitted entirely (Claude resumes
  * from its on-disk session state).  Call this function only for the initial run.
  *
  * @param {string[]} args
- * @returns {string[]} Args with --prompt-file resolved to inline prompt content
+ * @returns {string[]} Args with --prompt-file resolved to ["--", <content>]
  */
 function resolveClaudePromptFileArgs(args) {
   /** @type {string[]} */
@@ -178,8 +324,13 @@ function resolveClaudePromptFileArgs(args) {
     i++; // Skip the prompt-file path argument
   }
 
-  // Append the prompt content as the last positional argument (Claude Code convention).
+  // Append an end-of-options marker followed by the prompt content.
+  // The '--' prevents Claude Code from treating the prompt text as an additional
+  // --mcp-config value (Claude Code 2.x accepts that flag variadically, so any
+  // non-flag positional argument that follows --mcp-config <path> would otherwise
+  // be tried as a second config file path, causing ENAMETOOLONG for long prompts).
   if (promptContent !== null) {
+    filteredArgs.push("--");
     filteredArgs.push(promptContent);
   }
 
@@ -208,6 +359,17 @@ function stripPromptFileArgs(args) {
 }
 
 /**
+ * Strip any user-supplied --continue flags from args.
+ * The harness decides when --continue should be used on retries.
+ *
+ * @param {string[]} args
+ * @returns {string[]}
+ */
+function stripContinueArgs(args) {
+  return args.filter(arg => arg !== "--continue");
+}
+
+/**
  * Main entry point: run claude with retry logic for transient API failures.
  */
 async function main() {
@@ -230,17 +392,20 @@ async function main() {
     log(`fatal: ${e.message}`);
     process.exit(1);
   }
+  const freshRetryArgs = stripContinueArgs(initialArgs);
   // Args without --prompt-file, used as the base for --continue retries.
-  const continueBaseArgs = stripPromptFileArgs(args);
+  const continueBaseArgs = stripContinueArgs(stripPromptFileArgs(args));
 
   // Detect whether the original args included --prompt-file so we know whether
   // initialArgs carries prompt text as its last positional arg.
   const hadPromptFile = args.includes("--prompt-file");
 
-  // Safe arg list for logging: when --prompt-file was present, the last element of
-  // initialArgs is the resolved prompt content. Replace it with a placeholder so that
-  // task instructions are never written to stderr or captured in agent logs.
-  const safeInitialArgs = hadPromptFile && initialArgs.length > 0 ? [...initialArgs.slice(0, -1), "<prompt omitted>"] : initialArgs;
+  // Safe arg list for logging: when --prompt-file was present, the last two elements of
+  // initialArgs are the -- end-of-options marker and the resolved prompt content.
+  // Strip both and replace with a placeholder so task instructions are never written
+  // to stderr or captured in agent logs.
+  const safeInitialArgs = hadPromptFile && initialArgs.length > 0 ? [...initialArgs.slice(0, -2), "<prompt omitted>"] : initialArgs;
+  const safeFreshRetryArgs = hadPromptFile && freshRetryArgs.length > 0 ? [...freshRetryArgs.slice(0, -2), "<prompt omitted>"] : freshRetryArgs;
 
   // Fetch AWF API proxy reflection data before running the agent to capture initial proxy state.
   // This is best-effort: failures are logged but do not affect the agent run.
@@ -249,6 +414,7 @@ async function main() {
   let delay = INITIAL_DELAY_MS;
   let lastExitCode = 1;
   let useContinueOnRetry = false;
+  let continueDisabledPermanently = false;
   const driverStartTime = Date.now();
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -259,11 +425,11 @@ async function main() {
     if (attempt > 0 && useContinueOnRetry) {
       currentArgs = [...continueBaseArgs, "--continue"];
     } else {
-      currentArgs = initialArgs;
+      currentArgs = attempt === 0 ? initialArgs : freshRetryArgs;
     }
 
     // Use redacted args for logging when the run carries the prompt text.
-    const logArgs = attempt === 0 || !useContinueOnRetry ? safeInitialArgs : currentArgs;
+    const logArgs = attempt === 0 ? safeInitialArgs : useContinueOnRetry ? currentArgs : safeFreshRetryArgs;
 
     if (attempt > 0) {
       const retryMode = useContinueOnRetry ? "--continue" : "fresh run";
@@ -285,18 +451,36 @@ async function main() {
 
     const isOverloaded = isOverloadedError(result.output);
     const isRateLimit = isRateLimitError(result.output);
+    const isAuthenticationFailed = isAuthenticationFailedError(result.output);
     const isMaxTurns = isMaxTurnsExit(result.output);
     const isNoDeferredMarker = isNoDeferredMarkerError(result.output);
+    const permissionDeniedCount = countPermissionDeniedIssues(result.output);
+    const hasNumerousPermissionDenied = hasNumerousPermissionDeniedIssues(result.output);
     log(
       `attempt ${attempt + 1} failed:` +
         ` exitCode=${result.exitCode}` +
         ` isOverloadedError=${isOverloaded}` +
         ` isRateLimitError=${isRateLimit}` +
+        ` isAuthenticationFailedError=${isAuthenticationFailed}` +
         ` isMaxTurnsExit=${isMaxTurns}` +
         ` isNoDeferredMarkerError=${isNoDeferredMarker}` +
+        ` permissionDeniedCount=${permissionDeniedCount}` +
+        ` hasNumerousPermissionDenied=${hasNumerousPermissionDenied}` +
         ` hasOutput=${result.hasOutput}` +
         ` retriesRemaining=${MAX_RETRIES - attempt}`
     );
+
+    if (attempt === 0 && isAuthenticationFailed) {
+      log(`attempt ${attempt + 1}: authentication failed — not retrying (first-attempt auth failure is non-retryable)`);
+      break;
+    }
+
+    if (hasNumerousPermissionDenied) {
+      const deniedCommands = extractDeniedCommands(result.output);
+      emitMissingToolPermissionIssue({ deniedCommands });
+      log(`attempt ${attempt + 1}: detected numerous permission-denied issues — not retrying (classified as missing tool/permission issue)`);
+      break;
+    }
 
     // max_turns is a deterministic terminal condition: the session ended cleanly after
     // exhausting the allowed number of turns.  --continue cannot resume it because no
@@ -309,19 +493,44 @@ async function main() {
 
     // "No deferred tool marker found" is a deterministic terminal condition: the session
     // was never deferred, the marker is stale (tool already ran), or it falls outside the
-    // tail-scan window.  Retrying with --continue always produces the same instant failure,
-    // so we stop immediately to avoid wasting retry budget and masking the real cause.
+    // tail-scan window. If this happens on a --continue attempt, restart fresh and disable
+    // --continue permanently so we do not re-enter the same invalid retry path.
     if (isNoDeferredMarker) {
-      log(`attempt ${attempt + 1}: no deferred tool marker — not retriable via --continue`);
+      if (attempt < MAX_RETRIES && result.hasOutput) {
+        useContinueOnRetry = false;
+        continueDisabledPermanently = true;
+        log(`attempt ${attempt + 1}: no deferred tool marker on --continue — retrying as fresh run (failure_reason=harness_retry_path_invalid, --continue disabled permanently, attempt ${attempt + 2}/${MAX_RETRIES + 1})`);
+        continue;
+      }
+      log(`attempt ${attempt + 1}: no deferred tool marker — not retriable via --continue (failure_reason=harness_retry_path_invalid)`);
       break;
     }
 
     // Retry when the session was partially executed (has output).
     // Use --continue so Claude Code can resume from its saved session state.
     if (attempt < MAX_RETRIES && result.hasOutput) {
-      const reason = isOverloaded ? "overloaded_error (transient)" : isRateLimit ? "rate_limit_error (transient)" : "partial execution";
-      useContinueOnRetry = true;
-      log(`attempt ${attempt + 1}: ${reason} — will retry with --continue (attempt ${attempt + 2}/${MAX_RETRIES + 1})`);
+      const isSignalTermination = isSignalTerminationExitCode(result.exitCode);
+      const retryWithContinue = shouldRetryWithContinue({
+        attempt,
+        maxRetries: MAX_RETRIES,
+        exitCode: result.exitCode,
+        hasOutput: result.hasOutput,
+        isNoDeferredMarker,
+        continueDisabledPermanently,
+      });
+      if (isSignalTermination) {
+        continueDisabledPermanently = true;
+      }
+      const reason = isSignalTermination
+        ? `signal-style termination exitCode=${result.exitCode} (failure_reason=cancelled_or_timed_out)`
+        : isOverloaded
+          ? "overloaded_error (transient)"
+          : isRateLimit
+            ? "rate_limit_error (transient)"
+            : "partial execution";
+      useContinueOnRetry = retryWithContinue;
+      const retryMode = retryWithContinue ? "--continue" : "fresh run (--continue disabled permanently)";
+      log(`attempt ${attempt + 1}: ${reason} — will retry with ${retryMode} (attempt ${attempt + 2}/${MAX_RETRIES + 1})`);
       continue;
     }
 
@@ -346,8 +555,16 @@ if (typeof module !== "undefined" && module.exports) {
     resolveClaudePromptFileArgs,
     stripPromptFileArgs,
     isRateLimitError,
+    isAuthenticationFailedError,
     isMaxTurnsExit,
     isNoDeferredMarkerError,
+    isSignalTerminationExitCode,
+    shouldRetryWithContinue,
+    countPermissionDeniedIssues,
+    hasNumerousPermissionDeniedIssues,
+    extractDeniedCommands,
+    buildMissingToolPermissionIssuePayload,
+    emitMissingToolPermissionIssue,
   };
 }
 

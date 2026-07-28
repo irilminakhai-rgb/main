@@ -1,4 +1,5 @@
 ---
+emoji: "🧪"
 description: Test Codex engine with GitHub remote MCP server
 on:
   workflow_dispatch:
@@ -7,7 +8,7 @@ permissions:
   issues: read
 engine: codex
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:

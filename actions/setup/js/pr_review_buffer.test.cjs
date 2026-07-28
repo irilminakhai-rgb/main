@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import path from "path";
+import { fileURLToPath } from "url";
 
 const mockCore = {
   debug: vi.fn(),
@@ -13,6 +15,7 @@ const mockGithub = {
   rest: {
     pulls: {
       createReview: vi.fn(),
+      listFiles: vi.fn(),
       listReviews: vi.fn(),
       dismissReview: vi.fn(),
     },
@@ -27,6 +30,7 @@ const { createReviewBuffer } = require("./pr_review_buffer.cjs");
 describe("pr_review_buffer (factory pattern)", () => {
   let buffer;
   let originalMessages;
+  let originalPromptsDir;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -34,6 +38,15 @@ describe("pr_review_buffer (factory pattern)", () => {
     // Save and clear messages env var (generateFooterWithMessages reads this)
     originalMessages = process.env.GH_AW_SAFE_OUTPUT_MESSAGES;
     delete process.env.GH_AW_SAFE_OUTPUT_MESSAGES;
+
+    // Point GH_AW_PROMPTS_DIR to the source md/ directory so getPromptPath()
+    // resolves template files from the source tree in test environments where
+    // RUNNER_TEMP is set but the runtime prompts directory is not populated.
+    originalPromptsDir = process.env.GH_AW_PROMPTS_DIR;
+    process.env.GH_AW_PROMPTS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "../md");
+
+    // Default: return empty file list so path filtering is skipped unless explicitly mocked
+    mockGithub.rest.pulls.listFiles.mockResolvedValue({ data: [] });
 
     // Create a fresh buffer instance for each test (no shared global state)
     buffer = createReviewBuffer();
@@ -45,6 +58,11 @@ describe("pr_review_buffer (factory pattern)", () => {
       process.env.GH_AW_SAFE_OUTPUT_MESSAGES = originalMessages;
     } else {
       delete process.env.GH_AW_SAFE_OUTPUT_MESSAGES;
+    }
+    if (originalPromptsDir !== undefined) {
+      process.env.GH_AW_PROMPTS_DIR = originalPromptsDir;
+    } else {
+      delete process.env.GH_AW_PROMPTS_DIR;
     }
   });
 
@@ -175,13 +193,14 @@ describe("pr_review_buffer (factory pattern)", () => {
       expect(mockGithub.rest.pulls.createReview).not.toHaveBeenCalled();
     });
 
-    it("should fail when no review context is set", async () => {
+    it("should skip when no review context is set", async () => {
       buffer.addComment({ path: "test.js", line: 1, body: "comment" });
 
       const result = await buffer.submitReview();
 
-      expect(result.success).toBe(false);
-      expect(result.error).toContain("No review context available");
+      expect(result.success).toBe(true);
+      expect(result.skipped).toBe(true);
+      expect(result.reason).toContain("No review context available");
     });
 
     it("should fail when PR head SHA is missing", async () => {
@@ -766,6 +785,7 @@ describe("pr_review_buffer (factory pattern)", () => {
     it("should retry as body-only review when Line could not be resolved error occurs", async () => {
       buffer.addComment({ path: ".changeset/some-file.md", line: 1, body: "Review comment on line 1" });
       buffer.addComment({ path: ".github/workflows/ace-editor.lock.yml", line: 1, body: "Another review comment" });
+      buffer.addComment({ path: "src/new_file.js", line: 42, body: "A third inline comment that should be preserved in the fallback body" });
       buffer.setReviewMetadata("Reviewed with comments.", "COMMENT");
       buffer.setReviewContext({
         repo: "owner/repo",
@@ -790,6 +810,13 @@ describe("pr_review_buffer (factory pattern)", () => {
       // Second call should have no comments array
       const retryArgs = mockGithub.rest.pulls.createReview.mock.calls[1][0];
       expect(retryArgs.comments).toBeUndefined();
+      expect(retryArgs.body).toContain("### Comments that could not be inline-anchored");
+      expect(retryArgs.body).toContain("<details><summary>.changeset/some-file.md:1</summary>");
+      expect(retryArgs.body).toContain("Review comment on line 1");
+      expect(retryArgs.body).toContain("<details><summary>.github/workflows/ace-editor.lock.yml:1</summary>");
+      expect(retryArgs.body).toContain("Another review comment");
+      expect(retryArgs.body).toContain("<details><summary>src/new_file.js:42</summary>");
+      expect(retryArgs.body).toContain("A third inline comment that should be preserved in the fallback body");
       expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Line could not be resolved"));
     });
 
@@ -809,6 +836,68 @@ describe("pr_review_buffer (factory pattern)", () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain("Some other error on retry");
       expect(mockGithub.rest.pulls.createReview).toHaveBeenCalledTimes(2);
+    });
+
+    it("should escape HTML-sensitive characters in fallback summary and body", async () => {
+      buffer.addComment({
+        path: "src/<unsafe>&\"'.js",
+        line: 9,
+        body: "unsafe </summary><b>tag</b> & \"quote\" 'single'",
+      });
+      buffer.setReviewContext({
+        repo: "owner/repo",
+        repoParts: { owner: "owner", repo: "repo" },
+        pullRequestNumber: 42,
+        pullRequest: { head: { sha: "abc123" } },
+      });
+
+      mockGithub.rest.pulls.createReview.mockRejectedValueOnce(new Error("Line could not be resolved")).mockResolvedValueOnce({
+        data: {
+          id: 801,
+          html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-801",
+        },
+      });
+
+      const result = await buffer.submitReview();
+
+      expect(result.success).toBe(true);
+      const retryArgs = mockGithub.rest.pulls.createReview.mock.calls[1][0];
+      expect(retryArgs.body).toContain("src/&lt;unsafe&gt;&amp;&quot;&#39;.js:9");
+      expect(retryArgs.body).toContain("&lt;b&gt;tag&lt;/b&gt;");
+      expect(retryArgs.body).toContain("&amp; &quot;quote&quot; &#39;single&#39;");
+      expect(retryArgs.body).not.toContain("</summary><b>tag</b>");
+    });
+
+    it("should avoid appending large inline bodies when fallback has no excerpt budget", async () => {
+      for (let i = 0; i < 8; i++) {
+        buffer.addComment({ path: `src/file-${i}.js`, line: i + 1, body: `comment-${i}-` + "z".repeat(600) });
+      }
+      buffer.setReviewMetadata("x".repeat(64980), "COMMENT");
+      buffer.setReviewContext({
+        repo: "owner/repo",
+        repoParts: { owner: "owner", repo: "repo" },
+        pullRequestNumber: 42,
+        pullRequest: { head: { sha: "abc123" } },
+      });
+
+      mockGithub.rest.pulls.createReview.mockRejectedValueOnce(new Error("Line could not be resolved")).mockResolvedValueOnce({
+        data: {
+          id: 802,
+          html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-802",
+        },
+      });
+
+      const result = await buffer.submitReview();
+
+      expect(result.success).toBe(true);
+      const retryArgs = mockGithub.rest.pulls.createReview.mock.calls[1][0];
+      expect(retryArgs.body.length).toBeLessThanOrEqual(65000);
+      expect(retryArgs.body).not.toContain("comment-0-");
+      expect(
+        retryArgs.body.includes("_(empty comment body)_") ||
+          retryArgs.body.includes("_(Unanchored comment details omitted to fit GitHub length limits.)_") ||
+          retryArgs.body.includes("_(Fallback review body truncated to fit GitHub length limits.)_")
+      ).toBe(true);
     });
 
     it("should submit multiple comments in a single review", async () => {
@@ -837,7 +926,289 @@ describe("pr_review_buffer (factory pattern)", () => {
       const callArgs = mockGithub.rest.pulls.createReview.mock.calls[0][0];
       expect(callArgs.comments).toHaveLength(3);
     });
-  });
+
+    describe("Sub-pattern A: empty review guard", () => {
+      it("should return failure when review metadata has empty body and no comments", async () => {
+        buffer.setReviewMetadata("", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(false);
+        expect(result.error).toContain("Empty review");
+        expect(result.error).toContain("Skipping POST to avoid 422");
+        expect(mockGithub.rest.pulls.createReview).not.toHaveBeenCalled();
+        expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Empty review"));
+      });
+
+      it("should NOT block review when body is whitespace-only (truthy string passes guard)", async () => {
+        buffer.setReviewMetadata("   \n  ", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+        // Whitespace body is truthy so guard should NOT trigger; POST proceeds.
+
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 999, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-999" },
+        });
+
+        const result = await buffer.submitReview();
+
+        // Whitespace body is truthy so should still POST (GitHub may accept or reject it)
+        expect(result.success).toBe(true);
+        expect(mockGithub.rest.pulls.createReview).toHaveBeenCalledTimes(1);
+      });
+
+      it("should return failure when metadata has no body and footerContext is null (body stays empty)", async () => {
+        // Simulate Sub-pattern A from the issue: event=COMMENT, comments=0, bodyLength=0
+        buffer.setReviewMetadata("", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+        // footerContext is NOT set → no footer added → body remains ""
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(false);
+        expect(result.error).toContain("Empty review");
+        expect(mockGithub.rest.pulls.createReview).not.toHaveBeenCalled();
+      });
+
+      it("should NOT guard when body is empty but comments are present", async () => {
+        buffer.addComment({ path: "src/main.js", line: 5, body: "Missing null check" });
+        buffer.setReviewMetadata("", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 701, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-701" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(mockGithub.rest.pulls.createReview).toHaveBeenCalledTimes(1);
+      });
+
+      it("should NOT guard when body is non-empty but no comments are present", async () => {
+        buffer.setReviewMetadata("LGTM! Ship it.", "APPROVE");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 702, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-702" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(mockGithub.rest.pulls.createReview).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe("Sub-pattern B: path validation against PR diff", () => {
+      it("should filter out comments at paths not in the PR diff", async () => {
+        buffer.addComment({ path: "src/valid.js", line: 10, body: "Valid comment" });
+        buffer.addComment({ path: "src/not-in-diff.js", line: 5, body: "Invalid path" });
+        buffer.setReviewMetadata("Code review", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        mockGithub.rest.pulls.listFiles.mockResolvedValue({
+          data: [{ filename: "src/valid.js" }, { filename: "README.md" }],
+        });
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 800, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-800" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(result.comment_count).toBe(1);
+        const callArgs = mockGithub.rest.pulls.createReview.mock.calls[0][0];
+        expect(callArgs.comments).toHaveLength(1);
+        expect(callArgs.comments[0].path).toBe("src/valid.js");
+        expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("src/not-in-diff.js"));
+        expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("path not found in PR"));
+      });
+
+      it("should return failure when all comment paths are outside the PR diff and body is empty", async () => {
+        buffer.addComment({ path: "unrelated/file.js", line: 1, body: "This won't post" });
+        buffer.setReviewMetadata("", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        mockGithub.rest.pulls.listFiles.mockResolvedValue({
+          data: [{ filename: "src/main.js" }],
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(false);
+        expect(result.error).toContain("Empty review");
+        expect(result.error).toContain("all comment paths were outside the PR diff");
+        expect(mockGithub.rest.pulls.createReview).not.toHaveBeenCalled();
+        expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("unrelated/file.js"));
+      });
+
+      it("should proceed without filtering when listFiles returns an empty array", async () => {
+        buffer.addComment({ path: "any/path.js", line: 1, body: "Comment" });
+        buffer.setReviewMetadata("Review", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        // Default mock: listFiles returns { data: [] } → changedPaths.size === 0 → no filtering
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 801, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-801" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(result.comment_count).toBe(1);
+        // No warnings about path filtering
+        expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("path not found in PR"));
+      });
+
+      it("should proceed without filtering when listFiles API call fails", async () => {
+        buffer.addComment({ path: "any/path.js", line: 1, body: "Comment" });
+        buffer.setReviewMetadata("Review", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        mockGithub.rest.pulls.listFiles.mockRejectedValue(new Error("API rate limit exceeded"));
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 802, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-802" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(result.comment_count).toBe(1);
+        expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Failed to validate comment paths against PR diff"));
+      });
+
+      it("should handle paginated listFiles correctly", async () => {
+        buffer.addComment({ path: "page2/file.js", line: 1, body: "Comment on page 2 file" });
+        buffer.setReviewMetadata("Review", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        // First page returns 100 files (full page → trigger next page fetch)
+        const page1Files = Array.from({ length: 100 }, (_, i) => ({ filename: `page1/file${i}.js` }));
+        // Second page returns the file we want
+        const page2Files = [{ filename: "page2/file.js" }];
+        mockGithub.rest.pulls.listFiles.mockResolvedValueOnce({ data: page1Files }).mockResolvedValueOnce({ data: page2Files });
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 803, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-803" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(result.comment_count).toBe(1);
+        expect(mockGithub.rest.pulls.listFiles).toHaveBeenCalledTimes(2);
+        // No warning about invalid paths
+        expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("path not found in PR"));
+      });
+
+      it("should accept comments targeting a renamed file's previous path", async () => {
+        buffer.addComment({ path: "old/path.js", line: 1, body: "Comment on old path" });
+        buffer.setReviewMetadata("Review", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        // File was renamed; both filename and previous_filename appear in the API response
+        mockGithub.rest.pulls.listFiles.mockResolvedValue({
+          data: [{ filename: "new/path.js", previous_filename: "old/path.js" }],
+        });
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 804, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-804" },
+        });
+
+        const result = await buffer.submitReview();
+
+        expect(result.success).toBe(true);
+        expect(result.comment_count).toBe(1);
+        // The old path must NOT be flagged as invalid
+        expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("path not found in PR"));
+      });
+
+      it("should skip path filtering and keep all comments when the pagination cap is reached with a full last page", async () => {
+        buffer.addComment({ path: "file-beyond-cap.js", line: 1, body: "Comment on file past cap" });
+        buffer.setReviewMetadata("Review", "COMMENT");
+        buffer.setReviewContext({
+          repo: "owner/repo",
+          repoParts: { owner: "owner", repo: "repo" },
+          pullRequestNumber: 42,
+          pullRequest: { head: { sha: "abc123" } },
+        });
+
+        // Simulate 10 full pages of 100 files each — the loop exits because of the cap,
+        // not because the last page was partial.
+        const fullPage = Array.from({ length: 100 }, (_, i) => ({ filename: `page/file${i}.js` }));
+        // All 10 pages return full results
+        for (let i = 0; i < 10; i++) {
+          mockGithub.rest.pulls.listFiles.mockResolvedValueOnce({ data: fullPage });
+        }
+        mockGithub.rest.pulls.createReview.mockResolvedValue({
+          data: { id: 805, html_url: "https://github.com/owner/repo/pull/42#pullrequestreview-805" },
+        });
+
+        const result = await buffer.submitReview();
+
+        // Cap reached with full page → fail-open → no filtering → comment is kept
+        expect(result.success).toBe(true);
+        expect(result.comment_count).toBe(1);
+        expect(mockGithub.rest.pulls.listFiles).toHaveBeenCalledTimes(10);
+        // No "path not found" warning because filtering was skipped
+        expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("path not found in PR"));
+      });
+    });
+  }); // closes submitReview describe
 
   describe("reset", () => {
     it("should clear all state including footer mode", () => {

@@ -101,7 +101,7 @@ func (c *Compiler) extractTopLevelYAMLSection(frontmatter map[string]any, key st
 	return yamlStr
 }
 
-// commentOutProcessedFieldsInOnSection comments out draft, fork, forks, names, manual-approval, stop-after, skip-if-match, skip-if-no-match, skip-roles, reaction, lock-for-agent, steps, permissions, and stale-check fields in the on section
+// commentOutProcessedFieldsInOnSection comments out draft, fork, forks, names, labels, manual-approval, stop-after, skip-if-match, skip-if-no-match, skip-roles, reaction, lock-for-agent, steps, permissions, and stale-check fields in the on section
 // These fields are processed separately and should be commented for documentation
 // Exception: names fields in sections with __gh_aw_native_label_filter__ marker in frontmatter are NOT commented out
 func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmatter map[string]any) string {
@@ -139,89 +139,88 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 	inSkipIfMatch := false
 	inSkipIfNoMatch := false
 	inSkipIfCheckFailing := false
+	inSkipAuthorAssociations := false
 	inSkipRolesArray := false
 	inSkipBotsArray := false
 	inRolesArray := false
 	inBotsArray := false
+	inLabelsArray := false
 	inGitHubApp := false
 	inOnSteps := false
 	inOnPermissions := false
 	currentSection := "" // Track which section we're in ("issues", "pull_request", "discussion", or "issue_comment")
+	currentSectionIndent := -1
+	deploymentStatusIndent := -1
+	workflowRunIndent := -1
+	// activateEventSection resets all event-section flags and then activates the selected section.
+	activateEventSection := func(section string, indent int) {
+		inPullRequest = section == "pull_request"
+		inIssues = section == "issues"
+		inDiscussion = section == "discussion"
+		inIssueComment = section == "issue_comment"
+		inDeploymentStatus = section == "deployment_status"
+		inWorkflowRun = section == "workflow_run"
+		inWorkflowRunConclusionArray = false
+		inForksArray = false
+
+		switch section {
+		case "pull_request", "issues", "discussion", "issue_comment":
+			currentSection = section
+			currentSectionIndent = indent
+		default:
+			currentSection = ""
+			currentSectionIndent = -1
+		}
+
+		if section == "deployment_status" {
+			deploymentStatusIndent = indent
+		} else {
+			deploymentStatusIndent = -1
+		}
+		if section == "workflow_run" {
+			workflowRunIndent = indent
+		} else {
+			workflowRunIndent = -1
+		}
+	}
 
 	for _, line := range lines {
+		trimmedLine := strings.TrimSpace(line)
+		lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+
 		// Check if we're entering a pull_request, issues, discussion, or issue_comment section.
 		// Skip these checks when inside on.permissions or on.steps to avoid false matches.
 		// Example: `    issues: read` inside on.permissions was previously matched as the
 		// `issues:` event trigger, incorrectly entering the inIssues state and suppressing
 		// the permission comment-out logic.
-		if !inOnPermissions && !inOnSteps {
-			if strings.Contains(line, "pull_request:") {
-				inPullRequest = true
-				inIssues = false
-				inDiscussion = false
-				inIssueComment = false
-				inDeploymentStatus = false
-				inWorkflowRun = false
-				inWorkflowRunConclusionArray = false
-				currentSection = "pull_request"
+		if !inOnPermissions && !inOnSteps && !inSkipAuthorAssociations {
+			if (lineIndent == 2 || lineIndent == 4) && trimmedLine == "pull_request:" {
+				activateEventSection("pull_request", lineIndent)
 				result = append(result, line)
 				continue
 			}
-			if strings.Contains(line, "issues:") {
-				inIssues = true
-				inPullRequest = false
-				inDiscussion = false
-				inIssueComment = false
-				inDeploymentStatus = false
-				inWorkflowRun = false
-				inWorkflowRunConclusionArray = false
-				currentSection = "issues"
+			if (lineIndent == 2 || lineIndent == 4) && trimmedLine == "issues:" {
+				activateEventSection("issues", lineIndent)
 				result = append(result, line)
 				continue
 			}
-			if strings.Contains(line, "discussion:") {
-				inDiscussion = true
-				inPullRequest = false
-				inIssues = false
-				inIssueComment = false
-				inDeploymentStatus = false
-				inWorkflowRun = false
-				inWorkflowRunConclusionArray = false
-				currentSection = "discussion"
+			if (lineIndent == 2 || lineIndent == 4) && trimmedLine == "discussion:" {
+				activateEventSection("discussion", lineIndent)
 				result = append(result, line)
 				continue
 			}
-			if strings.Contains(line, "issue_comment:") {
-				inIssueComment = true
-				inPullRequest = false
-				inIssues = false
-				inDiscussion = false
-				inDeploymentStatus = false
-				inWorkflowRun = false
-				inWorkflowRunConclusionArray = false
-				currentSection = "issue_comment"
+			if (lineIndent == 2 || lineIndent == 4) && trimmedLine == "issue_comment:" {
+				activateEventSection("issue_comment", lineIndent)
 				result = append(result, line)
 				continue
 			}
-			if strings.Contains(line, "deployment_status:") {
-				inDeploymentStatus = true
-				inWorkflowRun = false
-				inPullRequest = false
-				inIssues = false
-				inDiscussion = false
-				inIssueComment = false
-				currentSection = ""
+			if (lineIndent == 2 || lineIndent == 4) && trimmedLine == "deployment_status:" {
+				activateEventSection("deployment_status", lineIndent)
 				result = append(result, line)
 				continue
 			}
-			if strings.Contains(line, "workflow_run:") {
-				inWorkflowRun = true
-				inDeploymentStatus = false
-				inPullRequest = false
-				inIssues = false
-				inDiscussion = false
-				inIssueComment = false
-				currentSection = ""
+			if (lineIndent == 2 || lineIndent == 4) && trimmedLine == "workflow_run:" {
+				activateEventSection("workflow_run", lineIndent)
 				result = append(result, line)
 				continue
 			}
@@ -229,29 +228,33 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 
 		// Check if we're leaving the pull_request, issues, discussion, or issue_comment section (new top-level key or end of indent)
 		if inPullRequest || inIssues || inDiscussion || inIssueComment {
-			// If line is not indented or is a new top-level key, we're out of the section
-			if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
+			// If line is at or above section indentation, we're out of the section.
+			if strings.TrimSpace(line) != "" && !strings.HasPrefix(trimmedLine, "#") &&
+				currentSectionIndent >= 0 && lineIndent <= currentSectionIndent {
 				inPullRequest = false
 				inIssues = false
 				inDiscussion = false
 				inIssueComment = false
 				inForksArray = false
 				currentSection = ""
+				currentSectionIndent = -1
 			}
 		}
 
 		// Check if we're leaving the deployment_status section
-		if inDeploymentStatus && strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
+		if inDeploymentStatus && strings.TrimSpace(line) != "" && !strings.HasPrefix(trimmedLine, "#") &&
+			deploymentStatusIndent >= 0 && lineIndent <= deploymentStatusIndent {
 			inDeploymentStatus = false
+			deploymentStatusIndent = -1
 		}
 
 		// Check if we're leaving the workflow_run section
-		if inWorkflowRun && strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
+		if inWorkflowRun && strings.TrimSpace(line) != "" && !strings.HasPrefix(trimmedLine, "#") &&
+			workflowRunIndent >= 0 && lineIndent <= workflowRunIndent {
 			inWorkflowRun = false
 			inWorkflowRunConclusionArray = false
+			workflowRunIndent = -1
 		}
-
-		trimmedLine := strings.TrimSpace(line)
 
 		// Skip marker lines in the YAML output
 		if (inPullRequest || inIssues || inDiscussion || inIssueComment) && strings.Contains(trimmedLine, "__gh_aw_native_label_filter__:") {
@@ -290,6 +293,13 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 			inBotsArray = true
 		}
 
+		// Check if we're entering labels array
+		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment &&
+			!inOnSteps && !inOnPermissions &&
+			lineIndent == 2 && trimmedLine == "labels:" {
+			inLabelsArray = true
+		}
+
 		// Check if we're entering on.steps array
 		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && strings.HasPrefix(trimmedLine, "steps:") {
 			inOnSteps = true
@@ -325,6 +335,13 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 			if trimmedLine == "skip-if-check-failing:" ||
 				(strings.HasPrefix(trimmedLine, "# skip-if-check-failing:") && strings.Contains(trimmedLine, "pre-activation job")) {
 				inSkipIfCheckFailing = true
+			}
+		}
+
+		// Check if we're entering skip-author-associations object
+		if !inPullRequest && !inIssues && !inDiscussion && !inIssueComment && !inSkipAuthorAssociations {
+			if strings.HasPrefix(trimmedLine, "skip-author-associations:") && trimmedLine == "skip-author-associations:" {
+				inSkipAuthorAssociations = true
 			}
 		}
 
@@ -373,6 +390,16 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 			// If this is a field at same level as skip-if-check-failing (2 spaces) and not a comment, we're out
 			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
 				inSkipIfCheckFailing = false
+			}
+		}
+
+		// Check if we're leaving skip-author-associations object (encountering another top-level field)
+		if inSkipAuthorAssociations && strings.TrimSpace(line) != "" &&
+			!strings.HasPrefix(trimmedLine, "skip-author-associations:") &&
+			!strings.HasPrefix(trimmedLine, "# skip-author-associations:") {
+			currentIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+			if currentIndent == 2 && !strings.HasPrefix(trimmedLine, "#") {
+				inSkipAuthorAssociations = false
 			}
 		}
 
@@ -444,6 +471,17 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 			}
 		}
 
+		// Check if we're leaving the labels array by encountering another top-level field
+		if inLabelsArray && strings.TrimSpace(line) != "" {
+			// Get the indentation of the current line
+			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
+
+			// If this is a non-dash line at the same level as labels (2 spaces), we're out of the array
+			if lineIndent == 2 && !strings.HasPrefix(trimmedLine, "-") && !strings.HasPrefix(trimmedLine, "labels:") && !strings.HasPrefix(trimmedLine, "#") {
+				inLabelsArray = false
+			}
+		}
+
 		// Check if we're leaving the on.steps array by encountering another top-level field
 		if inOnSteps && strings.TrimSpace(line) != "" {
 			lineIndent := len(line) - len(strings.TrimLeft(line, " \t"))
@@ -496,6 +534,12 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 				// Comment out nested fields and list items in skip-if-check-failing object
 				shouldComment = true
 				commentReason = ""
+			} else if strings.HasPrefix(trimmedLine, "skip-author-associations:") {
+				shouldComment = true
+				commentReason = " # Skip-author-associations compiled into pre-activation job if condition"
+			} else if inSkipAuthorAssociations && lineIndent > 2 {
+				shouldComment = true
+				commentReason = ""
 			} else if strings.HasPrefix(trimmedLine, "skip-roles:") {
 				shouldComment = true
 				commentReason = " # Skip-roles processed as role check in pre-activation job"
@@ -524,6 +568,13 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 				// Comment out array items in bots
 				shouldComment = true
 				commentReason = " # Bots processed as bot check in pre-activation job"
+			} else if !inOnSteps && !inOnPermissions && lineIndent == 2 && strings.HasPrefix(trimmedLine, "labels:") {
+				shouldComment = true
+				commentReason = " # Label filtering applied via job conditions"
+			} else if inLabelsArray && strings.HasPrefix(trimmedLine, "-") {
+				// Comment out array items in labels
+				shouldComment = true
+				commentReason = " # Label filtering applied via job conditions"
 			} else if strings.HasPrefix(trimmedLine, "steps:") {
 				shouldComment = true
 				commentReason = " # Steps injected into pre-activation job"
@@ -599,7 +650,7 @@ func (c *Compiler) commentOutProcessedFieldsInOnSection(yamlStr string, frontmat
 			// Only do this if NOT using native label filtering for this section
 			if !nativeLabelFilterSections[currentSection] {
 				if len(result) > 0 {
-					for i := len(result) - 1; i >= 0; i-- {
+					for i := range slices.Backward(result) {
 						prevLine := result[i]
 						prevTrimmed := strings.TrimSpace(prevLine)
 
@@ -930,8 +981,9 @@ func (c *Compiler) extractExpressionFromIfString(ifString string) string {
 	return ifString
 }
 
-// extractCommandConfig extracts command configuration from frontmatter including name and events
-func (c *Compiler) extractCommandConfig(frontmatter map[string]any) (commandNames []string, commandEvents []string) {
+// extractCommandConfig extracts command configuration from frontmatter including name, events,
+// and centralized routing strategy for slash_command.
+func (c *Compiler) extractCommandConfig(frontmatter map[string]any) (commandNames []string, commandEvents []string, commandCentralized bool) {
 	frontmatterLog.Print("Extracting command configuration from frontmatter")
 	// Check new format: on.slash_command or on.slash_command.name (preferred)
 	// Also check legacy format: on.command or on.command.name (deprecated)
@@ -963,12 +1015,13 @@ func (c *Compiler) extractCommandConfig(frontmatter map[string]any) (commandName
 				// Check if command is a string (shorthand format)
 				if commandStr, ok := commandValue.(string); ok {
 					frontmatterLog.Printf("Extracted command name (shorthand): %s", commandStr)
-					return []string{commandStr}, nil // nil means default (all events)
+					return []string{commandStr}, nil, false // nil means default (all events)
 				}
 				// Check if command is a map with a name key (object format)
 				if commandMap, ok := commandValue.(map[string]any); ok {
 					var names []string
 					var events []string
+					centralized := false
 
 					if nameValue, hasName := commandMap["name"]; hasName {
 						// Handle string or array of strings
@@ -988,49 +1041,56 @@ func (c *Compiler) extractCommandConfig(frontmatter map[string]any) (commandName
 						events = ParseCommandEvents(eventsValue)
 					}
 
-					frontmatterLog.Printf("Extracted command config: names=%v, events=%v", names, events)
-					return names, events
+					if strategyRaw, hasStrategy := commandMap["strategy"]; hasStrategy {
+						if strategy, ok := strategyRaw.(string); ok && strings.EqualFold(strings.TrimSpace(strategy), "centralized") {
+							centralized = true
+						}
+					}
+
+					frontmatterLog.Printf("Extracted command config: names=%v, events=%v, centralized=%v", names, events, centralized)
+					return names, events, centralized
 				}
 			}
 		}
 	}
 
-	return nil, nil
+	return nil, nil, false
 }
 
 // extractLabelCommandConfig extracts the label-command configuration from frontmatter
-// including label name(s), the events field, and the remove_label flag.
+// including label name(s), the events field, strategy, and the remove_label flag.
 // It reads on.label_command which can be:
 //   - a string: label name directly (e.g. label_command: "deploy")
-//   - a map with "name" or "names", optional "events", and optional "remove_label" fields
+//   - a map with "name" or "names", optional "events", optional "strategy", and optional "remove_label" fields
 //
-// Returns (labelNames, labelEvents, removeLabel) where labelEvents is nil for default (all events)
+// Returns (labelNames, labelEvents, decentralized, removeLabel) where labelEvents is nil for default (all events)
 // and removeLabel defaults to true when not specified.
-func (c *Compiler) extractLabelCommandConfig(frontmatter map[string]any) (labelNames []string, labelEvents []string, removeLabel bool) {
+func (c *Compiler) extractLabelCommandConfig(frontmatter map[string]any) (labelNames []string, labelEvents []string, decentralized bool, removeLabel bool) {
 	frontmatterLog.Print("Extracting label-command configuration from frontmatter")
 	onValue, exists := frontmatter["on"]
 	if !exists {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	onMap, ok := onValue.(map[string]any)
 	if !ok {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	labelCommandValue, hasLabelCommand := onMap["label_command"]
 	if !hasLabelCommand {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 
 	// Simple string form: label_command: "my-label"
 	if nameStr, ok := labelCommandValue.(string); ok {
 		frontmatterLog.Printf("Extracted label-command name (shorthand): %s", nameStr)
-		return []string{nameStr}, nil, true
+		return []string{nameStr}, nil, false, true
 	}
 
 	// Map form: label_command: {name: "...", names: [...], events: [...], remove_label: bool}
 	if lcMap, ok := labelCommandValue.(map[string]any); ok {
 		var names []string
 		var events []string
+		decentralized := false
 		removeLabelVal := true // default to true
 
 		if nameVal, hasName := lcMap["name"]; hasName {
@@ -1060,23 +1120,29 @@ func (c *Compiler) extractLabelCommandConfig(frontmatter map[string]any) (labelN
 			events = ParseCommandEvents(eventsVal)
 		}
 
+		if strategyVal, hasStrategy := lcMap["strategy"]; hasStrategy {
+			if strategy, ok := strategyVal.(string); ok && strings.EqualFold(strings.TrimSpace(strategy), "decentralized") {
+				decentralized = true
+			}
+		}
+
 		if removeLabelField, hasRemoveLabel := lcMap["remove_label"]; hasRemoveLabel {
 			if b, ok := removeLabelField.(bool); ok {
 				removeLabelVal = b
 			}
 		}
 
-		frontmatterLog.Printf("Extracted label-command config: names=%v, events=%v, remove_label=%v", names, events, removeLabelVal)
-		return names, events, removeLabelVal
+		frontmatterLog.Printf("Extracted label-command config: names=%v, events=%v, decentralized=%v, remove_label=%v", names, events, decentralized, removeLabelVal)
+		return names, events, decentralized, removeLabelVal
 	}
 
-	return nil, nil, true
+	return nil, nil, false, true
 }
 
 // isGitHubAppNestedField returns true if the trimmed YAML line represents a known
 // nested field or array item inside an on.github-app object.
 func isGitHubAppNestedField(trimmedLine string) bool {
-	githubAppFields := []string{"app-id:", "client-id:", "private-key:", "owner:", "repositories:"}
+	githubAppFields := []string{"app-id:", "client-id:", "private-key:", "ignore-if-missing:", "owner:", "repositories:"}
 	for _, field := range githubAppFields {
 		if strings.HasPrefix(trimmedLine, field) {
 			return true

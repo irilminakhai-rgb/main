@@ -58,10 +58,18 @@ const MAX_DELAY_MS = 60000;
 // Matches "rate_limit_exceeded" from the OpenAI error type field and the "429" status code
 // that Codex emits when the API rate limit is hit.
 const RATE_LIMIT_ERROR_PATTERN = /rate_limit_exceeded|429 Too Many Requests|RateLimitError/i;
+const AUTHENTICATION_FAILED_PATTERN = /Authentication failed(?:\s*\(Request ID:[^)]+\))?/i;
+
+// Pattern to detect a missing API key at startup — Codex emits this before making any API
+// calls when neither CODEX_API_KEY nor OPENAI_API_KEY is available in the environment.
+// Example: "ERROR: Missing environment variable: `OPENAI_API_KEY`"
+const MISSING_API_KEY_PATTERN = /Missing environment variable:\s*`?(?:CODEX_API_KEY|OPENAI_API_KEY)\b`?/i;
 
 // Pattern to detect OpenAI server-side errors (HTTP 500, 503).
 // These are transient infrastructure failures that may resolve on retry.
 const SERVER_ERROR_PATTERN = /InternalServerError|ServiceUnavailableError|500 Internal Server Error|503 Service Unavailable/i;
+const PERMISSION_DENIED_PATTERN = /\b(?:permission denied|permissions denied|EACCES|EPERM)\b/gi;
+const NUMEROUS_PERMISSION_DENIED_THRESHOLD = 3;
 
 /**
  * Emit a timestamped diagnostic log line to stderr.
@@ -84,12 +92,123 @@ function isRateLimitError(output) {
 }
 
 /**
+ * Determines if the collected output contains an authentication failed error.
+ * @param {string} output - Collected stdout+stderr from the process
+ * @returns {boolean}
+ */
+function isAuthenticationFailedError(output) {
+  return AUTHENTICATION_FAILED_PATTERN.test(output);
+}
+
+/**
+ * Determines if the collected output indicates a missing API key at startup.
+ * Codex exits before producing any agent output in this case, so retrying is futile.
+ * @param {string} output - Collected stdout+stderr from the process
+ * @returns {boolean}
+ */
+function isMissingApiKeyError(output) {
+  return MISSING_API_KEY_PATTERN.test(output);
+}
+
+/**
  * Determines if the collected output contains an OpenAI server error.
  * @param {string} output - Collected stdout+stderr from the process
  * @returns {boolean}
  */
 function isServerError(output) {
   return SERVER_ERROR_PATTERN.test(output);
+}
+
+/**
+ * Extract the commands that were denied from process output.
+ * Scans for lines using the CLI pipe marker (│) that appear
+ * within three lines before each "permission denied" occurrence.
+ * Returns a deduplicated array of command strings (may be empty if
+ * the output format does not contain extractable commands).
+ * @param {string} output
+ * @returns {string[]}
+ */
+function extractDeniedCommands(output) {
+  if (!output) return [];
+  const lines = output.split("\n");
+  const deniedCommands = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (/\bpermission denied\b/i.test(lines[i])) {
+      // Look back up to 3 lines for a command displayed with the
+      // CLI box-drawing pipe marker (│ U+2502) or plain pipe (|).
+      for (let j = i - 1; j >= Math.max(0, i - 3); j--) {
+        const cmdMatch = lines[j].match(/^\s*[\u2502|]\s+(.+)\s*$/);
+        if (cmdMatch && cmdMatch[1].trim()) {
+          deniedCommands.add(cmdMatch[1].trim());
+          break;
+        }
+      }
+    }
+  }
+  return [...deniedCommands];
+}
+
+/**
+ * Count permission-denied indicators in process output.
+ * @param {string} output
+ * @returns {number}
+ */
+function countPermissionDeniedIssues(output) {
+  if (!output) return 0;
+  const matches = output.match(PERMISSION_DENIED_PATTERN);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Detect whether output contains numerous permission-denied issues.
+ * @param {string} output
+ * @returns {boolean}
+ */
+function hasNumerousPermissionDeniedIssues(output) {
+  return countPermissionDeniedIssues(output) >= NUMEROUS_PERMISSION_DENIED_THRESHOLD;
+}
+
+/**
+ * Build a structured missing_tool payload for repeated permission-denied failures.
+ * @param {string[]} [deniedCommands] - Commands that were denied (may be empty)
+ * @returns {string}
+ */
+function buildMissingToolPermissionIssuePayload(deniedCommands) {
+  return JSON.stringify({
+    type: "missing_tool",
+    tool: "tool/permission",
+    reason: "missing tool/permission issue: numerous permission denied errors detected",
+    alternatives: "Verify token scopes, repository permissions, and MCP/tool access configuration.",
+    denied_commands: deniedCommands && deniedCommands.length > 0 ? deniedCommands : [],
+  });
+}
+
+/**
+ * Emit a structured missing_tool signal for repeated permission-denied failures.
+ * @param {{
+ *   safeOutputsPath?: string,
+ *   appendFileSync?: (path: import('node:fs').PathOrFileDescriptor, data: string, options?: import('node:fs').WriteFileOptions) => void,
+ *   logger?: (message: string) => void,
+ *   deniedCommands?: string[]
+ * }=} options
+ */
+function emitMissingToolPermissionIssue(options) {
+  const safeOutputsPath = options && typeof options.safeOutputsPath === "string" ? options.safeOutputsPath : process.env.GH_AW_SAFE_OUTPUTS || "";
+  const appendFileSync = options && options.appendFileSync ? options.appendFileSync : fs.appendFileSync;
+  const logger = options && options.logger ? options.logger : log;
+  const deniedCommands = options && options.deniedCommands ? options.deniedCommands : [];
+
+  if (!safeOutputsPath) {
+    logger("missing_tool skipped: GH_AW_SAFE_OUTPUTS is not set");
+    return;
+  }
+  try {
+    appendFileSync(safeOutputsPath, buildMissingToolPermissionIssuePayload(deniedCommands) + "\n", { encoding: "utf8" });
+    logger(`missing_tool emitted for permission issues: ${safeOutputsPath}`);
+  } catch (error) {
+    const err = /** @type {Error} */ error;
+    logger(`missing_tool emission failed: ${err.message}`);
+  }
 }
 
 /**
@@ -142,6 +261,134 @@ function resolveCodexPromptFileArgs(args) {
 }
 
 /**
+ * Inject `--json` after `exec` in the args list so that Codex streams structured
+ * JSON Lines (JSONL) to stdout.  This enables machine-readable output for CI
+ * pipelines without changing how stderr progress output works.
+ *
+ * No-op when the subcommand is not `exec` or when `--json` is already present.
+ *
+ * @param {string[]} args
+ * @returns {string[]}
+ */
+function injectJsonFlag(args) {
+  if (args.length === 0 || args[0] !== "exec") return args;
+  if (args.includes("--json")) return args;
+  return ["exec", "--json", ...args.slice(1)];
+}
+
+/**
+ * Build child process environment for Codex execution.
+ * Preserve API keys captured at harness startup, even if the parent environment
+ * is sanitized later in the run.
+ *
+ * @param {NodeJS.ProcessEnv} baseEnv
+ * @param {string|undefined} codexApiKey
+ * @param {string|undefined} openaiApiKey
+ * @returns {NodeJS.ProcessEnv}
+ */
+function buildCodexChildEnv(baseEnv, codexApiKey, openaiApiKey) {
+  const childEnv = { ...baseEnv };
+  if (codexApiKey) {
+    childEnv.CODEX_API_KEY = codexApiKey;
+  }
+  if (openaiApiKey) {
+    childEnv.OPENAI_API_KEY = openaiApiKey;
+  }
+  return childEnv;
+}
+
+/**
+ * Extract numeric port from a URL string.
+ * @param {string} urlString
+ * @returns {number|null}
+ */
+function extractPortFromURL(urlString) {
+  if (!urlString || typeof urlString !== "string") return null;
+  try {
+    const parsed = new URL(urlString);
+    if (!parsed.port) return null;
+    return Number(parsed.port);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read Codex openai-proxy base_url from config.toml content.
+ * @param {string} tomlContent
+ * @returns {string|null}
+ */
+function extractOpenAIProxyBaseURLFromToml(tomlContent) {
+  if (!tomlContent || typeof tomlContent !== "string") return null;
+  const providerSection = tomlContent.match(/\[model_providers\.openai-proxy\]([\s\S]*?)(?:\n\[|$)/);
+  if (!providerSection) return null;
+  const baseURLMatch = providerSection[1].match(/(?:^|\n)\s*base_url\s*=\s*"([^"]+)"/);
+  return baseURLMatch && baseURLMatch[1] ? baseURLMatch[1].trim() : null;
+}
+
+/**
+ * Determine configured OpenAI endpoint port from AWF /reflect payload.
+ * @param {any} reflectData
+ * @returns {number|null}
+ */
+function getConfiguredOpenAIPortFromReflect(reflectData) {
+  const endpoints = reflectData && Array.isArray(reflectData.endpoints) ? reflectData.endpoints : [];
+  const openAIEndpoint = endpoints.find(ep => {
+    if (!ep || ep.configured !== true || typeof ep.provider !== "string") return false;
+    return ep.provider.toLowerCase() === "openai";
+  });
+  if (!openAIEndpoint || openAIEndpoint.port == null) return null;
+  const parsedPort = Number(openAIEndpoint.port);
+  return Number.isNaN(parsedPort) ? null : parsedPort;
+}
+
+/**
+ * Validate that Codex openai-proxy base_url matches the configured OpenAI endpoint from /reflect.
+ * @param {{
+ *   codexConfigPath: string,
+ *   reflectPath: string,
+ *   readFileSync?: (path: import("node:fs").PathOrFileDescriptor, options?: import("node:fs").ObjectEncodingOptions & { flag?: string } | BufferEncoding | null) => string
+ * }} options
+ * @returns {{ ok: boolean, reason?: string }}
+ */
+function validateCodexOpenAIBaseURLFromReflect(options) {
+  const readFileSync = (options && options.readFileSync) || fs.readFileSync;
+  const codexConfigPath = options && options.codexConfigPath;
+  const reflectPath = options && options.reflectPath;
+  if (!codexConfigPath || !reflectPath) return { ok: true };
+
+  let tomlContent;
+  let reflectContent;
+  try {
+    tomlContent = readFileSync(codexConfigPath, "utf8");
+    reflectContent = readFileSync(reflectPath, "utf8");
+  } catch {
+    return { ok: true };
+  }
+
+  const baseURL = extractOpenAIProxyBaseURLFromToml(tomlContent);
+  if (!baseURL) return { ok: true };
+  const baseURLPort = extractPortFromURL(baseURL);
+  if (baseURLPort == null) return { ok: true };
+
+  let reflectData;
+  try {
+    reflectData = JSON.parse(reflectContent);
+  } catch {
+    return { ok: true };
+  }
+  const openAIPort = getConfiguredOpenAIPortFromReflect(reflectData);
+  if (openAIPort == null) return { ok: true };
+  if (openAIPort !== baseURLPort) {
+    return {
+      ok: false,
+      reason: `Codex openai-proxy base_url port mismatch: config.toml uses ${baseURLPort}, but /reflect reports OpenAI on port ${openAIPort}`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
  * Main entry point: run codex with retry logic for transient API failures.
  * Codex does not support --continue session resumption, so all retries are fresh runs.
  */
@@ -154,6 +401,21 @@ async function main() {
   }
 
   log(`starting: command=${command} maxRetries=${MAX_RETRIES} initialDelayMs=${INITIAL_DELAY_MS}` + ` backoffMultiplier=${BACKOFF_MULTIPLIER} maxDelayMs=${MAX_DELAY_MS}` + ` nodeVersion=${process.version} platform=${process.platform}`);
+
+  // Diagnose API key presence so CI failures can be triaged without exposing secret values.
+  const codexApiKey = process.env.CODEX_API_KEY;
+  const openaiApiKey = process.env.OPENAI_API_KEY;
+  const codexChildEnv = buildCodexChildEnv(process.env, codexApiKey, openaiApiKey);
+  log(`secrets: CODEX_API_KEY=${codexApiKey ? `set (length=${codexApiKey.length})` : "not set"}` + ` OPENAI_API_KEY=${openaiApiKey ? `set (length=${openaiApiKey.length})` : "not set"}`);
+
+  // Pre-flight: require at least one API key before spawning codex.
+  // Without a key, codex exits immediately with "Missing environment variable" and every
+  // retry attempt fails the same way. Failing here avoids burning the retry budget and
+  // surfaces a clear, actionable message in CI logs.
+  if (!codexApiKey && !openaiApiKey) {
+    log("fatal: no API key available - set CODEX_API_KEY or OPENAI_API_KEY and retry");
+    process.exit(1);
+  }
 
   // Resolve the prompt for the initial run (reads --prompt-file content).
   // A missing or unreadable prompt file is treated as a fatal startup error.
@@ -172,9 +434,24 @@ async function main() {
   const hadPromptFile = args.includes("--prompt-file");
   const safeArgs = hadPromptFile && resolvedArgs.length > 0 ? [...resolvedArgs.slice(0, -1), "<prompt omitted>"] : resolvedArgs;
 
+  // Inject --json after `exec` to stream structured JSONL events to stdout, making
+  // Codex output machine-readable in CI without affecting the stderr progress stream.
+  resolvedArgs = injectJsonFlag(resolvedArgs);
+
   // Fetch AWF API proxy reflection data before running the agent to capture initial proxy state.
   // This is best-effort: failures are logged but do not affect the agent run.
   await fetchAWFReflect({ logger: log });
+  const codexHome = process.env.CODEX_HOME || "";
+  if (codexHome) {
+    const validation = validateCodexOpenAIBaseURLFromReflect({
+      codexConfigPath: `${codexHome}/config.toml`,
+      reflectPath: AWF_REFLECT_OUTPUT_PATH,
+    });
+    if (!validation.ok) {
+      log(`fatal: ${validation.reason}`);
+      process.exit(1);
+    }
+  }
 
   let delay = INITIAL_DELAY_MS;
   let lastExitCode = 1;
@@ -192,7 +469,7 @@ async function main() {
       log(`retry ${attempt}/${MAX_RETRIES}: woke up, next delay cap will be ${Math.min(delay * BACKOFF_MULTIPLIER, MAX_DELAY_MS)}ms`);
     }
 
-    const result = await runProcess({ command, args: resolvedArgs, attempt, log, logArgs: safeArgs });
+    const result = await runProcess({ command, args: resolvedArgs, attempt, log, logArgs: safeArgs, env: codexChildEnv });
     lastExitCode = result.exitCode;
 
     // Success — stop retrying
@@ -203,8 +480,40 @@ async function main() {
     }
 
     const isRateLimit = isRateLimitError(result.output);
+    const isAuthenticationFailed = isAuthenticationFailedError(result.output);
+    const isMissingApiKey = isMissingApiKeyError(result.output);
     const isServer = isServerError(result.output);
-    log(`attempt ${attempt + 1} failed:` + ` exitCode=${result.exitCode}` + ` isRateLimitError=${isRateLimit}` + ` isServerError=${isServer}` + ` hasOutput=${result.hasOutput}` + ` retriesRemaining=${MAX_RETRIES - attempt}`);
+    const permissionDeniedCount = countPermissionDeniedIssues(result.output);
+    const hasNumerousPermissionDenied = hasNumerousPermissionDeniedIssues(result.output);
+    log(
+      `attempt ${attempt + 1} failed:` +
+        ` exitCode=${result.exitCode}` +
+        ` isRateLimitError=${isRateLimit}` +
+        ` isAuthenticationFailedError=${isAuthenticationFailed}` +
+        ` isMissingApiKeyError=${isMissingApiKey}` +
+        ` isServerError=${isServer}` +
+        ` permissionDeniedCount=${permissionDeniedCount}` +
+        ` hasNumerousPermissionDenied=${hasNumerousPermissionDenied}` +
+        ` hasOutput=${result.hasOutput}` +
+        ` retriesRemaining=${MAX_RETRIES - attempt}`
+    );
+
+    if (attempt === 0 && isAuthenticationFailed) {
+      log(`attempt ${attempt + 1}: authentication failed — not retrying (first-attempt auth failure is non-retryable)`);
+      break;
+    }
+
+    if (isMissingApiKey) {
+      log(`attempt ${attempt + 1}: missing API key — not retrying (configure CODEX_API_KEY or OPENAI_API_KEY)`);
+      break;
+    }
+
+    if (hasNumerousPermissionDenied) {
+      const deniedCommands = extractDeniedCommands(result.output);
+      emitMissingToolPermissionIssue({ deniedCommands });
+      log(`attempt ${attempt + 1}: detected numerous permission-denied issues — not retrying (classified as missing tool/permission issue)`);
+      break;
+    }
 
     // Retry when the session was partially executed (has output) or on well-known
     // transient errors (rate limit, server error) even without output.
@@ -234,8 +543,21 @@ async function main() {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     resolveCodexPromptFileArgs,
+    injectJsonFlag,
     isRateLimitError,
+    isAuthenticationFailedError,
+    isMissingApiKeyError,
     isServerError,
+    countPermissionDeniedIssues,
+    hasNumerousPermissionDeniedIssues,
+    extractDeniedCommands,
+    buildMissingToolPermissionIssuePayload,
+    emitMissingToolPermissionIssue,
+    buildCodexChildEnv,
+    extractPortFromURL,
+    extractOpenAIProxyBaseURLFromToml,
+    getConfiguredOpenAIPortFromReflect,
+    validateCodexOpenAIBaseURLFromReflect,
   };
 }
 

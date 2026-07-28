@@ -262,6 +262,13 @@ func TestClaudeEngineComputeAllowedTools(t *testing.T) {
 			expected: "Edit,ExitPlanMode,Glob,Grep,LS,MultiEdit,NotebookEdit,NotebookRead,Read,Task,TodoWrite,Write",
 		},
 		{
+			name: "neutral edit tool explicitly disabled",
+			tools: map[string]any{
+				"edit": false,
+			},
+			expected: "ExitPlanMode,Glob,Grep,LS,NotebookRead,Read,Task,TodoWrite",
+		},
+		{
 			name: "mixed neutral and MCP tools",
 			tools: map[string]any{
 				"web-fetch": nil,
@@ -296,6 +303,29 @@ func TestClaudeEngineComputeAllowedTools(t *testing.T) {
 			},
 			expected: "ExitPlanMode,Glob,Grep,LS,NotebookRead,Read,Task,TodoWrite,mcp__playwright__browser_click,mcp__playwright__browser_close,mcp__playwright__browser_console_messages,mcp__playwright__browser_drag,mcp__playwright__browser_evaluate,mcp__playwright__browser_file_upload,mcp__playwright__browser_fill_form,mcp__playwright__browser_handle_dialog,mcp__playwright__browser_hover,mcp__playwright__browser_install,mcp__playwright__browser_navigate,mcp__playwright__browser_navigate_back,mcp__playwright__browser_network_requests,mcp__playwright__browser_press_key,mcp__playwright__browser_resize,mcp__playwright__browser_select_option,mcp__playwright__browser_snapshot,mcp__playwright__browser_tabs,mcp__playwright__browser_take_screenshot,mcp__playwright__browser_type,mcp__playwright__browser_wait_for",
 		},
+		// Wildcard normalization tests - "cmd *" should normalize to "Bash(cmd)"
+		{
+			name: "bash tool with trailing space-star is normalized to canonical Bash(cmd)",
+			tools: map[string]any{
+				"bash": []any{"jq *"},
+			},
+			expected: "Bash(jq),BashOutput,ExitPlanMode,Glob,Grep,KillBash,LS,NotebookRead,Read,Task,TodoWrite",
+		},
+		{
+			name: "community-attribution-style wildcard entries normalize to canonical forms",
+			tools: map[string]any{
+				"bash": []any{"jq *", "sed *", "awk *"},
+			},
+			expected: "Bash(awk),Bash(jq),Bash(sed),BashOutput,ExitPlanMode,Glob,Grep,KillBash,LS,NotebookRead,Read,Task,TodoWrite",
+		},
+		{
+			name: "wildcard and non-wildcard forms of same command are both accepted",
+			tools: map[string]any{
+				"bash": []any{"jq *", "jq"},
+			},
+			// Claude does not deduplicate tool lists, so both resolve to Bash(jq)
+			expected: "Bash(jq),BashOutput,ExitPlanMode,Glob,Grep,KillBash,LS,NotebookRead,Read,Task,TodoWrite",
+		},
 	}
 
 	for _, tt := range tests {
@@ -303,7 +333,7 @@ func TestClaudeEngineComputeAllowedTools(t *testing.T) {
 			// Extract cache-memory config from tools if present
 			compiler := NewCompiler()
 			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(tt.tools)
-			result := engine.computeAllowedClaudeToolsString(tt.tools, nil, cacheMemoryConfig, nil)
+			result := engine.computeAllowedClaudeToolsString(tt.tools, nil, cacheMemoryConfig, nil, nil)
 
 			// Parse expected and actual results into sets for comparison
 			expectedTools := make(map[string]bool)
@@ -339,6 +369,25 @@ func TestClaudeEngineComputeAllowedTools(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestClaudeEngineComputeAllowedToolsDeduplicatesNormalizedBashEntries(t *testing.T) {
+	engine := NewClaudeEngine()
+
+	tools := map[string]any{
+		"bash": []any{"jq *", "jq"},
+	}
+
+	cacheMemoryConfig, err := NewCompiler().extractCacheMemoryConfigFromMap(tools)
+	if err != nil {
+		t.Fatalf("extract cache-memory config: %v", err)
+	}
+
+	result := engine.computeAllowedClaudeToolsString(tools, nil, cacheMemoryConfig, nil, nil)
+	expected := "Bash(jq),BashOutput,ExitPlanMode,Glob,Grep,KillBash,LS,NotebookRead,Read,Task,TodoWrite"
+	if result != expected {
+		t.Fatalf("unexpected allowed tools\nwant: %s\ngot:  %s", expected, result)
 	}
 }
 
@@ -423,7 +472,7 @@ func TestClaudeEngineComputeAllowedToolsWithSafeOutputs(t *testing.T) {
 			// Extract cache-memory config from tools if present
 			compiler := NewCompiler()
 			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(tt.tools)
-			result := engine.computeAllowedClaudeToolsString(tt.tools, tt.safeOutputs, cacheMemoryConfig, nil)
+			result := engine.computeAllowedClaudeToolsString(tt.tools, tt.safeOutputs, cacheMemoryConfig, nil, nil)
 
 			// Split both expected and result into slices and check each tool is present
 			expectedTools := strings.Split(tt.expected, ",")
@@ -454,81 +503,47 @@ func TestClaudeEngineComputeAllowedToolsWithSafeOutputs(t *testing.T) {
 	}
 }
 
-func TestHasBashWildcardInTools(t *testing.T) {
-	tests := []struct {
-		name     string
-		tools    map[string]any
-		expected bool
-	}{
-		{
-			name:     "nil tools",
-			tools:    nil,
-			expected: false,
-		},
-		{
-			name:     "empty tools (no bash key)",
-			tools:    map[string]any{},
-			expected: false,
-		},
-		{
-			name: "bash with specific commands only",
-			tools: map[string]any{
-				"bash": []any{"git", "echo"},
+func TestClaudeEngineComputeAllowedToolsWithSandboxAllowWrite(t *testing.T) {
+	engine := NewClaudeEngine()
+	cacheMemoryConfig, err := NewCompiler().extractCacheMemoryConfigFromMap(map[string]any{})
+	if err != nil {
+		t.Fatalf("extract cache-memory config: %v", err)
+	}
+
+	sandboxConfig := &SandboxConfig{
+		Agent: &AgentSandboxConfig{
+			Config: &SandboxRuntimeConfig{
+				Filesystem: &SRTFilesystemConfig{
+					AllowWrite: []string{"/tmp"},
+				},
 			},
-			expected: false,
-		},
-		{
-			name: "bash with wildcard *",
-			tools: map[string]any{
-				"bash": []any{"*"},
-			},
-			expected: true,
-		},
-		{
-			name: "bash with colon-wildcard :*",
-			tools: map[string]any{
-				"bash": []any{":*"},
-			},
-			expected: true,
-		},
-		{
-			name: "bash with wildcard mixed with other commands",
-			tools: map[string]any{
-				"bash": []any{"git", "*", "echo"},
-			},
-			expected: true,
-		},
-		{
-			name: "bash with nil value (non-list — unrestricted)",
-			tools: map[string]any{
-				"bash": nil,
-			},
-			expected: true,
-		},
-		{
-			name: "bash with true value (non-list — unrestricted)",
-			tools: map[string]any{
-				"bash": true,
-			},
-			expected: true,
-		},
-		{
-			name: "no bash key at all",
-			tools: map[string]any{
-				"edit":   nil,
-				"github": map[string]any{},
-			},
-			expected: false,
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := hasBashWildcardInTools(tt.tools)
-			if result != tt.expected {
-				t.Errorf("hasBashWildcardInTools(%v): expected %v, got %v", tt.tools, tt.expected, result)
-			}
-		})
+	got := engine.computeAllowedClaudeToolsString(map[string]any{}, nil, cacheMemoryConfig, nil, sandboxConfig)
+	want := "Edit(/tmp/*),ExitPlanMode,Glob,Grep,LS,MultiEdit(/tmp/*),NotebookRead,Read,Read(/tmp/*),Task,TodoWrite,Write(/tmp/*)"
+	if got != want {
+		t.Fatalf("unexpected allowed tools\nwant: %s\ngot:  %s", want, got)
+	}
+}
+
+func TestClaudeEngineAddsTmpByDefault(t *testing.T) {
+	engine := NewClaudeEngine()
+	cacheMemoryConfig, err := NewCompiler().extractCacheMemoryConfigFromMap(map[string]any{})
+	if err != nil {
+		t.Fatalf("extract cache-memory config: %v", err)
+	}
+
+	sandboxConfig := &SandboxConfig{
+		Agent: &AgentSandboxConfig{
+			Type: SandboxTypeAWF,
+		},
+	}
+
+	got := engine.computeAllowedClaudeToolsString(map[string]any{}, nil, cacheMemoryConfig, nil, sandboxConfig)
+	want := "Edit(/tmp/*),ExitPlanMode,Glob,Grep,LS,MultiEdit(/tmp/*),NotebookRead,Read,Read(/tmp/*),Task,TodoWrite,Write(/tmp/*)"
+	if got != want {
+		t.Fatalf("unexpected allowed tools\nwant: %s\ngot:  %s", want, got)
 	}
 }
 

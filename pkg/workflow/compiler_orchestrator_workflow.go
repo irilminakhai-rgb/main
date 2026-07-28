@@ -26,6 +26,12 @@ func (c *Compiler) ParseWorkflowFile(markdownPath string) (*WorkflowData, error)
 		return nil, &SharedWorkflowError{Path: parseResult.cleanPath}
 	}
 
+	// Handle redirect-only workflows (have a redirect field but no 'on' trigger).
+	// These are distinct from shared workflows: they are move placeholders, not importable components.
+	if parseResult.isRedirectOnly {
+		return nil, &RedirectOnlyWorkflowError{Path: parseResult.cleanPath, Target: parseResult.redirectTarget}
+	}
+
 	// Unpack parse result for convenience
 	cleanPath := parseResult.cleanPath
 	content := parseResult.content
@@ -97,6 +103,11 @@ func (c *Compiler) ParseWorkflowFile(markdownPath string) (*WorkflowData, error)
 		return nil, fmt.Errorf("%s: %w", cleanPath, err)
 	}
 
+	// Warn when the deprecated Gemini engine is used.
+	if err := c.validateGeminiDeprecation(workflowData); err != nil {
+		return nil, fmt.Errorf("%s: %w", cleanPath, err)
+	}
+
 	// Validate playwright tool mode: warn when MCP mode is used (deprecated in favour of CLI mode)
 	if err := c.validatePlaywrightMode(workflowData); err != nil {
 		return nil, fmt.Errorf("%s: %w", cleanPath, err)
@@ -159,6 +170,7 @@ func (c *Compiler) ParseWorkflowFile(markdownPath string) (*WorkflowData, error)
 
 	// Use shared action cache and resolver from the compiler
 	actionCache, actionResolver := c.getSharedActionResolver()
+	workflowData.Ctx = c.ctx
 	workflowData.ActionCache = actionCache
 	workflowData.ActionResolver = actionResolver
 	workflowData.ActionPinWarnings = c.actionPinWarnings
@@ -168,10 +180,11 @@ func (c *Compiler) ParseWorkflowFile(markdownPath string) (*WorkflowData, error)
 		return nil, formatCompilerError(cleanPath, "error", err.Error(), err)
 	}
 
-	// Merge observability endpoints from imports with those from the main workflow.
-	// All OTLP endpoints from both sources are combined into an array, deduplicating
-	// by URL (main workflow endpoints take precedence). This allows multiple shared
-	// workflows each defining their own OTLP endpoint to fan out to all collectors.
+	// Merge observability endpoints and custom attributes from imports with those
+	// from the main workflow.  All OTLP endpoints from both sources are combined
+	// into an array, deduplicating by URL (main workflow endpoints take precedence).
+	// Custom attributes follow the same precedence: main workflow values override
+	// imported ones for the same key.
 	if obs := engineSetup.importsResult.MergedObservability; obs != "" {
 		var importedObs map[string]any
 		if err := json.Unmarshal([]byte(obs), &importedObs); err == nil {
@@ -200,14 +213,29 @@ func (c *Compiler) ParseWorkflowFile(markdownPath string) (*WorkflowData, error)
 				}
 			}
 
-			if len(mergedEndpoints) > 0 {
+			// Merge custom OTLP attributes: import attrs provide defaults, main
+			// workflow attrs override them.
+			mainAttrs := extractOTLPCustomAttributesFromObsMap(mainObs)
+			importAttrs := extractOTLPCustomAttributesFromObsMap(importedObs)
+			// mergeOTLPCustomAttributes(base, override) — base wins, so pass main as base.
+			mergedAttrs := mergeOTLPCustomAttributes(mainAttrs, importAttrs)
+
+			if len(mergedEndpoints) > 0 || len(mergedAttrs) > 0 {
 				mainCount := len(mergedEndpoints) - importAdded
+				newOTLP := map[string]any{}
+				if len(mergedEndpoints) > 0 {
+					newOTLP["endpoint"] = mergedEndpoints
+				}
+				if len(mergedAttrs) > 0 {
+					newOTLP["attributes"] = mergedAttrs
+				}
 				workflowData.RawFrontmatter["observability"] = map[string]any{
-					"otlp": map[string]any{
-						"endpoint": mergedEndpoints,
-					},
+					"otlp": newOTLP,
 				}
 				orchestratorWorkflowLog.Printf("Merged OTLP endpoints into RawFrontmatter: %d from main workflow, %d from imports (%d total)", mainCount, importAdded, len(mergedEndpoints))
+				if len(mergedAttrs) > 0 {
+					orchestratorWorkflowLog.Printf("Merged %d custom OTLP attributes into RawFrontmatter", len(mergedAttrs))
+				}
 			}
 		}
 	}
@@ -334,8 +362,8 @@ func (c *Compiler) extractAdditionalConfigurations(
 	workflowData.RepoMemoryConfig = repoMemoryConfig
 
 	// Extract and process mcp-scripts and safe-outputs
-	workflowData.Command, workflowData.CommandEvents = c.extractCommandConfig(frontmatter)
-	workflowData.LabelCommand, workflowData.LabelCommandEvents, workflowData.LabelCommandRemoveLabel = c.extractLabelCommandConfig(frontmatter)
+	workflowData.Command, workflowData.CommandEvents, workflowData.CommandCentralized = c.extractCommandConfig(frontmatter)
+	workflowData.LabelCommand, workflowData.LabelCommandEvents, workflowData.LabelCommandDecentralized, workflowData.LabelCommandRemoveLabel = c.extractLabelCommandConfig(frontmatter)
 	workflowData.Jobs = c.extractJobsFromFrontmatter(frontmatter)
 
 	// Merge jobs from imported YAML workflows
@@ -344,11 +372,12 @@ func (c *Compiler) extractAdditionalConfigurations(
 	}
 
 	workflowData.Roles = c.extractRoles(frontmatter)
-	workflowData.Bots = c.mergeBots(c.extractBots(frontmatter), importsResult.MergedBots)
+	workflowData.Bots = expandBotNames(c.mergeBots(c.extractBots(frontmatter), importsResult.MergedBots))
 	workflowData.LabelNames = c.extractLabelNames(frontmatter)
 	workflowData.RateLimit = c.extractRateLimitConfig(frontmatter)
 	workflowData.SkipRoles = c.mergeSkipRoles(c.extractSkipRoles(frontmatter), importsResult.MergedSkipRoles)
-	workflowData.SkipBots = c.mergeSkipBots(c.extractSkipBots(frontmatter), importsResult.MergedSkipBots)
+	workflowData.SkipBots = expandBotNames(c.mergeSkipBots(c.extractSkipBots(frontmatter), importsResult.MergedSkipBots))
+	workflowData.SkipAuthorAssociations = c.extractSkipAuthorAssociations(frontmatter)
 	workflowData.AllowBotAuthoredTriggerComment = c.extractAllowBotAuthoredTriggerComment(frontmatter)
 	workflowData.ActivationGitHubToken = c.resolveActivationGitHubToken(frontmatter, importsResult)
 	workflowData.ActivationGitHubApp = c.resolveActivationGitHubApp(frontmatter, importsResult)

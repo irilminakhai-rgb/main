@@ -1,4 +1,5 @@
 ---
+emoji: "📝"
 name: Glossary Maintainer
 description: Maintains and updates the documentation glossary based on codebase changes
 on:
@@ -27,7 +28,7 @@ imports:
   - ../agents/technical-doc-writer.agent.md
   - shared/mcp/serena-go.md
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 safe-outputs:
   create-pull-request:
     expires: 2d

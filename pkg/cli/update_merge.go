@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/stringutil"
@@ -70,6 +72,12 @@ func hasLocalModifications(sourceContent, localContent, sourceSpec, localWorkflo
 
 	// Normalize again after processing
 	sourceResolvedNormalized := stringutil.NormalizeWhitespace(sourceResolved)
+	if normalized, normalizeErr := UpdateFieldInFrontmatter(sourceResolvedNormalized, "source", "__gh_aw_source__"); normalizeErr == nil {
+		sourceResolvedNormalized = normalized
+	}
+	if normalized, normalizeErr := UpdateFieldInFrontmatter(localNormalized, "source", "__gh_aw_source__"); normalizeErr == nil {
+		localNormalized = normalized
+	}
 
 	// Compare the normalized contents
 	hasModifications := sourceResolvedNormalized != localNormalized
@@ -139,6 +147,11 @@ func MergeWorkflowContent(base, current, new, oldSourceSpec, newRefOrSourceSpec,
 	baseNormalized := stringutil.NormalizeWhitespace(baseWithSource)
 	currentNormalized := stringutil.NormalizeWhitespace(current)
 	newNormalized := stringutil.NormalizeWhitespace(newWithUpdatedSource)
+	if normalizedCurrent, normalizeErr := UpdateFieldInFrontmatter(currentNormalized, "source", currentSourceSpec); normalizeErr == nil {
+		currentNormalized = normalizedCurrent
+	} else if verbose {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to normalize source in current content: %v", normalizeErr)))
+	}
 
 	// Create temporary directory for merge files
 	tmpDir, err := os.MkdirTemp("", "gh-aw-merge-*")
@@ -152,13 +165,13 @@ func MergeWorkflowContent(base, current, new, oldSourceSpec, newRefOrSourceSpec,
 	currentFile := filepath.Join(tmpDir, "current.md")
 	newFile := filepath.Join(tmpDir, "new.md")
 
-	if err := os.WriteFile(baseFile, []byte(baseNormalized), 0644); err != nil {
+	if err := os.WriteFile(baseFile, []byte(baseNormalized), constants.FilePermPublic); err != nil {
 		return "", false, fmt.Errorf("failed to write base file: %w", err)
 	}
-	if err := os.WriteFile(currentFile, []byte(currentNormalized), 0644); err != nil {
+	if err := os.WriteFile(currentFile, []byte(currentNormalized), constants.FilePermPublic); err != nil {
 		return "", false, fmt.Errorf("failed to write current file: %w", err)
 	}
-	if err := os.WriteFile(newFile, []byte(newNormalized), 0644); err != nil {
+	if err := os.WriteFile(newFile, []byte(newNormalized), constants.FilePermPublic); err != nil {
 		return "", false, fmt.Errorf("failed to write new file: %w", err)
 	}
 

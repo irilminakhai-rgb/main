@@ -9,7 +9,7 @@
 const HANDLER_TYPE = "update_pull_request";
 
 const { updateBody } = require("./update_pr_description_helpers.cjs");
-const { resolveTarget } = require("./safe_output_helpers.cjs");
+const { resolveTarget, checkRequiredFilter } = require("./safe_output_helpers.cjs");
 const { createUpdateHandlerFactory, createStandardResolveNumber, createStandardFormatResult } = require("./update_handler_factory.cjs");
 const { sanitizeTitle } = require("./sanitize_title.cjs");
 const { parseBoolTemplatable } = require("./templatable.cjs");
@@ -17,6 +17,42 @@ const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { generateHistoryUrl } = require("./generate_history_link.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { withRetry, isTransientError } = require("./error_recovery.cjs");
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isNonFatalUpdateBranchError(error) {
+  /** @type {number | undefined} */
+  let status;
+  if (typeof error === "object" && error !== null && "status" in error) {
+    const candidateStatus = error.status;
+    if (typeof candidateStatus === "number") {
+      status = candidateStatus;
+    }
+  }
+  const message = getErrorMessage(error).toLowerCase();
+  const hasWorkflowsPermissionPhrase = /without\s+`?workflows`?\s+permission/i.test(message);
+  const hasWorkflowMutationRefusal = message.includes("refusing to allow a github app to create or update workflow");
+  // Require both permission wording and update-branch context to avoid treating unrelated
+  // "workflows permission" errors as non-fatal for pull request branch updates.
+  const hasWorkflowsPermissionError = hasWorkflowsPermissionPhrase && (hasWorkflowMutationRefusal || message.includes("update pull request"));
+
+  if (status !== undefined) {
+    if (status === 403 && hasWorkflowsPermissionError) {
+      return true;
+    }
+    if (status !== 422) {
+      return false;
+    }
+  }
+
+  // GitHub update-branch API can return these 422 messages for benign conditions:
+  // - already up to date ("There are no new commits on the base branch")
+  // - cannot auto-update due to conflict ("merge conflict between base and head")
+  // These should not fail safe output processing.
+  return message.includes("there are no new commits on the base branch") || message.includes("merge conflict between base and head") || hasWorkflowsPermissionError;
+}
 
 /**
  * Execute the pull request update API call
@@ -55,8 +91,13 @@ async function executePRUpdate(github, context, prNumber, updateData) {
         `update pull request #${prNumber} branch from base`
       );
     } catch (error) {
-      core.warning(`Failed to update pull request #${prNumber} branch from base: ${getErrorMessage(error)}`);
-      throw error;
+      const errorMessage = getErrorMessage(error);
+      if (isNonFatalUpdateBranchError(error)) {
+        core.warning(`Failed to update pull request #${prNumber} branch from base (non-fatal): ${errorMessage}`);
+      } else {
+        core.warning(`Failed to update pull request #${prNumber} branch from base: ${errorMessage}`);
+        throw error;
+      }
     }
   }
 
@@ -222,6 +263,11 @@ const main = createUpdateHandlerFactory({
     allow_title: true,
     allow_body: true,
     update_branch: false,
+  },
+  itemFilter: async (githubClient, repoParts, prNumber, config) => {
+    const requiredLabels = Array.isArray(config.required_labels) ? config.required_labels : [];
+    const requiredTitlePrefix = config.required_title_prefix || "";
+    return checkRequiredFilter(githubClient, repoParts, prNumber, requiredLabels, requiredTitlePrefix, "update_pull_request");
   },
 });
 

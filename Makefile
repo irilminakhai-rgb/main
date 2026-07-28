@@ -400,7 +400,7 @@ tools: ## Install build-time tools from tools.go
 .PHONY: install-golangci-lint
 install-golangci-lint:
 	@echo "Installing golangci-lint binary..."
-	@GOLANGCI_LINT_VERSION="v2.8.0"; \
+	@GOLANGCI_LINT_VERSION="v2.12.2"; \
 	GOPATH=$$(go env GOPATH); \
 	GOOS=$$(go env GOOS); \
 	GOARCH=$$(go env GOARCH); \
@@ -491,6 +491,19 @@ golint:
 		exit 1; \
 	fi
 
+# Run custom Go analysis linters (pkg/linters)
+# Builds and runs linters defined in cmd/linters against the full repository.
+# Override the large-function line limit with: make golint-custom MAX_LINES=80
+# Limit the analyzer set with: make golint-custom LINTER_FLAGS="-errstringmatch -test=false"
+MAX_LINES ?= 60
+LINTER_FLAGS ?=
+.PHONY: golint-custom
+golint-custom:
+	@echo "Building custom linters..."
+	@go build -o /tmp/gh-aw-linters ./cmd/linters
+	@echo "Running custom linters (largefunc max-lines=$(MAX_LINES))..."
+	@/tmp/gh-aw-linters $(LINTER_FLAGS) -largefunc.max-lines=$(MAX_LINES) ./cmd/... ./pkg/...
+
 # Run incremental linter (only changed files since BASE_REF)
 # This provides 50-75% faster linting on PRs by only checking changed files
 # Configuration optimizations in .golangci.yml:
@@ -560,15 +573,10 @@ fmt-json:
 # Check formatting
 .PHONY: fmt-check
 fmt-check:
-	@GOPATH=$$(go env GOPATH); \
-	if command -v golangci-lint >/dev/null 2>&1 || [ -x "$$GOPATH/bin/golangci-lint" ]; then \
-		diff_output=$$(PATH="$$GOPATH/bin:$$PATH" golangci-lint fmt --diff 2>&1); \
-		if [ -n "$$diff_output" ]; then \
-			echo "Code is not formatted. Run 'make fmt' to fix."; \
-			exit 1; \
-		fi; \
-	else \
-		echo "golangci-lint is not installed. Run 'make deps-dev' to install dependencies."; \
+	@unformatted=$$(go fmt ./...); \
+	if [ -n "$$unformatted" ]; then \
+		echo "Code is not formatted. Run 'make fmt' to fix."; \
+		echo "$$unformatted"; \
 		exit 1; \
 	fi
 
@@ -602,6 +610,11 @@ lint-errors:
 	@echo "Running error message quality linter..."
 	@go run scripts/lint_error_messages.go
 
+.PHONY: validate-model-alias-chains
+validate-model-alias-chains:
+	@echo "Validating built-in model alias resolution chains..."
+	@node scripts/validate-model-alias-chains.js
+
 # Check file sizes and function counts
 .PHONY: check-file-sizes
 check-file-sizes:
@@ -615,7 +628,7 @@ check-validator-sizes:
 
 # Validate all project files
 .PHONY: lint
-lint: fmt-check fmt-check-json lint-cjs golint
+lint: fmt-check fmt-check-json lint-cjs golint validate-model-alias-chains
 	@echo "✓ All validations passed"
 
 # Install the binary locally
@@ -657,7 +670,7 @@ build-docs: deps-docs
 .PHONY: dev-docs
 dev-docs: deps-docs
 	@echo "Starting Astro development server..."
-	@cd docs && npm run dev
+	@cd docs && npm run dev -- --host 127.0.0.1 --port 4321
 
 .PHONY: preview-docs
 preview-docs: build-docs
@@ -695,8 +708,25 @@ sync-action-scripts:
 .PHONY: recompile
 recompile: build
 	./$(BINARY_NAME) init --codespaces ""
-	./$(BINARY_NAME) compile --validate --verbose --purge --stats
+	./$(BINARY_NAME) compile --validate --verbose --purge
 #	./$(BINARY_NAME) compile --dir pkg/cli/workflows --validate --verbose --purge
+
+# Compile workflows under pkg/cli/workflows
+.PHONY: compile-cli-workflows
+compile-cli-workflows:
+	@if [ ! -x "./$(BINARY_NAME)" ]; then \
+		echo "./$(BINARY_NAME) not found; building it first..."; \
+		$(MAKE) build; \
+	fi
+	@TMP_WORKFLOWS_DIR=$$(mktemp -d); \
+	trap 'rm -rf "$$TMP_WORKFLOWS_DIR"' EXIT; \
+	cp -R pkg/cli/workflows "$$TMP_WORKFLOWS_DIR/workflows"; \
+	WORKFLOWS=$$(find "$$TMP_WORKFLOWS_DIR/workflows" -maxdepth 1 -type f -name '*.lock.yml' | sed 's/\.lock\.yml$$/.md/' | sort | tr '\n' ' '); \
+	if [ -z "$$WORKFLOWS" ]; then \
+		echo "No workflow files found in pkg/cli/workflows"; \
+		exit 1; \
+	fi; \
+	./$(BINARY_NAME) compile --fix --no-check-update $$WORKFLOWS
 
 # Apply automatic fixes to workflow files
 .PHONY: fix
@@ -757,12 +787,11 @@ agent-finish: deps-dev fmt lint build build-wasm test-all fix recompile dependab
 	@echo "Agent finished tasks successfully."
 
 # Lightweight pre-PR gate — run before every report_progress / create_pull_request call.
-# Targets < 30 seconds: build (~2s) + fmt (~1s) + test-unit (~25s).
-# This catches compile errors, formatting violations, and common unit-test regressions
-# before the PR is opened, without waiting for the full agent-finish suite.
+# Includes formatting + lint validation to prevent lint-fix PR churn:
+# build + fmt + lint + test-unit.
 .PHONY: agent-report-progress
-agent-report-progress: build fmt test-unit
-	@echo "Pre-PR validation passed. Safe to call report_progress."
+agent-report-progress: build fmt lint test-unit
+	@echo "Pre-PR validation passed (zero lint errors). Safe to call report_progress."
 
 # Extended pre-PR gate with lock-file-only linting.
 .PHONY: agent-report-progress-lint
@@ -832,6 +861,7 @@ help:
 	@echo "  update           - Update GitHub Actions and workflows, sync action pins, and rebuild binary"
 	@echo "  fix              - Apply automatic codemod-style fixes to workflow files (depends on build)"
 	@echo "  recompile        - Recompile all workflow files (runs init, depends on build)"
+	@echo "  compile-cli-workflows - Compile workflows in pkg/cli/workflows (builds binary if missing)"
 	@echo "  dependabot       - Generate Dependabot manifests for npm dependencies in workflows"
 	@echo "  generate-schema-docs - Generate frontmatter full reference documentation from JSON schema"
 	@echo "  generate-agent-factory     - Generate agent factory documentation page"
@@ -843,7 +873,7 @@ help:
 	@echo "  clean-docs       - Clean documentation artifacts (dist, node_modules, .astro)"
 
 	@echo "  agent-finish            - Complete validation sequence (build, test, fix, recompile, fmt, lint, security-scan)"
-	@echo "  agent-report-progress   - Lightweight pre-PR gate: build + fmt + test-unit (<30s)"
+	@echo "  agent-report-progress   - Lightweight pre-PR gate: build + fmt + lint + test-unit"
 	@echo "  agent-report-progress-lint - Pre-PR gate + gh aw lint lock-file check"
 	@echo "  sbom             - Generate SBOM in SPDX and CycloneDX formats (requires syft)"
 	@echo "  help             - Show this help message"

@@ -1,4 +1,5 @@
 ---
+emoji: "🔒"
 name: Weekly Safe Outputs Specification Review
 description: Reviews changes to the Safe Outputs specification and ensures the conformance checker script is up to date
 on:
@@ -25,7 +26,7 @@ sandbox:
 imports:
   - shared/github-guard-policy.md
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   edit:

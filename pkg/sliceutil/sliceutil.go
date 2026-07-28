@@ -3,7 +3,11 @@ package sliceutil
 
 import (
 	"slices"
+
+	"github.com/github/gh-aw/pkg/logger"
 )
+
+var sliceutilLog = logger.New("sliceutil:sliceutil")
 
 // Filter returns a new slice containing only elements that match the predicate.
 // This is a pure function that does not modify the input slice.
@@ -27,10 +31,10 @@ func Map[T, U any](slice []T, transform func(T) U) []U {
 	return result
 }
 
-// MapToSlice converts a map's keys to a slice.
+// MapKeys converts a map's keys to a slice.
 // The order of elements is not guaranteed as map iteration order is undefined.
 // This is a pure function that does not modify the input map.
-func MapToSlice[K comparable, V any](m map[K]V) []K {
+func MapKeys[K comparable, V any](m map[K]V) []K {
 	result := make([]K, 0, len(m))
 	for key := range m {
 		result = append(result, key)
@@ -70,14 +74,22 @@ func Deduplicate[T comparable](slice []T) []T {
 			result = append(result, item)
 		}
 	}
+	if sliceutilLog.Enabled() && len(result) < len(slice) {
+		sliceutilLog.Printf("Deduplicate: removed %d duplicate(s) from %d items", len(slice)-len(result), len(slice))
+	}
 	return result
 }
 
 // MergeUnique returns a deduplicated slice that starts with base and appends any
 // items from extra that are not already present in base. Order is preserved.
 func MergeUnique[T comparable](base []T, extra ...T) []T {
-	seen := make(map[T]struct{}, len(base)+len(extra))
-	result := make([]T, 0, len(base)+len(extra))
+	capacity := len(base)
+	if len(extra) <= int(^uint(0)>>1)-capacity {
+		capacity += len(extra)
+	}
+
+	seen := make(map[T]struct{}, capacity)
+	result := make([]T, 0, capacity)
 	for _, item := range base {
 		if _, exists := seen[item]; !exists {
 			seen[item] = struct{}{}
@@ -89,6 +101,9 @@ func MergeUnique[T comparable](base []T, extra ...T) []T {
 			seen[item] = struct{}{}
 			result = append(result, item)
 		}
+	}
+	if sliceutilLog.Enabled() {
+		sliceutilLog.Printf("MergeUnique: base=%d extra=%d result=%d", len(base), len(extra), len(result))
 	}
 	return result
 }

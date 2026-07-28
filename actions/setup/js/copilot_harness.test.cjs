@@ -7,9 +7,17 @@ import path from "path";
 const require = createRequire(import.meta.url);
 const {
   appendSafeOutputLine,
+  buildMissingToolPermissionIssuePayload,
   buildInfrastructureIncompletePayload,
   buildPromptFileFallbackInstruction,
+  countPermissionDeniedIssues,
+  detectCopilotErrors,
   emitInfrastructureIncomplete,
+  extractDeniedCommands,
+  hasNumerousPermissionDeniedIssues,
+  INFERENCE_ACCESS_ERROR_PATTERN,
+  AGENTIC_ENGINE_TIMEOUT_PATTERN,
+  isAuthenticationFailedError,
   enrichReflectModels,
   extractModelIds,
   fetchAWFReflect,
@@ -17,6 +25,7 @@ const {
   GEMINI_MODEL_NAME_PREFIX,
   PROMPT_FILE_INLINE_THRESHOLD_BYTES,
   resolvePromptFileArgs,
+  writeCopilotOutputs,
 } = require("./copilot_harness.cjs");
 
 describe("copilot_harness.cjs", () => {
@@ -67,6 +76,7 @@ describe("copilot_harness.cjs", () => {
      */
     function shouldRetry(result, attempt) {
       if (result.exitCode === 0) return false;
+      if (hasNumerousPermissionDeniedIssues(result.output)) return false;
       return attempt < MAX_RETRIES && result.hasOutput;
     }
 
@@ -102,6 +112,12 @@ describe("copilot_harness.cjs", () => {
 
     it("does not retry on success", () => {
       const result = { exitCode: 0, hasOutput: true, output: "Done." };
+      expect(shouldRetry(result, 0)).toBe(false);
+    });
+
+    it("numerous permission-denied issues are treated as non-retryable", () => {
+      const result = { exitCode: 1, hasOutput: true, output: "permission denied\npermission denied\npermission denied" };
+      expect(hasNumerousPermissionDeniedIssues(result.output)).toBe(true);
       expect(shouldRetry(result, 0)).toBe(false);
     });
   });
@@ -198,6 +214,88 @@ describe("copilot_harness.cjs", () => {
     });
   });
 
+  describe("permission-denied classification helpers", () => {
+    it("counts repeated permission-denied signals", () => {
+      const output = "permission denied\nEACCES: permission denied\nEPERM operation not permitted\npermissions denied";
+      expect(countPermissionDeniedIssues(output)).toBe(5);
+    });
+
+    it("detects numerous permission-denied issues at threshold", () => {
+      const output = "permission denied\npermission denied\npermission denied";
+      expect(hasNumerousPermissionDeniedIssues(output)).toBe(true);
+    });
+
+    it("does not classify sparse permission-denied output as numerous", () => {
+      const output = "permission denied once";
+      expect(hasNumerousPermissionDeniedIssues(output)).toBe(false);
+    });
+
+    it("builds missing_tool payload for permission issues", () => {
+      const payload = JSON.parse(buildMissingToolPermissionIssuePayload());
+      expect(payload.type).toBe("missing_tool");
+      expect(payload.reason).toContain("missing tool/permission issue");
+      expect(payload.denied_commands).toEqual([]);
+    });
+
+    it("builds missing_tool payload with denied commands", () => {
+      const payload = JSON.parse(buildMissingToolPermissionIssuePayload(["go version", "ls /usr/local/go/bin/go"]));
+      expect(payload.type).toBe("missing_tool");
+      expect(payload.denied_commands).toEqual(["go version", "ls /usr/local/go/bin/go"]);
+    });
+  });
+
+  describe("extractDeniedCommands", () => {
+    it("returns empty array for empty output", () => {
+      expect(extractDeniedCommands("")).toEqual([]);
+      expect(extractDeniedCommands(null)).toEqual([]);
+    });
+
+    it("extracts command from line with box-drawing pipe marker (│) before permission denied", () => {
+      const output = ["\u2713 Some successful step", "\u2717 Check if go command works (shell)", "  \u2502 go version 2>&1", "  \u2514 Permission denied and could not request permission from user"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual(["go version 2>&1"]);
+    });
+
+    it("extracts command with plain pipe (|) before permission denied", () => {
+      const output = ["| ls -la", "Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual(["ls -la"]);
+    });
+
+    it("deduplicates repeated denied commands", () => {
+      const output = ["  \u2502 go version", "  Permission denied", "  \u2502 go version", "  Permission denied", "  \u2502 go version", "  Permission denied"].join("\n");
+      const result = extractDeniedCommands(output);
+      expect(result).toEqual(["go version"]);
+    });
+
+    it("extracts multiple distinct denied commands", () => {
+      const output = ["  \u2502 go version 2>&1", "  Permission denied", "  \u2502 ls /usr/local/go/bin/go", "  Permission denied", "  \u2502 which go", "  Permission denied"].join("\n");
+      const result = extractDeniedCommands(output);
+      expect(result).toContain("go version 2>&1");
+      expect(result).toContain("ls /usr/local/go/bin/go");
+      expect(result).toContain("which go");
+    });
+
+    it("returns empty array when no pipe markers are present before permission denied", () => {
+      const output = "Some output\nPermission denied\nMore output";
+      expect(extractDeniedCommands(output)).toEqual([]);
+    });
+
+    it("looks back up to 3 lines for command context", () => {
+      const output = ["  \u2502 make test", "Running...", "Still running...", "  Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual(["make test"]);
+    });
+
+    it("does not look back more than 3 lines", () => {
+      const output = ["  \u2502 make test", "line2", "line3", "line4", "  Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual([]);
+    });
+
+    it("does not capture suffix of a command containing an internal pipe", () => {
+      // "find . -name '*.go' | sort" should not match by splitting on the internal |
+      const output = ["  find . -name '*.go' | sort", "  Permission denied"].join("\n");
+      expect(extractDeniedCommands(output)).toEqual([]);
+    });
+  });
+
   describe("MCP policy blocked detection pattern", () => {
     const MCP_POLICY_BLOCKED_PATTERN = /MCP servers were blocked by policy:/;
 
@@ -273,6 +371,48 @@ describe("copilot_harness.cjs", () => {
       expect(MODEL_NOT_SUPPORTED_PATTERN.test(errorOutput)).toBe(true);
     });
 
+    describe("copilot output detection + workflow outputs", () => {
+      afterEach(() => {
+        delete process.env.GITHUB_OUTPUT;
+      });
+
+      it("detects inference/mcp/timeout/model-not-supported patterns from output", () => {
+        const output = [
+          "Access denied by policy settings",
+          "MCP servers were blocked by policy: 'github'",
+          "[copilot-harness] attempt 1: process closed exitCode=1 signal=SIGTERM",
+          "Execution failed: CAPIError: 400 The requested model is not supported.",
+        ].join("\n");
+        expect(detectCopilotErrors(output)).toEqual({
+          inferenceAccessError: true,
+          mcpPolicyError: true,
+          agenticEngineTimeout: true,
+          modelNotSupportedError: true,
+        });
+        expect(INFERENCE_ACCESS_ERROR_PATTERN.test(output)).toBe(true);
+        expect(AGENTIC_ENGINE_TIMEOUT_PATTERN.test(output)).toBe(true);
+      });
+
+      it("writes copilot detection outputs to GITHUB_OUTPUT", () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-output-test-"));
+        const outputFile = path.join(tempDir, "github-output.txt");
+        process.env.GITHUB_OUTPUT = outputFile;
+
+        writeCopilotOutputs({
+          inferenceAccessError: true,
+          mcpPolicyError: false,
+          agenticEngineTimeout: true,
+          modelNotSupportedError: false,
+        });
+
+        const content = fs.readFileSync(outputFile, "utf8");
+        expect(content).toContain("inference_access_error=true");
+        expect(content).toContain("mcp_policy_error=false");
+        expect(content).toContain("agentic_engine_timeout=true");
+        expect(content).toContain("model_not_supported_error=false");
+      });
+    });
+
     it("matches when embedded in larger log output", () => {
       const log = "Some output\nExecution failed: CAPIError: 400 The requested model is not supported.\nMore output";
       expect(MODEL_NOT_SUPPORTED_PATTERN.test(log)).toBe(true);
@@ -317,6 +457,16 @@ describe("copilot_harness.cjs", () => {
     });
   });
 
+  describe("authentication-failed detection pattern", () => {
+    it("matches authentication failed with request id", () => {
+      expect(isAuthenticationFailedError("Authentication failed (Request ID: C818:3ED713:19D401B:1C446B7:69D653CA)")).toBe(true);
+    });
+
+    it("does not match no-auth-info error", () => {
+      expect(isAuthenticationFailedError("Error: No authentication information found.")).toBe(false);
+    });
+  });
+
   describe("auth error prevents retry", () => {
     // Inline the same retry logic as the driver, including auth error check
     const MCP_POLICY_BLOCKED_PATTERN = /MCP servers were blocked by policy:/;
@@ -333,6 +483,7 @@ describe("copilot_harness.cjs", () => {
       if (result.exitCode === 0) return false;
       // MCP policy errors are persistent — never retry
       if (MCP_POLICY_BLOCKED_PATTERN.test(result.output)) return false;
+      if (attempt === 0 && isAuthenticationFailedError(result.output)) return false;
       // Auth error on --continue: fall back to fresh run once; on fresh run: bail
       if (NO_AUTH_INFO_PATTERN.test(result.output)) {
         return useContinueOnRetry && attempt < MAX_RETRIES;
@@ -342,6 +493,11 @@ describe("copilot_harness.cjs", () => {
 
     it("does not retry when auth fails on first attempt (no real work done)", () => {
       const result = { exitCode: 1, hasOutput: true, output: "Error: No authentication information found." };
+      expect(shouldRetry(result, 0, false)).toBe(false);
+    });
+
+    it("does not retry when first attempt reports authentication failed", () => {
+      const result = { exitCode: 1, hasOutput: true, output: "Authentication failed (Request ID: ABC123)" };
       expect(shouldRetry(result, 0, false)).toBe(false);
     });
 

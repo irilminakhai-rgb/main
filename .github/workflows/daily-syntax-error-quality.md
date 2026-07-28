@@ -1,4 +1,5 @@
 ---
+emoji: "📊"
 name: Daily Syntax Error Quality Check
 description: Tests compiler error message quality by introducing syntax errors in workflows, evaluating error clarity, and suggesting improvements
 on:
@@ -14,11 +15,11 @@ tools:
   cli-proxy: true
   bash:
     - "gh aw compile *"
-    - "gh aw compile /tmp/gh-aw/syntax-error-tests/*.md"
-    - "head -n 30 .github/workflows/*.md"
-    - "cp .github/workflows/*.md /tmp/gh-aw/syntax-error-tests/*.md"
-    - "cat /tmp/gh-aw/syntax-error-tests/*.md"
-    - "mkdir -p /tmp/gh-aw/syntax-error-tests"
+    - "gh aw compile /tmp/gh-aw/agent/syntax-error-tests/*.md"
+    - "head -n 30 /tmp/gh-aw/agent/candidates/"
+    - "cp /tmp/gh-aw/agent/candidates/"
+    - "cat /tmp/gh-aw/agent/syntax-error-tests/*.md"
+    - "mkdir -p /tmp/gh-aw/agent/syntax-error-tests"
 safe-outputs:
   create-issue:
     expires: 3d
@@ -26,15 +27,20 @@ safe-outputs:
     labels: [dx, error-messages, automated-analysis]
     max: 1
     close-older-issues: true
+  noop:
 timeout-minutes: 20
 strict: true
 steps:
   - name: Find candidate workflows
     run: |
       mkdir -p /tmp/gh-aw/agent
+      mkdir -p /tmp/gh-aw/agent/candidates
       find .github/workflows -name '*.md' -type f ! -name 'daily-*.md' ! -name '*-test.md' \
         | shuf -n 5 \
         > /tmp/gh-aw/agent/candidates.txt
+      while IFS= read -r workflow; do
+        cp "$workflow" /tmp/gh-aw/agent/candidates/
+      done < /tmp/gh-aw/agent/candidates.txt
       echo "Pre-selected $(wc -l < /tmp/gh-aw/agent/candidates.txt) candidate workflows"
   - name: Install gh-aw CLI
     env:
@@ -47,11 +53,8 @@ steps:
       fi
       gh aw --version
 imports:
-  - uses: shared/daily-audit-base.md
-    with:
-      title-prefix: "[syntax-error-quality] "
-      expires: 3d
-  - shared/observability-otlp.md
+  - shared/reporting.md
+  - shared/otlp.md
 features:
   copilot-requests: true
 
@@ -89,6 +92,14 @@ Test the quality of compiler error messages by:
 - **Repository**: ${{ github.repository }}
 - **Workspace**: ${{ github.workspace }}
 - **Compiler**: gh aw
+- **Candidate copy directory**: /tmp/gh-aw/agent/candidates
+
+## ⚡ Batching Rules (enforce strictly)
+
+- Read `candidates.txt` and preview both selected workflows in **one** bash call.
+- For each test case, use **one chained bash call** that starts with `cp /tmp/gh-aw/agent/candidates/...` and includes the file edit plus `gh aw compile ... 2>&1`.
+- Never spend a separate tool call on shell work you can combine with `&&`.
+- Target: complete Phases 1–5 in **≤ 10 tool calls total**.
 
 ## Phase 1: Select Test Workflows
 
@@ -102,7 +113,7 @@ cat /tmp/gh-aw/agent/candidates.txt
 **Selection Criteria**:
 - Choose workflows with different complexity levels (simple, complex)
 - Prefer workflows with different structures (different engines, tools, safe-outputs)
-- Preview with `head -n 30` only — do not read full files
+- Preview the pre-copied candidate files with `head -n 30` only — do not read full files
 
 **Example selections**:
 1. Simple workflow (< 100 lines, minimal config)
@@ -146,34 +157,14 @@ Examples:
     unknown-scope: read  # Invalid scope
   ```
 
-#### Category C: Semantic Errors
-Examples:
-- **Conflicting configuration**: Incompatible settings
-  ```yaml
-  tools:
-    github:
-      mode: lockdown
-      toolsets: [default]  # Conflicting with lockdown mode
-  ```
-- **Invalid value**: Out-of-range or invalid enum value
-  ```yaml
-  timeout-minutes: -10  # Negative timeout
-  ```
-- **Missing dependency**: Reference to undefined element
-  ```yaml
-  safe-outputs:
-    create-issue:
-      target-repo: undefined-variable  # Invalid reference
-  ```
-
 ### Implementation Steps
 
 For each workflow:
 
-1. **Copy workflow to /tmp** for testing:
+1. **Copy workflow to `/tmp/gh-aw/agent`** for testing:
    ```bash
-   mkdir -p /tmp/gh-aw/syntax-error-tests
-   cp .github/workflows/selected-workflow.md /tmp/gh-aw/syntax-error-tests/test-1.md
+   mkdir -p /tmp/gh-aw/agent/syntax-error-tests
+   cp /tmp/gh-aw/agent/candidates/selected-workflow.md /tmp/gh-aw/agent/syntax-error-tests/test-1.md
    ```
 
 2. **Introduce ONE error** from a different category:
@@ -197,7 +188,7 @@ For each test case:
 
 1. **Attempt to compile** the modified workflow:
    ```bash
-   cd /tmp/gh-aw/syntax-error-tests
+   cd /tmp/gh-aw/agent/syntax-error-tests
    gh aw compile test-1.md 2>&1 | tee test-1-output.txt
    ```
 
@@ -250,6 +241,16 @@ Collect key strengths (1–2 bullets) and improvement suggestions (1–2 bullets
 
 Use this **compact** template (do not add extra sections):
 
+Use h3 (`###`) or lower for all headers in your report. Never use h1 (`#`) or h2 (`##`) inside issue/comment bodies — these are reserved for the issue title.
+
+Wrap long sections in `<details><summary><b>Section Name</b></summary>` tags to improve readability and reduce scrolling. Keep critical summaries and key metrics always visible.
+
+Suggested structure:
+- Brief summary (always visible)
+- Key metrics or highlights (always visible)
+- Detailed analysis (in `<details>` tags)
+- Recommendations (always visible)
+
 ```markdown
 ### 📊 Error Message Quality Analysis
 
@@ -275,7 +276,7 @@ Use this **compact** template (do not add extra sections):
 1. **Realistic Errors**: Introduce errors that developers actually make
 2. **Diverse Coverage**: Test different error categories and workflows
 3. **No False Positives**: Ensure the error we introduce is actually invalid
-4. **Clean Workspace**: Use /tmp for test files, don't modify actual workflows
+4. **Clean Workspace**: Use `/tmp/gh-aw/agent` for test files, don't modify actual workflows
 
 ### Evaluation Guidelines
 
@@ -290,45 +291,6 @@ Use this **compact** template (do not add extra sections):
 2. **Actionable Recommendations**: Provide specific, implementable suggestions
 3. **Prioritize Improvements**: Focus on high-impact, feasible changes
 4. **Include Examples**: Show both current and improved error messages
-
-## Example Error Output Analysis
-
-### ✅ Example of Good Error Output
-
-```
-.github/workflows/test-workflow.md:5:8: error: invalid engine 'copiilot'
-
-Valid engines: copilot, claude, codex, custom
-
-Did you mean: copilot?
-
-Correct usage:
-  engine: copilot
-
-For custom engines, see: https://github.com/github/gh-aw#custom-engines
-```
-
-**Why it's good**:
-- Clear location (file:line:column)
-- Lists valid options
-- Suggests correction (did you mean)
-- Shows example of correct usage
-- Links to documentation
-
-### ❌ Example of Poor Error Output
-
-```
-Error: invalid engine
-```
-
-**Why it's poor**:
-- No file/line information
-- No context about what's invalid
-- No suggestions or examples
-- User must hunt for the error location
-- No guidance on how to fix
-
----
 
 ## Success Criteria
 

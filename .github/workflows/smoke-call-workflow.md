@@ -1,4 +1,5 @@
 ---
+emoji: "🧪"
 name: Smoke Call Workflow
 description: Smoke test for the call-workflow safe output - orchestrator that calls a worker via workflow_call at compile-time fan-out
 on:
@@ -24,7 +25,7 @@ safe-outputs:
     max: 1
 timeout-minutes: 20
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
 ---

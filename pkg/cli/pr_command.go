@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
@@ -246,7 +248,7 @@ func createPatchFromPR(sourceOwner, sourceRepo string, prInfo *PRInfo, verbose b
 	// Add the actual diff content
 	patchBuilder.Write(diffContent)
 
-	if err := os.WriteFile(patchFile, []byte(patchBuilder.String()), 0644); err != nil {
+	if err := os.WriteFile(patchFile, []byte(patchBuilder.String()), constants.FilePermPublic); err != nil {
 		return "", fmt.Errorf("failed to write patch file: %w", err)
 	}
 

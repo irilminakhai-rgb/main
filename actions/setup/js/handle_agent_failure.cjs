@@ -6,17 +6,27 @@ const { sanitizeContent } = require("./sanitize_content.cjs");
 const { getDetectionCautionAlert, getFooterAgentFailureIssueMessage, getFooterAgentFailureCommentMessage, generateXMLMarker } = require("./messages.cjs");
 const { renderTemplate, renderTemplateFromFile, getPromptPath } = require("./messages_core.cjs");
 const { getCurrentBranch } = require("./get_current_branch.cjs");
-const { createExpirationLine, generateFooterWithExpiration } = require("./ephemerals.cjs");
+const { createExpirationLine, extractExpirationDate, generateFooterWithExpiration } = require("./ephemerals.cjs");
 const { MAX_SUB_ISSUES, getSubIssueCount } = require("./sub_issue_helpers.cjs");
 const { formatMissingData, formatMissingTools } = require("./missing_info_formatter.cjs");
 const { generateHistoryUrl } = require("./generate_history_link.cjs");
 const { AWF_INFRA_LINE_RE } = require("./log_parser_shared.cjs");
 const { resolveFirewallAuditLogPath, parseMaxEffectiveTokensFromAuditLog, parseEffectiveTokensErrorInfoFromAuditLog, resolveEffectiveTokensFailureState } = require("./effective_tokens_context.cjs");
-const { formatET } = require("./effective_tokens.cjs");
+const { formatET, buildETComputationTable } = require("./effective_tokens.cjs");
+const { parseTokenUsageJsonl, generateTokenUsageSummary } = require("./parse_mcp_gateway_log.cjs");
+const { readDedupedTokenUsage, TOKEN_USAGE_PATHS } = require("./parse_token_usage.cjs");
 const fs = require("fs");
 const path = require("path");
 
 const DEFAULT_ACTION_FAILURE_ISSUE_EXPIRES_HOURS = 24 * 7;
+const DEFAULT_OTEL_JSONL_PATH = "/tmp/gh-aw/otel.jsonl";
+// Engine-side 429/rate-limit signatures:
+// - HTTP 429 accompanied by "too many requests"/"rate limit" phrasing
+// - provider error codes like rate_limit_error / rate_limit_exceeded
+// - Copilot/CAPI "CAPIError: 429" and utility-model quota text
+// - retry wrapper text that includes the canonical "Failed to get response..." phrase
+const ENGINE_RATE_LIMIT_429_RE =
+  /(?:\b429\b[\s\S]{0,120}(?:too many requests|rate[\s-]*limit)|rate_limit_(?:error|exceeded)|capierror:\s*429|failed to get response from the ai model[\s\S]{0,120}\b429\b|exceeded your rate limit for utility models)/i;
 
 /**
  * Parse action failure issue expiration from environment.
@@ -92,6 +102,201 @@ async function findPullRequestForCurrentBranch() {
     core.warning(`Failed to find pull request for current branch: ${getErrorMessage(error)}`);
     return null;
   }
+}
+
+/**
+ * Parse HTML comment metadata into key/value pairs.
+ * @param {string} body - Body text to inspect
+ * @param {string} markerKey - Marker key that must be present in the comment
+ * @returns {Record<string, string>|null} Parsed metadata or null when not found
+ */
+function parseHTMLCommentMetadata(body, markerKey) {
+  if (!body) {
+    return null;
+  }
+
+  for (const match of body.matchAll(/<!--\s*([\s\S]*?)\s*-->/g)) {
+    const content = match[1].trim();
+    if (!content.includes(`${markerKey}:`)) {
+      continue;
+    }
+
+    /** @type {Record<string, string>} */
+    const metadata = {};
+    const pairMatches = [...content.matchAll(/(?:^|,\s*)([a-zA-Z0-9_-]+):\s*/g)];
+    for (let index = 0; index < pairMatches.length; index += 1) {
+      const pairMatch = pairMatches[index];
+      const nextPairMatch = pairMatches[index + 1];
+      const valueStart = (pairMatch.index || 0) + pairMatch[0].length;
+      const valueEnd = nextPairMatch ? nextPairMatch.index || content.length : content.length;
+      metadata[pairMatch[1]] = content.slice(valueStart, valueEnd).trim();
+    }
+
+    if (metadata[markerKey]) {
+      return metadata;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Build the stable category set used to match failure issues precisely.
+ * @param {Object} options - Active failure signals
+ * @returns {string[]} Sorted failure categories
+ */
+function buildFailureMatchCategories(options) {
+  const categories = [];
+
+  if (options.isTimedOut) categories.push("timed_out");
+  if (options.hasAssignmentErrors) categories.push("assignment_errors");
+  if (options.hasAssignCopilotFailures) categories.push("assign_copilot_failures");
+  if (options.hasCreateDiscussionErrors) categories.push("create_discussion_errors");
+  if (options.hasCodePushFailures) categories.push("code_push_failures");
+  if (options.hasRepoMemoryValidationErrors) categories.push("repo_memory_validation_errors");
+  if (options.hasPushRepoMemoryFailure) categories.push("push_repo_memory_failure");
+  if (options.hasMissingSafeOutputs) categories.push("missing_safe_outputs");
+  if (options.hasReportIncomplete) categories.push("report_incomplete");
+  if (options.hasMissingTool) categories.push("missing_tool");
+  if (options.hasMissingData) categories.push("missing_data");
+  if (options.hasCacheMissMisconfiguration) categories.push("cache_miss_misconfiguration");
+  if (options.secretVerificationFailed) categories.push("secret_verification_failed");
+  if (options.inferenceAccessError) categories.push("inference_access_error");
+  if (options.mcpPolicyError) categories.push("mcp_policy_error");
+  if (options.modelNotSupportedError) categories.push("model_not_supported_error");
+  if (options.effectiveTokensRateLimitError) categories.push("effective_tokens_rate_limit_error");
+  if (options.hasAppTokenMintingFailed) categories.push("app_token_minting_failed");
+  if (options.hasLockdownCheckFailed) categories.push("lockdown_check_failed");
+  if (options.hasStaleLockFileFailed) categories.push("stale_lock_file_failed");
+
+  if (options.agentConclusion === "failure" && !options.isTimedOut) {
+    categories.push("agent_failure");
+  }
+
+  return categories.sort();
+}
+
+/**
+ * Generate a precise failure-match marker for failure issue bodies.
+ * @param {Object} options - Marker options
+ * @param {string} options.workflowId - Workflow identifier
+ * @param {string} options.branch - Triggering branch
+ * @param {number|undefined} options.pullRequestNumber - Triggering pull request number
+ * @param {string[]} options.failureCategories - Sorted failure categories
+ * @returns {string} HTML comment marker
+ */
+function generateFailureMatchMarker(options) {
+  const { workflowId, branch, pullRequestNumber, failureCategories } = options;
+  const parts = ["gh-aw-failure-issue: true", `workflow_id: ${workflowId}`, `branch: ${branch || ""}`, `failure_categories: ${failureCategories.join("|")}`];
+
+  if (pullRequestNumber) {
+    parts.push(`pull_request: ${pullRequestNumber}`);
+  }
+
+  return `<!-- ${parts.join(", ")} -->`;
+}
+
+/**
+ * Determine whether an existing issue body matches the current failure precisely.
+ * @param {string} body - Existing issue body
+ * @param {Object} options - Match criteria
+ * @param {string} options.workflowId - Workflow identifier
+ * @param {string} options.branch - Triggering branch
+ * @param {number|undefined} options.pullRequestNumber - Triggering pull request number
+ * @param {string[]} options.failureCategories - Sorted failure categories
+ * @returns {boolean} True when the issue body matches and is not expired
+ */
+function isReusableFailureIssue(body, options) {
+  if (!body) {
+    return false;
+  }
+
+  const expirationDate = extractExpirationDate(body);
+  if (expirationDate && expirationDate.getTime() <= Date.now()) {
+    return false;
+  }
+
+  const workflowMarker = parseHTMLCommentMetadata(body, "gh-aw-agentic-workflow");
+  if (!workflowMarker || workflowMarker.workflow_id !== options.workflowId) {
+    return false;
+  }
+
+  const failureMarker = parseHTMLCommentMetadata(body, "gh-aw-failure-issue");
+  if (!failureMarker) {
+    return false;
+  }
+
+  if ((failureMarker.workflow_id || "") !== options.workflowId) {
+    return false;
+  }
+  if ((failureMarker.branch || "") !== (options.branch || "")) {
+    return false;
+  }
+
+  const expectedPullRequest = options.pullRequestNumber ? String(options.pullRequestNumber) : "";
+  if ((failureMarker.pull_request || "") !== expectedPullRequest) {
+    return false;
+  }
+
+  return (failureMarker.failure_categories || "") === options.failureCategories.join("|");
+}
+
+/**
+ * Find an existing open failure issue that exactly matches the current failure metadata.
+ * @param {Object} options - Search options
+ * @param {string} options.owner - Repository owner
+ * @param {string} options.repo - Repository name
+ * @param {string} options.issueTitle - Failure issue title
+ * @param {string} options.workflowId - Workflow identifier
+ * @param {string} options.branch - Triggering branch
+ * @param {number|undefined} options.pullRequestNumber - Triggering pull request number
+ * @param {string[]} options.failureCategories - Sorted failure categories
+ * @returns {Promise<{number: number, html_url: string} | null>} Matching issue or null
+ */
+async function findExistingFailureIssue(options) {
+  const { owner, repo, issueTitle, workflowId, branch, pullRequestNumber, failureCategories } = options;
+  const searchQuery = `repo:${owner}/${repo} is:issue is:open label:agentic-workflows in:title "${issueTitle}"`;
+  const perPage = 100;
+
+  for (let page = 1; ; page += 1) {
+    const searchResult = await github.rest.search.issuesAndPullRequests({
+      q: searchQuery,
+      per_page: perPage,
+      page,
+    });
+
+    for (const item of searchResult.data.items) {
+      let body = typeof item.body === "string" ? item.body : "";
+      if (!body) {
+        const issueResult = await github.rest.issues.get({
+          owner,
+          repo,
+          issue_number: item.number,
+        });
+        body = issueResult.data.body || "";
+      }
+
+      if (
+        isReusableFailureIssue(body, {
+          workflowId,
+          branch,
+          pullRequestNumber,
+          failureCategories,
+        })
+      ) {
+        return {
+          number: item.number,
+          html_url: item.html_url,
+        };
+      }
+    }
+
+    if (searchResult.data.items.length < perPage) {
+      break;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -636,7 +841,7 @@ function buildMissingDataContext(cacheMemoryEnabled, items) {
  * Load missing_tool messages from agent output.
  * Returns an empty array when the output file doesn't exist, cannot be parsed, or has no missing_tool items.
  * @param {Array<any>} [items] - Optional pre-loaded agent output items. When provided, avoids re-reading the output file.
- * @returns {Array<{tool: string|null, reason: string, alternatives?: string|null}>} Array of missing tool messages
+ * @returns {Array<{tool: string|null, reason: string, alternatives?: string|null, denied_commands: Array<string>}>} Array of missing tool messages
  */
 function loadMissingToolMessages(items) {
   try {
@@ -658,6 +863,7 @@ function loadMissingToolMessages(items) {
             tool: item.tool || null,
             reason: item.reason,
             alternatives: item.alternatives || null,
+            denied_commands: Array.isArray(item.denied_commands) ? item.denied_commands : [],
           });
         }
       }
@@ -691,6 +897,62 @@ function buildMissingToolContext(items) {
   context += "\n\n";
 
   return context;
+}
+
+/**
+ * Build permission denied context string when the agent reported numerous permission denied errors.
+ * Reads denied_commands from any missing_tool message with tool === "tool/permission".
+ * @param {Array<any>} [items] - Optional pre-loaded agent output items.
+ * @param {string} [workflowId] - Workflow ID for the suggested fix prompt placeholder.
+ * @returns {string} Formatted permission denied context, or empty string if not applicable.
+ */
+function buildPermissionDeniedContext(items, workflowId) {
+  const missingToolMessages = loadMissingToolMessages(items);
+
+  const isPermissionDeniedItem = m => m.tool === "tool/permission" && Array.isArray(m.denied_commands) && m.denied_commands.length > 0;
+  const permissionItems = missingToolMessages.filter(isPermissionDeniedItem);
+
+  if (permissionItems.length === 0) {
+    return "";
+  }
+
+  // Aggregate denied commands across all permission items and deduplicate.
+  const allDenied = new Set();
+  for (const item of permissionItems) {
+    for (const cmd of item.denied_commands) {
+      if (cmd) allDenied.add(cmd);
+    }
+  }
+
+  if (allDenied.size === 0) {
+    return "";
+  }
+
+  core.info(`Found ${allDenied.size} denied command(s) in permission_denied context`);
+
+  const deniedArray = [...allDenied];
+  const deniedCommandsList = deniedArray.map(cmd => `- \`${cmd}\``).join("\n");
+  const deniedCommandsInline = deniedArray.map(cmd => `\`${cmd}\``).join(", ");
+  const deniedCount = String(deniedArray.length);
+
+  try {
+    const templatePath = getPromptPath("permission_denied_context.md");
+    const template = fs.readFileSync(templatePath, "utf8");
+    const rendered = renderTemplate(template, {
+      denied_count: deniedCount,
+      denied_commands_list: deniedCommandsList,
+      denied_commands_inline: deniedCommandsInline,
+      workflow_id: workflowId || "the workflow",
+    });
+    return "\n" + rendered;
+  } catch {
+    // Template not available — return inline fallback message
+    return (
+      `\n**🚫 Repeated Permission Denied**: The agent was denied permission for ${deniedCount} command(s).\n\n` +
+      `**Denied Commands:**\n${deniedCommandsList}\n\n` +
+      `Update the workflow prompt to use built-in tools instead of the denied commands.\n`
+    );
+  }
 }
 
 /**
@@ -840,6 +1102,80 @@ function buildModelNotSupportedErrorContext(hasModelNotSupportedError) {
 }
 
 /**
+ * Detect HTTP 429/rate-limit engine failures in text payloads.
+ * @param {string} content
+ * @returns {boolean}
+ */
+function hasEngineRateLimit429Signal(content) {
+  if (!content) {
+    return false;
+  }
+  return ENGINE_RATE_LIMIT_429_RE.test(content);
+}
+
+/**
+ * Detect HTTP 429/rate-limit engine failures from OTLP JSONL mirror payloads.
+ * @param {string} [otelJsonlPathOverride]
+ * @returns {boolean}
+ */
+function hasEngineRateLimit429InOTELMirror(otelJsonlPathOverride) {
+  const otelJsonlPath = otelJsonlPathOverride || process.env.GH_AW_OTEL_JSONL_PATH || DEFAULT_OTEL_JSONL_PATH;
+  try {
+    if (!fs.existsSync(otelJsonlPath)) {
+      return false;
+    }
+    const content = fs.readFileSync(otelJsonlPath, "utf8");
+    return hasEngineRateLimit429Signal(content);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build dedicated context for engine 429/rate-limit failures.
+ * @param {string} engineLabel
+ * @returns {string}
+ */
+function buildEngineRateLimit429Context(engineLabel) {
+  const normalizedEngineLabel = engineLabel.trim() || "AI";
+  const templatePath = getPromptPath("engine_rate_limit_429.md");
+  try {
+    return "\n" + renderTemplateFromFile(templatePath, { engine_label: normalizedEngineLabel });
+  } catch {
+    return (
+      `\n**🚦 Engine Rate Limited (HTTP 429)**: The ${normalizedEngineLabel} engine hit provider rate limits and could not complete this run.\n\n` +
+      "This signal was detected from engine runtime logs/OTLP telemetry.\n\n" +
+      "Retry after a short delay. If this recurs, reduce concurrent runs or review provider quota/rate-limit policies.\n"
+    );
+  }
+}
+
+/**
+ * Read and render token usage from token-usage.jsonl for inclusion in the ET computation table.
+ * Returns null gracefully when files are absent, empty, or unparseable.
+ * @returns {string | null} Pre-rendered per-model markdown table, or null
+ */
+function readTokenUsageMarkdown() {
+  try {
+    const readablePaths = TOKEN_USAGE_PATHS.filter(p => {
+      try {
+        return fs.existsSync(p) && fs.statSync(p).size > 0;
+      } catch {
+        return false;
+      }
+    });
+    if (readablePaths.length === 0) return null;
+    const content = readDedupedTokenUsage(readablePaths);
+    if (!content.trim()) return null;
+    const tokenSummary = parseTokenUsageJsonl(content);
+    if (!tokenSummary) return null;
+    return generateTokenUsageSummary(tokenSummary) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Build a context string when ET budget exhaustion/rate-limit is detected from gateway logs.
  * @param {boolean} hasEffectiveTokensRateLimitError
  * @param {string} effectiveTokens
@@ -861,9 +1197,32 @@ function buildEffectiveTokensRateLimitErrorContext(hasEffectiveTokensRateLimitEr
   };
   const usageLine = effectiveTokens ? `\n- Effective tokens used: \`${formatEffectiveTokensForMessage(effectiveTokens)}\`` : "";
   const budgetLine = maxEffectiveTokens ? `\n- Configured ET budget: \`${formatEffectiveTokensForMessage(maxEffectiveTokens)}\`` : "";
-  const runLine = runUrl ? `\n- Run: ${runUrl}` : "";
+  const runLine = runUrl ? `\n- Run: [${runUrl}](${runUrl})` : "";
 
-  return `\n**⛔ Effective Token Budget Exhausted**: The run failed due to effective-token budget/rate-limit enforcement in the API proxy.${usageLine}${budgetLine}${runLine}\n\nPrefer ET budget controls for diagnosis instead of run-count heuristics. You can tune this limit with \`max-effective-tokens\` in workflow frontmatter.\n`;
+  const etTableSection = buildETComputationTable(effectiveTokens, readTokenUsageMarkdown());
+  const templateName = "effective_tokens_rate_limit_error.md";
+  let templatePath = "";
+  try {
+    templatePath = getPromptPath(templateName);
+  } catch (error) {
+    throw new Error(`failed to resolve template path for ${templateName} (${getErrorMessage(error)}); ` + "ensure RUNNER_TEMP or GH_AW_PROMPTS_DIR is set and the template file exists");
+  }
+
+  try {
+    return (
+      "\n" +
+      renderTemplateFromFile(templatePath, {
+        et_spec_link: "https://github.github.com/gh-aw/reference/effective-tokens-specification/",
+        token_opt_link: "https://github.com/github/gh-aw/blob/main/.github/aw/token-optimization.md",
+        usage_line: usageLine,
+        budget_line: budgetLine,
+        run_line: runLine,
+        et_table_section: etTableSection,
+      })
+    );
+  } catch (error) {
+    throw new Error(`failed to render template at ${templatePath}: ${getErrorMessage(error)}; ` + "verify template syntax and required placeholders: " + "et_spec_link, token_opt_link, usage_line, budget_line, run_line, et_table_section");
+  }
 }
 
 /**
@@ -1188,6 +1547,13 @@ function buildEngineFailureContext() {
       return "";
     }
 
+    // Special handling for provider-side 429/rate-limit failures. These can appear
+    // in agent stdio output or only in mirrored OTLP telemetry payloads.
+    if (hasEngineRateLimit429Signal(logContent) || hasEngineRateLimit429InOTELMirror()) {
+      core.info("Detected engine HTTP 429/rate-limit signal — using dedicated context message");
+      return buildEngineRateLimit429Context(engineLabel);
+    }
+
     const errorMessages = new Set();
 
     for (const line of lines) {
@@ -1205,10 +1571,27 @@ function buildEngineFailureContext() {
         continue;
       }
 
+      // AWF startup failures can appear as "[ERROR] Failed to start ...".
+      // Exclude generic wrapper [ERROR] lines (e.g., command completion/exit noise)
+      // because they are infrastructure output and don't provide actionable startup context.
+      const awfStartupBracketErrorMatch = line.match(/^\[ERROR\]\s*((?:Failed to start|dependency failed to start:).+)$/);
+      if (awfStartupBracketErrorMatch) {
+        errorMessages.add(awfStartupBracketErrorMatch[1].trim());
+        continue;
+      }
+
       // Fatal errors: "Fatal: <message>" or "FATAL: <message>"
       const fatalMatch = line.match(/^(?:FATAL|Fatal):\s*(.+)$/);
       if (fatalMatch) {
         errorMessages.add(fatalMatch[1].trim());
+        continue;
+      }
+
+      // AWF docker-compose dependency failures surface this root-cause line without
+      // an explicit log-level prefix.
+      const awfDependencyFailureMatch = line.match(/^dependency failed to start:\s*(.+)$/);
+      if (awfDependencyFailureMatch) {
+        errorMessages.add(`dependency failed to start: ${awfDependencyFailureMatch[1].trim()}`);
         continue;
       }
 
@@ -1293,6 +1676,209 @@ function buildEngineFailureContext() {
   } catch (error) {
     core.info(`Failed to read agent-stdio.log for engine failure context: ${getErrorMessage(error)}`);
     return "";
+  }
+}
+
+/** Cascade detection constants */
+const CASCADE_WINDOW_MINUTES = 60;
+const CASCADE_WINDOW_MS = CASCADE_WINDOW_MINUTES * 60 * 1000;
+const CASCADE_THRESHOLD = 10;
+const CASCADE_ROLLUP_TITLE = "[aw] Failure cascade detected";
+const CASCADE_LABEL = "cascade-suspected";
+const CASCADE_ROLLUP_LABEL = "cascade-rollup";
+/** Matches the exact title pattern produced by handle_agent_failure for individual failure issues */
+const FAILURE_TITLE_PATTERN = /^\[aw\] .+ failed$/;
+
+/**
+ * Ensure a GitHub label exists in the repository, creating it with a deterministic
+ * pastel color if it does not exist yet. Failures are non-fatal (logged as warnings).
+ * @param {string} owner
+ * @param {string} repo
+ * @param {string} labelName
+ * @returns {Promise<void>}
+ */
+async function ensureLabelExists(owner, repo, labelName) {
+  try {
+    await github.rest.issues.getLabel({ owner, repo, name: labelName });
+  } catch (err) {
+    // 404 → label does not exist, create it
+    const statusCode = err && typeof err === "object" && "status" in err ? /** @type {any} */ err.status : undefined;
+    if (statusCode !== 404) {
+      core.warning(`Could not check label "${labelName}": ${getErrorMessage(err)}`);
+      return;
+    }
+    try {
+      // Derive a deterministic pastel color from the label name
+      let hash = 0;
+      for (let i = 0; i < labelName.length; i++) {
+        hash = (hash * 31 + labelName.charCodeAt(i)) >>> 0;
+      }
+      const r = 128 + (hash & 0x3f);
+      const g = 128 + ((hash >> 6) & 0x3f);
+      const b = 128 + ((hash >> 12) & 0x3f);
+      const color = ((r << 16) | (g << 8) | b).toString(16).padStart(6, "0");
+      await github.rest.issues.createLabel({ owner, repo, name: labelName, color });
+      core.info(`✓ Created label "${labelName}" (#${color})`);
+    } catch (createErr) {
+      core.warning(`Could not create label "${labelName}": ${getErrorMessage(createErr)}`);
+    }
+  }
+}
+
+/**
+ * Detect whether a failure cascade is active by counting `[aw] * failed` issues
+ * created within the last CASCADE_WINDOW_MINUTES minutes.
+ *
+ * @param {string} owner
+ * @param {string} repo
+ * @returns {Promise<Array<{number: number, title: string, html_url: string, created_at: string}>>}
+ *   Issues that belong to the cascade window (may be empty).
+ */
+async function findRecentFailureIssues(owner, repo) {
+  const windowStart = new Date(Date.now() - CASCADE_WINDOW_MS);
+  const since = windowStart.toISOString().slice(0, 19) + "Z"; // e.g. "2026-05-22T02:00:00Z"
+
+  // GitHub search API supports `created:>=YYYY-MM-DDTHH:MM:SSZ`
+  const searchQuery = `repo:${owner}/${repo} is:issue is:open label:agentic-workflows "[aw]" "failed" in:title created:>=${since}`;
+
+  try {
+    const result = await github.rest.search.issuesAndPullRequests({
+      q: searchQuery,
+      per_page: 100,
+      sort: "created",
+      order: "asc",
+    });
+    return result.data.items
+      .filter(item => FAILURE_TITLE_PATTERN.test(item.title))
+      .map(item => ({
+        number: item.number,
+        title: item.title,
+        html_url: item.html_url,
+        created_at: item.created_at,
+      }));
+  } catch (err) {
+    core.warning(`Could not query recent failure issues for cascade detection: ${getErrorMessage(err)}`);
+    return [];
+  }
+}
+
+/**
+ * Find an existing open cascade rollup issue.
+ * @param {string} owner
+ * @param {string} repo
+ * @returns {Promise<{number: number, html_url: string} | null>}
+ */
+async function findExistingCascadeRollupIssue(owner, repo) {
+  const searchQuery = `repo:${owner}/${repo} is:issue is:open label:${CASCADE_ROLLUP_LABEL} in:title "${CASCADE_ROLLUP_TITLE}"`;
+  try {
+    const result = await github.rest.search.issuesAndPullRequests({
+      q: searchQuery,
+      per_page: 1,
+    });
+    if (result.data.total_count > 0) {
+      const item = result.data.items[0];
+      return { number: item.number, html_url: item.html_url };
+    }
+  } catch (err) {
+    core.warning(`Could not search for cascade rollup issue: ${getErrorMessage(err)}`);
+  }
+  return null;
+}
+
+/**
+ * Detect a failure cascade and, when one is active, create/update a rollup issue
+ * and add the `cascade-suspected` label to every issue in the cascade window
+ * (including the issue that was just created/updated, identified by `triggeringIssueNumber`).
+ *
+ * A cascade is active when ≥CASCADE_THRESHOLD `[aw] * failed` issues were filed
+ * within the last CASCADE_WINDOW_MINUTES minutes.
+ *
+ * @param {string} owner
+ * @param {string} repo
+ * @param {number} triggeringIssueNumber - The issue just created or updated by this run
+ * @returns {Promise<void>}
+ */
+async function detectAndHandleFailureCascade(owner, repo, triggeringIssueNumber) {
+  try {
+    const recentIssues = await findRecentFailureIssues(owner, repo);
+
+    // Ensure the triggering issue is included even if GitHub search indexing lags
+    const issueNumbers = new Set(recentIssues.map(i => i.number));
+    issueNumbers.add(triggeringIssueNumber);
+
+    if (issueNumbers.size < CASCADE_THRESHOLD) {
+      core.info(`Cascade check: ${issueNumbers.size} failure issue(s) in the last ${CASCADE_WINDOW_MINUTES} min (threshold: ${CASCADE_THRESHOLD}) — no cascade`);
+      return;
+    }
+
+    core.info(`⚠️ Cascade detected: ${issueNumbers.size} failure issues in the last ${CASCADE_WINDOW_MINUTES} min — creating rollup and labeling individual issues`);
+
+    // Ensure required labels exist
+    await ensureLabelExists(owner, repo, CASCADE_LABEL);
+    await ensureLabelExists(owner, repo, CASCADE_ROLLUP_LABEL);
+
+    // Build rollup body
+    const affectedList = recentIssues.map(i => `- [#${i.number}](${i.html_url}) — ${i.title}`).join("\n");
+    const windowStart = new Date(Date.now() - CASCADE_WINDOW_MS);
+    const rollupBody = [
+      `## ⚠️ Failure Cascade Detected`,
+      ``,
+      `**${issueNumbers.size} \`[aw] * failed\` issues** were filed within the last **${CASCADE_WINDOW_MINUTES} minutes** (since ${windowStart.toUTCString()}).`,
+      ``,
+      `This volume suggests a common root cause (e.g., lockfile drift, provider outage, infrastructure change) rather than isolated workflow failures.`,
+      ``,
+      `### Affected Workflows`,
+      ``,
+      affectedList || `_(none indexed yet — search indexing may lag)_`,
+      ``,
+      `### What to Do`,
+      ``,
+      `1. Identify the common root cause (check recent infra changes, provider status, lockfile drift).`,
+      `2. Once the root cause is resolved, batch-close the \`${CASCADE_LABEL}\`-labeled issues.`,
+      `3. Close this rollup issue when the cascade is resolved.`,
+      ``,
+      `### Labels`,
+      ``,
+      `Each individual failure issue in the cascade window has been labeled \`${CASCADE_LABEL}\` so you can filter and batch-close them once the root cause is patched.`,
+    ].join("\n");
+
+    // Create or update the cascade rollup issue
+    const existing = await findExistingCascadeRollupIssue(owner, repo);
+    if (existing) {
+      await github.rest.issues.update({
+        owner,
+        repo,
+        issue_number: existing.number,
+        body: rollupBody,
+      });
+      core.info(`✓ Updated cascade rollup issue #${existing.number}: ${existing.html_url}`);
+    } else {
+      const newRollup = await github.rest.issues.create({
+        owner,
+        repo,
+        title: CASCADE_ROLLUP_TITLE,
+        body: rollupBody,
+        labels: ["agentic-workflows", CASCADE_ROLLUP_LABEL],
+      });
+      core.info(`✓ Created cascade rollup issue #${newRollup.data.number}: ${newRollup.data.html_url}`);
+    }
+
+    // Add cascade-suspected label to every issue in the window
+    for (const number of issueNumbers) {
+      try {
+        await github.rest.issues.addLabels({
+          owner,
+          repo,
+          issue_number: number,
+          labels: [CASCADE_LABEL],
+        });
+        core.info(`✓ Labeled issue #${number} with "${CASCADE_LABEL}"`);
+      } catch (labelErr) {
+        core.warning(`Could not label issue #${number} with "${CASCADE_LABEL}": ${getErrorMessage(labelErr)}`);
+      }
+    }
+  } catch (err) {
+    core.warning(`Cascade detection failed (non-fatal): ${getErrorMessage(err)}`);
   }
 }
 
@@ -1599,6 +2185,7 @@ async function main() {
 
     // Try to find a pull request for the current branch
     const pullRequest = await findPullRequestForCurrentBranch();
+    const currentBranch = getCurrentBranch();
 
     // Generate history URL for linking to all failure issues created by this workflow
     const historyUrl = generateHistoryUrl({
@@ -1628,21 +2215,45 @@ async function main() {
     // Sanitize workflow name for title
     const sanitizedWorkflowName = sanitizeContent(workflowName, { maxLength: 100 });
     const issueTitle = `[aw] ${sanitizedWorkflowName} failed`;
+    const failureCategories = buildFailureMatchCategories({
+      agentConclusion,
+      isTimedOut,
+      hasAssignmentErrors,
+      hasAssignCopilotFailures,
+      hasCreateDiscussionErrors,
+      hasCodePushFailures,
+      hasRepoMemoryValidationErrors: repoMemoryValidationErrors.length > 0,
+      hasPushRepoMemoryFailure,
+      hasMissingSafeOutputs,
+      hasReportIncomplete,
+      hasMissingTool,
+      hasMissingData,
+      hasCacheMissMisconfiguration,
+      secretVerificationFailed: secretVerificationResult === "failed",
+      inferenceAccessError,
+      mcpPolicyError,
+      modelNotSupportedError,
+      effectiveTokensRateLimitError,
+      hasAppTokenMintingFailed,
+      hasLockdownCheckFailed,
+      hasStaleLockFileFailed,
+    });
 
-    core.info(`Checking for existing issue with title: "${issueTitle}"`);
-
-    // Search for existing open issue with this title and label
-    const searchQuery = `repo:${owner}/${repo} is:issue is:open label:agentic-workflows in:title "${issueTitle}"`;
+    core.info(`Checking for existing issue with precise metadata match for title: "${issueTitle}"`);
 
     try {
-      const searchResult = await github.rest.search.issuesAndPullRequests({
-        q: searchQuery,
-        per_page: 1,
+      const existingIssue = await findExistingFailureIssue({
+        owner,
+        repo,
+        issueTitle,
+        workflowId: workflowID,
+        branch: currentBranch,
+        pullRequestNumber: pullRequest?.number,
+        failureCategories,
       });
 
-      if (searchResult.data.total_count > 0) {
+      if (existingIssue) {
         // Issue exists, add a comment
-        const existingIssue = searchResult.data.items[0];
         core.info(`Found existing issue #${existingIssue.number}: ${existingIssue.html_url}`);
 
         // Read comment template
@@ -1703,6 +2314,8 @@ async function main() {
         // Build missing_tool context (only when report-as-failure is enabled for this signal type)
         const missingToolContext = missingToolReportAsFailure ? buildMissingToolContext(agentOutputResult.items) : "";
 
+        // Build permission denied context (denied commands list + fix prompt)
+        const permissionDeniedContext = buildPermissionDeniedContext(agentOutputResult.items, workflowID);
         // Build report_incomplete context
         const reportIncompleteContext = buildReportIncompleteContext(agentOutputResult.items);
 
@@ -1774,6 +2387,7 @@ async function main() {
           push_repo_memory_failure_context: pushRepoMemoryFailureContext,
           missing_data_context: missingDataContext,
           missing_tool_context: missingToolContext,
+          permission_denied_context: permissionDeniedContext,
           report_incomplete_context: reportIncompleteContext,
           missing_safe_outputs_context: missingSafeOutputsContext,
           engine_failure_context: engineFailureContext,
@@ -1816,6 +2430,9 @@ async function main() {
         });
 
         core.info(`✓ Added comment to existing issue #${existingIssue.number}`);
+
+        // Cascade detection: check for storm of failures within the window
+        await detectAndHandleFailureCascade(owner, repo, existingIssue.number);
       } else {
         // No existing issue, create a new one
         core.info("No existing issue found, creating a new one");
@@ -1823,9 +2440,6 @@ async function main() {
         // Read issue template
         const issueTemplatePath = getPromptPath("agent_failure_issue.md");
         const issueTemplate = fs.readFileSync(issueTemplatePath, "utf8");
-
-        // Get current branch information
-        const currentBranch = getCurrentBranch();
 
         // Build assignment errors context
         let assignmentErrorsContext = "";
@@ -1876,6 +2490,9 @@ async function main() {
 
         // Build report_incomplete context
         const reportIncompleteContext = buildReportIncompleteContext(agentOutputResult.items);
+
+        // Build permission denied context (denied commands list + fix prompt)
+        const permissionDeniedContext = buildPermissionDeniedContext(agentOutputResult.items, workflowID);
 
         // Build missing safe outputs context
         let missingSafeOutputsContext = "";
@@ -1946,6 +2563,7 @@ async function main() {
           push_repo_memory_failure_context: pushRepoMemoryFailureContext,
           missing_data_context: missingDataContext,
           missing_tool_context: missingToolContext,
+          permission_denied_context: permissionDeniedContext,
           report_incomplete_context: reportIncompleteContext,
           missing_safe_outputs_context: missingSafeOutputsContext,
           engine_failure_context: engineFailureContext,
@@ -1972,12 +2590,18 @@ async function main() {
           historyUrl: historyUrl || undefined,
         };
         const footer = getFooterAgentFailureIssueMessage(ctx);
+        const failureMatchMarker = generateFailureMatchMarker({
+          workflowId: workflowID,
+          branch: currentBranch,
+          pullRequestNumber: pullRequest?.number,
+          failureCategories,
+        });
 
         // Add expiration marker inside the quoted footer section using helper
         const footerWithExpires = generateFooterWithExpiration({
           footerText: footer,
           expiresHours: actionFailureIssueExpiresHours,
-          suffix: `\n\n${generateXMLMarker(workflowName, runUrl)}`,
+          suffix: `\n\n${generateXMLMarker(workflowName, runUrl)}\n${failureMatchMarker}`,
         });
 
         // Prepend detection caution alert (when present) so it appears first in the issue body
@@ -2006,6 +2630,9 @@ async function main() {
             // Continue even if linking fails
           }
         }
+
+        // Cascade detection: check for storm of failures within the window
+        await detectAndHandleFailureCascade(owner, repo, newIssue.data.number);
       }
     } catch (error) {
       core.warning(`Failed to create or update failure tracking issue: ${getErrorMessage(error)}`);
@@ -2032,11 +2659,25 @@ module.exports = {
   buildModelNotSupportedErrorContext,
   buildMissingDataContext,
   buildMissingToolContext,
+  buildPermissionDeniedContext,
   buildCredentialAuthErrorContext,
   buildEffectiveTokensRateLimitErrorContext,
+  hasEngineRateLimit429Signal,
+  hasEngineRateLimit429InOTELMirror,
+  buildEngineRateLimit429Context,
+  readTokenUsageMarkdown,
   parseFirewallAuthErrors,
   parseMaxEffectiveTokensFromAuditLog,
   parseEffectiveTokensErrorInfoFromAuditLog,
   getActionFailureIssueExpiresHours,
   hasAgentTerminalReasonCompleted,
+  detectAndHandleFailureCascade,
+  findRecentFailureIssues,
+  CASCADE_WINDOW_MINUTES,
+  CASCADE_WINDOW_MS,
+  CASCADE_THRESHOLD,
+  CASCADE_LABEL,
+  CASCADE_ROLLUP_LABEL,
+  CASCADE_ROLLUP_TITLE,
+  FAILURE_TITLE_PATTERN,
 };

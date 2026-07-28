@@ -1,4 +1,5 @@
 ---
+emoji: "📊"
 description: Scans agentic workflows daily for security vulnerabilities using zizmor, poutine, actionlint, and runner-guard
 on:
   schedule: daily
@@ -21,6 +22,8 @@ safe-outputs:
     labels: [security, automation]
     max: 4
     close-older-issues: true
+  add-comment:
+    max: 3
 timeout-minutes: 45
 strict: true
 imports:
@@ -28,7 +31,7 @@ imports:
     with:
       toolsets: [default, actions]
   - shared/reporting.md
-  - shared/observability-otlp.md
+  - shared/otlp.md
 steps:
   - name: Build gh-aw from source
     run: |
@@ -78,10 +81,10 @@ steps:
       
       # Run compile with all security scanner flags to download Docker images
       # Store the output in a file for inspection
-      "$GITHUB_WORKSPACE/gh-aw" compile --zizmor --poutine --actionlint --runner-guard 2>&1 | tee /tmp/gh-aw/compile-output.txt
+      "$GITHUB_WORKSPACE/gh-aw" compile --zizmor --poutine --actionlint --runner-guard 2>&1 | tee /tmp/gh-aw/agent/compile-output.txt
       
       echo "Compile with security tools completed"
-      echo "Output saved to /tmp/gh-aw/compile-output.txt"
+      echo "Output saved to /tmp/gh-aw/agent/compile-output.txt"
 
 ---
 
@@ -102,15 +105,15 @@ Daily scan all agentic workflow files with static analysis tools to identify sec
 ### Phase 0: Setup
 
 - All workflows have already been compiled with static analysis tools in previous steps
-- The compilation output is available at `/tmp/gh-aw/compile-output.txt`
+- The compilation output is available at `/tmp/gh-aw/agent/compile-output.txt`
 - You should read and analyze this file directly instead of running additional compilations
 
 ### Phase 1: Analyze Static Analysis Output
 
-The workflow has already compiled all workflows with static analysis tools (zizmor, poutine, actionlint) and saved the output to `/tmp/gh-aw/compile-output.txt`.
+The workflow has already compiled all workflows with static analysis tools (zizmor, poutine, actionlint) and saved the output to `/tmp/gh-aw/agent/compile-output.txt`.
 
 1. **Read Compilation Output**:
-   Read and parse the file `/tmp/gh-aw/compile-output.txt` which contains the JSON output from the compilation with all three static analysis tools.
+   Read and parse the file `/tmp/gh-aw/agent/compile-output.txt` which contains the JSON output from the compilation with all three static analysis tools.
    
    The output is JSON format with validation results for each workflow:
    - workflow: Name of the workflow file
@@ -393,10 +396,10 @@ Use the title `[static-analysis] Report - [DATE]` for the issue.
 
 ### Phase 6: Analyze Runner-Guard Findings
 
-Runner-guard has performed source-to-sink vulnerability scanning as part of the compile step. The results are included in the compilation output at `/tmp/gh-aw/compile-output.txt`.
+Runner-guard has performed source-to-sink vulnerability scanning as part of the compile step. The results are included in the compilation output at `/tmp/gh-aw/agent/compile-output.txt`.
 
 1. **Read Runner-Guard Output**:
-   Parse the runner-guard findings from `/tmp/gh-aw/compile-output.txt` — runner-guard findings are included alongside zizmor, poutine, and actionlint results (detection rules covering fork checkout exploits, expression injection, secret exfiltration, unpinned actions, AI config injection, and supply chain steganography).
+   Parse the runner-guard findings from `/tmp/gh-aw/agent/compile-output.txt` — runner-guard findings are included alongside zizmor, poutine, and actionlint results (detection rules covering fork checkout exploits, expression injection, secret exfiltration, unpinned actions, AI config injection, and supply chain steganography).
 
 2. **Analyze Findings**:
    - Parse the JSON to extract findings
@@ -407,11 +410,22 @@ Runner-guard has performed source-to-sink vulnerability scanning as part of the 
 3. **Create Issues for Critical/High Findings (max 3)**:
    For up to 3 of the most critical findings (by severity, then rule ID), create a GitHub issue.
 
-   Before creating issues:
-   - Search for existing open issues whose title contains `[static-analysis]` and the rule ID (e.g. `RGS-001`) to avoid duplicates
+   Before creating issues, apply the following deduplication logic for **each finding** (rule ID + affected file):
+
+   **Step A — Search for existing issues (open AND closed)**:
+   - Search for issues whose title contains `[static-analysis]` and the rule ID (e.g. `RGS-004`) **and** the affected file name
+   - Search both open and closed issues (use `state: open` and `state: closed` searches separately, or a combined search)
+   - A match is an issue whose title contains both the rule ID **and** the affected file path (or its basename)
+   - You may also search for the hidden fingerprint comment `<!-- static-analysis-fingerprint: <RuleID>:<AffectedFile> -->` in the issue body for more robust matching
+
+   **Step B — Decide what to do based on search results**:
+   - If a **closed** issue exists for the same rule ID + affected file → **skip** (do not recreate it; the finding was already reviewed and closed)
+   - If an **open** issue exists for the same rule ID + affected file → **add a comment** to the existing issue with the latest scan date and run link instead of creating a duplicate
+   - If **no issue** (open or closed) exists for the same rule ID + affected file → **create a new issue**
+
+   **Additional constraints**:
    - Only create issues for Critical and High severity findings
-   - Do not create an issue if a matching open issue already exists for the same rule ID
-   - Maximum 3 issues total across all runner-guard findings per run
+   - Maximum 3 new issues total across all runner-guard findings per run (comments on existing issues do not count toward this limit)
 
    Issue format:
    ```
@@ -436,6 +450,21 @@ Runner-guard has performed source-to-sink vulnerability scanning as part of the 
    ---
    *Detected by [runner-guard](https://github.com/Vigilant-LLC/runner-guard) v2.6.0 — CI/CD source-to-sink vulnerability scanner*
    *Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}*
+
+   <!-- static-analysis-fingerprint: <RuleID>:<AffectedFile> -->
+   ```
+
+   Comment format (when adding to an existing open issue):
+   ```
+   ## 🔄 Recurring Finding — <DATE>
+
+   This finding was detected again in today's static analysis scan.
+
+   **Workflow run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+   **File**: `<path>`
+   **Line**: <number>
+
+   This issue remains open. Please prioritize remediation to prevent recurring alerts.
    ```
 
 4. **Add to Discussion**:
@@ -498,6 +527,6 @@ A successful static analysis scan:
 - ✅ Reads and analyzes runner-guard source-to-sink findings
 - ✅ Creates up to 3 GitHub issues for Critical/High runner-guard findings (avoiding duplicates)
 
-Begin your static analysis scan now. Read and parse the compilation output from `/tmp/gh-aw/compile-output.txt`, analyze the findings from all four tools (zizmor, poutine, actionlint, runner-guard), cluster them, generate fix suggestions, create up to 3 issues for critical runner-guard findings, and create an issue with your complete analysis.
+Begin your static analysis scan now. Read and parse the compilation output from `/tmp/gh-aw/agent/compile-output.txt`, analyze the findings from all four tools (zizmor, poutine, actionlint, runner-guard), cluster them, generate fix suggestions, create up to 3 issues for critical runner-guard findings, and create an issue with your complete analysis.
 
 {{#runtime-import shared/noop-reminder.md}}

@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 name: Code Simplifier
 description: Analyzes recently modified code and creates pull requests with simplifications that improve clarity, consistency, and maintainability while preserving functionality
 on:
@@ -23,7 +24,7 @@ imports:
       labels: [refactoring, code-quality, automation]
       reviewers: [copilot]
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 network:
   allowed:
     - go

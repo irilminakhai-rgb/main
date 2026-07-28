@@ -30,13 +30,12 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/semverutil"
 )
 
 var copilotExecLog = logger.New("workflow:copilot_engine_execution")
 
 const customEngineCommandScriptPath = "/tmp/gh-aw/engine-command.sh"
-const nodeRuntimeResolutionCommand = `GH_AW_NODE_EXEC="${GH_AW_NODE_BIN:-}"; if [ -z "$GH_AW_NODE_EXEC" ] || [ ! -x "$GH_AW_NODE_EXEC" ]; then GH_AW_NODE_EXEC="$(command -v node 2>/dev/null || echo node)"; fi; "$GH_AW_NODE_EXEC"`
+const nodeRuntimeResolutionCommand = `GH_AW_NODE_EXEC="${GH_AW_NODE_BIN:-}"; if [ -z "$GH_AW_NODE_EXEC" ] || [ ! -x "$GH_AW_NODE_EXEC" ]; then GH_AW_NODE_EXEC="$(command -v node 2>/dev/null || true)"; fi; if [ -z "$GH_AW_NODE_EXEC" ]; then echo "node runtime missing on this runner — check runtimes.node in workflow YAML" >&2; exit 127; fi; "$GH_AW_NODE_EXEC"`
 
 // GetExecutionSteps returns the GitHub Actions steps for executing GitHub Copilot CLI
 func (e *CopilotEngine) GetExecutionSteps(workflowData *WorkflowData, logFile string) []GitHubActionStep {
@@ -263,7 +262,14 @@ func (e *CopilotEngine) GetExecutionSteps(workflowData *WorkflowData, logFile st
 		}
 		pathSetup := "touch " + AgentStepSummaryPath + "\n" +
 			"GH_AW_NODE_BIN=$(command -v node 2>/dev/null || true)\n" +
-			"export GH_AW_NODE_BIN"
+			"export GH_AW_NODE_BIN\n" +
+			// Export COPILOT_API_KEY via shell variable expansion so the sentinel
+			// value is never written as a literal next to a *_API_KEY key in the
+			// generated YAML env: block. GitHub Actions env: values are not
+			// shell-expanded, but this run: shell script is — $COPILOT_DUMMY_BYOK
+			// expands to the sentinel before sudo -E awf runs, and sudo -E preserves
+			// the variable for the AWF container.
+			"export COPILOT_API_KEY=\"$" + constants.CopilotBYOKDummyAPIKeyEnvVar + "\""
 		if customCommandScriptSetup != "" {
 			pathSetup = customCommandScriptSetup + "\n" + pathSetup
 		}
@@ -298,9 +304,10 @@ func (e *CopilotEngine) GetExecutionSteps(workflowData *WorkflowData, logFile st
 			preCommandSetup = customCommandScriptSetup + "\n" + preCommandSetup
 		}
 		command = fmt.Sprintf(`set -o pipefail
+printf '%%s' "$(date +%%s%%3N)" > %s
 touch %s
 (umask 177 && touch %s)
-%s%s 2>&1 | tee %s`, AgentStepSummaryPath, logFile, preCommandSetup, copilotCommand, logFile)
+%s%s 2>&1 | tee %s`, AgentCLIStartMsPath, AgentStepSummaryPath, logFile, preCommandSetup, copilotCommand, logFile)
 	}
 
 	// Use COPILOT_GITHUB_TOKEN: when the copilot-requests feature is enabled, use the GitHub
@@ -336,6 +343,7 @@ touch %s
 		"GITHUB_SERVER_URL": "${{ github.server_url }}",
 		"GITHUB_API_URL":    "${{ github.api_url }}",
 	}
+	injectWorkflowCallNetworkAllowedEnv(env, workflowData)
 
 	// When copilot-requests feature is enabled, set S2STOKENS=true to allow the Copilot CLI
 	// to accept GitHub App installation tokens (ghs_*) such as ${{ github.token }}.
@@ -380,7 +388,12 @@ touch %s
 		// actions/create-github-app-token calls ::add-mask:: on the token, and the
 		// GitHub Actions runner silently drops masked values in job outputs (runner v2.308+).
 		if workflowData.ParsedTools != nil && workflowData.ParsedTools.GitHub != nil && workflowData.ParsedTools.GitHub.GitHubApp != nil {
-			env["GITHUB_MCP_SERVER_TOKEN"] = "${{ steps.github-mcp-app-token.outputs.token }}"
+			tokenExpression := "${{ steps.github-mcp-app-token.outputs.token }}"
+			if workflowData.ParsedTools.GitHub.GitHubApp.shouldIgnoreMissingKey() {
+				customGitHubToken := getGitHubToken(workflowData.Tools["github"])
+				tokenExpression = combineTokenExpressions(tokenExpression, getEffectiveGitHubToken(customGitHubToken))
+			}
+			env["GITHUB_MCP_SERVER_TOKEN"] = tokenExpression
 		} else {
 			customGitHubToken := getGitHubToken(workflowData.Tools["github"])
 			// Use effective token with precedence: custom > default
@@ -439,14 +452,22 @@ touch %s
 	// so user-supplied env does not override this value.
 	env[constants.CopilotCLIIntegrationIDEnvVar] = constants.CopilotCLIIntegrationIDValue
 
-	// Inject the dummy COPILOT_API_KEY and AWF_REFLECT_ENABLED only when the AWF sandbox
-	// is active. The COPILOT_API_KEY triggers AWF's runtime BYOK detection path, which
-	// requires the api-proxy sidecar to be running. When sandbox.agent: false, no
-	// api-proxy is started, so injecting the key would break Copilot CLI authentication.
-	// Similarly, AWF_REFLECT_ENABLED tells the harness to skip the /reflect preflight
-	// when the api-proxy is not available.
+	// Inject the dummy BYOK sentinel and AWF_REFLECT_ENABLED only when the AWF sandbox
+	// is active. The COPILOT_API_KEY (set to this value) triggers AWF's runtime BYOK
+	// detection path, which requires the api-proxy sidecar to be running. When
+	// sandbox.agent: false, no api-proxy is started, so injecting the key would break
+	// Copilot CLI authentication. Similarly, AWF_REFLECT_ENABLED tells the harness to
+	// skip the /reflect preflight when the api-proxy is not available.
+	//
+	// To avoid secret-scanner false positives on generated lock files, the sentinel
+	// value is placed in COPILOT_DUMMY_BYOK (a non-*_API_KEY-shaped variable) in the
+	// env: block. COPILOT_API_KEY itself is exported in PathSetup via:
+	//   export COPILOT_API_KEY="$COPILOT_DUMMY_BYOK"
+	// Shell variable expansion runs before sudo -E awf executes, so COPILOT_API_KEY
+	// receives the correct value at runtime without ever appearing as a YAML key with
+	// a token-shaped literal value (GitHub Actions env: values are not shell-expanded).
 	if sandboxEnabled {
-		env["COPILOT_API_KEY"] = constants.CopilotBYOKDummyAPIKey
+		env[constants.CopilotBYOKDummyAPIKeyEnvVar] = constants.CopilotBYOKDummyAPIKey
 		env["AWF_REFLECT_ENABLED"] = "1"
 	}
 
@@ -511,24 +532,6 @@ touch %s
 	return steps
 }
 
-// generateCopilotErrorDetectionStep generates a single step that detects known Copilot CLI
-// errors by scanning the agent stdio log. It sets four outputs:
-//   - inference_access_error: token lacks inference access (policy access denied)
-//   - mcp_policy_error: MCP servers blocked by enterprise/organization policy
-//   - agentic_engine_timeout: process killed by signal (SIGTERM/SIGKILL/SIGINT), typically step timeout
-//   - model_not_supported_error: requested model unavailable for the subscription tier
-func generateCopilotErrorDetectionStep() GitHubActionStep {
-	var step []string
-
-	step = append(step, "      - name: Detect Copilot errors")
-	step = append(step, "        id: detect-copilot-errors")
-	step = append(step, "        if: always()")
-	step = append(step, "        continue-on-error: true")
-	step = append(step, "        run: node \"${RUNNER_TEMP}/gh-aw/actions/detect_copilot_errors.cjs\"")
-
-	return GitHubActionStep(step)
-}
-
 // copilotSupportsNoAskUser returns true when the effective Copilot CLI version supports the
 // --no-ask-user flag, which enables fully autonomous agentic runs by suppressing interactive prompts.
 //
@@ -536,8 +539,9 @@ func generateCopilotErrorDetectionStep() GitHubActionStep {
 // explicit version older than v1.0.19 must not emit --no-ask-user or the run will fail at startup.
 //
 // Special cases:
-//   - No version override (engineConfig is nil or has no Version): use DefaultCopilotVersion
-//     which is always ≥ CopilotNoAskUserMinVersion → returns true.
+//   - No version override (engineConfig is nil or has no Version): use
+//     DefaultCopilotVersion. This preserves existing behavior while avoiding drift if
+//     DefaultCopilotVersion is ever lowered below CopilotNoAskUserMinVersion.
 //   - "latest": always returns true (latest is always a new release).
 //   - Any semver string ≥ CopilotNoAskUserMinVersion: returns true.
 //   - Any semver string < CopilotNoAskUserMinVersion: returns false.
@@ -546,18 +550,12 @@ func copilotSupportsNoAskUser(engineConfig *EngineConfig) bool {
 	var versionStr string
 	if engineConfig != nil && engineConfig.Version != "" {
 		versionStr = engineConfig.Version
-	} else {
-		// No override → use the default, which is always ≥ the minimum.
-		return true
 	}
-
-	// "latest" means the newest release — always supports the flag.
-	if strings.EqualFold(versionStr, "latest") {
-		return true
-	}
-
-	minVersion := string(constants.CopilotNoAskUserMinVersion)
-	return semverutil.Compare(versionStr, minVersion) >= 0
+	return versionAtLeast(
+		versionStr,
+		string(constants.DefaultCopilotVersion),
+		string(constants.CopilotNoAskUserMinVersion),
+	)
 }
 
 // extractAddDirPaths extracts all directory paths from copilot args that follow --add-dir flags

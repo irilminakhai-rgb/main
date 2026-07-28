@@ -34,7 +34,9 @@ func (c *Compiler) buildInitialWorkflowData(
 	workflowData := &WorkflowData{
 		Name:                  toolsResult.workflowName,
 		FrontmatterName:       toolsResult.frontmatterName,
+		FrontmatterEmoji:      toolsResult.frontmatterEmoji,
 		FrontmatterYAML:       strings.Join(result.FrontmatterLines, "\n"),
+		FrontmatterFieldLines: result.FieldLines,
 		RawMarkdown:           result.Markdown,
 		Description:           c.extractDescription(result.Frontmatter),
 		Source:                c.extractSource(result.Frontmatter),
@@ -118,6 +120,17 @@ func (c *Compiler) buildInitialWorkflowData(
 	} else if rawVal, ok := result.Frontmatter["check-for-updates"]; ok {
 		if boolVal, ok := rawVal.(bool); ok && !boolVal {
 			workflowData.UpdateCheckDisabled = true
+		}
+	}
+
+	// Populate inline-sub-agents disable flag: explicit false is rejected during validation.
+	if toolsResult.parsedFrontmatter != nil && toolsResult.parsedFrontmatter.InlineSubAgents != nil {
+		workflowData.InlineSubAgentsDisabled = !*toolsResult.parsedFrontmatter.InlineSubAgents
+	} else if rawVal, ok := result.Frontmatter["inline-sub-agents"]; ok {
+		// Fall back to raw frontmatter parsing when full ParseFrontmatterConfig fails
+		// (e.g. due to unrecognized config shapes in other frontmatter sections).
+		if boolVal, ok := rawVal.(bool); ok {
+			workflowData.InlineSubAgentsDisabled = !boolVal
 		}
 	}
 

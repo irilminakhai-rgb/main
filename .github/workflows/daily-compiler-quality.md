@@ -1,49 +1,86 @@
 ---
-name: Daily Compiler Quality Check
-description: Analyzes compiler code daily to assess if it meets human-written quality standards, creates discussion reports, and uses cache memory to avoid re-analyzing unchanged files
 on:
   schedule: daily
-  workflow_dispatch:
+  workflow_dispatch: null
 permissions:
   contents: read
   discussions: read
   issues: read
   pull-requests: read
-tracker-id: daily-compiler-quality
-engine: copilot
 imports:
-  - uses: shared/daily-audit-base.md
-    with:
-      title-prefix: "[daily-compiler-quality] "
-      expires: 1d
-  - shared/go-source-analysis.md
-  - shared/observability-otlp.md
+- uses: shared/daily-audit-base.md
+  with:
+    expires: 1d
+    title-prefix: "[daily-compiler-quality] "
+- shared/go-source-analysis.md
+- shared/otlp.md
+safe-outputs:
+  create-discussion:
+    category: audits
+    close-older-discussions: true
+    expires: 1d
+    fallback-to-issue: true
+    max: 1
+    min-body-length: 200
+    title-prefix: "[daily-compiler-quality] "
+description: Analyzes compiler code daily to assess if it meets human-written quality standards, creates discussion reports, and uses cache memory to avoid re-analyzing unchanged files
+emoji: 📊
+engine: copilot
+experiments:
+  output_format:
+    analysis_type: mann_whitney
+    description: Tests whether a concise executive-summary report outperforms the current exhaustive per-file report on discussion engagement and token efficiency
+    guardrail_metrics:
+    - name: run_success_rate
+      threshold: ">=0.85"
+    - name: empty_output_rate
+      threshold: <=0.05
+    hypothesis: "H0: no change in discussion engagement. H1: concise variant achieves equal engagement with ≥30% fewer output tokens"
+    issue: 32390
+    metric: discussion_engagement_score
+    min_samples: 20
+    secondary_metrics:
+    - output_token_count
+    - run_duration_ms
+    - run_success_rate
+    start_date: "2026-05-16"
+    tags:
+    - output-quality
+    - token-efficiency
+    - daily-workflows
+    variants:
+    - detailed
+    - concise
+    weight:
+    - 50
+    - 50
+features:
+  copilot-requests: true
+name: Daily Compiler Quality Check
+strict: true
+timeout-minutes: 30
 tools:
+  bash:
+  - find pkg/workflow -name "compiler*.go" ! -name "*_test.go" -type f
+  - wc -l pkg/workflow/compiler*.go
+  - wc -l < pkg/workflow/
+  - "git log --since=\"7 days ago\" --format=\"%h %s\" -- pkg/workflow/compiler*.go"
+  - "git log --since=\"7 days ago\" --oneline --name-only -- pkg/workflow/compiler*.go"
+  - git log -1 --format=%H --
+  - mkdir -p /tmp/gh-aw/cache-memory/compiler-quality
+  - cat /tmp/gh-aw/cache-memory/
+  - cat > /tmp/gh-aw/cache-memory/
+  - jq
+  - mv /tmp/gh-aw/cache-memory/
+  - echo
+  - bc
+  cache-memory: true
   cli-proxy: true
   github:
     mode: gh-proxy
     toolsets:
-      - discussions
-  cache-memory: true
-  bash:
-    - "find pkg/workflow -name 'compiler*.go' ! -name '*_test.go' -type f"
-    - "wc -l pkg/workflow/compiler*.go"
-    - "wc -l < pkg/workflow/"
-    - "git log --since='7 days ago' --format='%h %s' -- pkg/workflow/compiler*.go"
-    - "git log --since='7 days ago' --oneline --name-only -- pkg/workflow/compiler*.go"
-    - "git log -1 --format=%H --"
-    - "mkdir -p /tmp/gh-aw/cache-memory/compiler-quality"
-    - "cat /tmp/gh-aw/cache-memory/"
-    - "cat > /tmp/gh-aw/cache-memory/"
-    - "jq"
-    - "mv /tmp/gh-aw/cache-memory/"
-    - "echo"
-    - "bc"
-timeout-minutes: 30
-strict: true
-features:
-  copilot-requests: true
-
+    - discussions
+tracker-id: daily-compiler-quality
 ---
 {{#runtime-import? .github/shared-instructions.md}}
 
@@ -314,6 +351,13 @@ Compare current analysis with previous analyses:
 
 Generate a comprehensive discussion report with findings.
 
+### Output Contract (Required)
+
+1. Emit **exactly one** `create_discussion` safe-output item.
+2. Do **not** emit placeholder or draft bodies (for example: `test`, `.`, `todo`, or similar short placeholders).
+3. Only emit `create_discussion` after the final report body is complete and fully rendered.
+4. The workflow enforces a **minimum 200-character body length**, so very short outputs (placeholder or otherwise) will fail safe-outputs.
+
 ### Discussion Title
 
 ```
@@ -342,6 +386,7 @@ Daily Compiler Code Quality Report - YYYY-MM-DD
 
 ---
 
+{{#if experiments.output_format == 'detailed' }}
 ### Files Analyzed Today
 
 <details>
@@ -518,6 +563,31 @@ Based on historical analysis, these files consistently score below 70:
    - Create documentation template
    - Ensure all exported functions have godoc comments
    - Add examples for complex functions
+
+{{/if}}
+{{#if experiments.output_format == 'concise' }}
+### Summary Table
+
+| File | Score | Rating | Top Issue |
+|------|-------|--------|-----------|
+| compiler_orchestrator.go | 82/100 | ✅ Good | File size 859 lines |
+| compiler_jobs.go | 78/100 | ✅ Good | Missing docstrings |
+| compiler_yaml.go | 68/100 | ⚠️ Acceptable | Weak error wrapping |
+[One row per file analyzed today — replace example rows with actual Serena analysis results]
+
+**Avg score**: 76/100 · **Files meeting threshold**: 2/3
+[Replace with real average score and threshold count from today's analysis]
+
+### Top 3 Issues
+1. File size — split `compiler_orchestrator.go` (859 lines)
+2. Missing godoc on 3 exported functions
+3. Weak error context in `compiler_yaml.go`
+[Replace with the actual top 3 issues identified across all analyzed files]
+
+### Recommended Action
+Priority: add godoc comments (estimated 30 min).
+[Replace with the single highest-priority actionable recommendation from today's analysis]
+{{/if}}
 
 ---
 

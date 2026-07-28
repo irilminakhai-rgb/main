@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -46,6 +47,7 @@ func TestBuildAWFConfigJSON(t *testing.T) {
 		// apiProxy section with enabled: true
 		assert.Contains(t, jsonStr, `"apiProxy"`, "should include apiProxy section")
 		assert.Contains(t, jsonStr, `"enabled":true`, "apiProxy should be enabled")
+		assert.Contains(t, jsonStr, fmt.Sprintf(`"maxRuns":%d`, constants.DefaultMaxRuns), "apiProxy should emit default maxRuns")
 		assert.Contains(t, jsonStr, fmt.Sprintf(`"maxEffectiveTokens":%d`, constants.DefaultMaxEffectiveTokens), "apiProxy should emit default maxEffectiveTokens")
 
 		// container.imageTag
@@ -117,6 +119,156 @@ func TestBuildAWFConfigJSON(t *testing.T) {
 		assert.Contains(t, jsonStr, `"maxEffectiveTokens":424242`, "apiProxy should emit configured maxEffectiveTokens")
 	})
 
+	t.Run("token steering is enabled by default in apiProxy config", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.Contains(t, jsonStr, `"enableTokenSteering":true`, "apiProxy should emit enableTokenSteering by default")
+	})
+
+	t.Run("token steering is disabled when max-effective-tokens is negative", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:                 "copilot",
+					MaxEffectiveTokens: -1,
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.NotContains(t, jsonStr, `"enableTokenSteering"`, "apiProxy should omit enableTokenSteering when max-effective-tokens is negative")
+		assert.NotContains(t, jsonStr, `"maxEffectiveTokens"`, "apiProxy should omit maxEffectiveTokens when negative (disabled)")
+	})
+
+	t.Run("token steering is skipped for unsupported AWF versions", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{
+						Enabled: true,
+						Version: "v0.25.43",
+					},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.NotContains(t, jsonStr, `"enableTokenSteering"`, "apiProxy should omit enableTokenSteering for unsupported AWF versions")
+	})
+
+	t.Run("configured max-runs is emitted in apiProxy config", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID:      "copilot",
+					MaxRuns: 37,
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.Contains(t, jsonStr, `"maxRuns":37`, "apiProxy should emit configured maxRuns")
+	})
+
+	t.Run("default max-runs is emitted when not configured", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.Contains(t, jsonStr, fmt.Sprintf(`"maxRuns":%d`, constants.DefaultMaxRuns), "apiProxy should emit default maxRuns when unset")
+	})
+
+	t.Run("engine token-weights multipliers are emitted in apiProxy modelMultipliers", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+					TokenWeights: &types.TokenWeights{
+						Multipliers: map[string]float64{
+							"gpt-5":      1.2,
+							"gpt-5-mini": 0.8,
+						},
+					},
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.Contains(t, jsonStr, `"modelMultipliers"`, "apiProxy should emit modelMultipliers")
+		assert.Contains(t, jsonStr, `"gpt-5":1.2`, "apiProxy should include configured model multiplier")
+		assert.Contains(t, jsonStr, `"gpt-5-mini":0.8`, "apiProxy should include configured model multiplier")
+	})
+
+	t.Run("apiProxy modelMultipliers omitted when engine token-weights multipliers are empty", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "copilot",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "copilot",
+					TokenWeights: &types.TokenWeights{
+						Multipliers: map[string]float64{},
+					},
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+		assert.NotContains(t, jsonStr, `"modelMultipliers"`, "apiProxy should omit modelMultipliers when empty")
+	})
+
 	t.Run("anthropic API target is included in apiProxy targets", func(t *testing.T) {
 		config := AWFCommandConfig{
 			EngineName:     "claude",
@@ -139,6 +291,51 @@ func TestBuildAWFConfigJSON(t *testing.T) {
 
 		assert.Contains(t, jsonStr, `"anthropic"`, "should include anthropic target")
 		assert.Contains(t, jsonStr, "corp-gateway.example.com", "should include the anthropic host")
+	})
+
+	t.Run("antigravity engine routes API target through gemini provider", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "antigravity",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{ID: "antigravity"},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+
+		assert.Contains(t, jsonStr, `"gemini"`, "should include gemini target for antigravity engine")
+		assert.Contains(t, jsonStr, "generativelanguage.googleapis.com", "should include default Gemini API hostname")
+		assert.NotContains(t, jsonStr, `"antigravity"`, "should not include unsupported antigravity target key")
+	})
+
+	t.Run("antigravity custom base URL maps to gemini provider target", func(t *testing.T) {
+		config := AWFCommandConfig{
+			EngineName:     "antigravity",
+			AllowedDomains: "github.com",
+			WorkflowData: &WorkflowData{
+				EngineConfig: &EngineConfig{
+					ID: "antigravity",
+					Env: map[string]string{
+						"ANTIGRAVITY_API_BASE_URL": "https://antigravity-proxy.internal.example.com/v1",
+					},
+				},
+				NetworkPermissions: &NetworkPermissions{
+					Firewall: &FirewallConfig{Enabled: true},
+				},
+			},
+		}
+
+		jsonStr, err := BuildAWFConfigJSON(config)
+		require.NoError(t, err)
+
+		assert.Contains(t, jsonStr, `"gemini"`, "should include gemini target for antigravity engine")
+		assert.Contains(t, jsonStr, "antigravity-proxy.internal.example.com", "should include host from ANTIGRAVITY_API_BASE_URL")
+		assert.NotContains(t, jsonStr, `"antigravity"`, "should not include unsupported antigravity target key")
 	})
 
 	t.Run("no API targets section when no custom endpoints are configured", func(t *testing.T) {
@@ -540,4 +737,87 @@ func TestBuildAWFCommand_ConfigFileWithPathSetup(t *testing.T) {
 	// Order must be: path setup → config write → AWF invocation
 	assert.Less(t, pathSetupIdx, configWriteIdx, "path setup must precede config file write")
 	assert.Less(t, configWriteIdx, awfIdx, "config file write must precede AWF invocation")
+}
+
+func TestBuildAWFCommand_WorkflowCallNetworkAllowedUpdaterUsesRunnerTempEnv(t *testing.T) {
+	config := AWFCommandConfig{
+		EngineName:     "copilot",
+		EngineCommand:  "copilot --prompt-file /tmp/prompt.txt",
+		LogFile:        "/tmp/gh-aw/agent-stdio.log",
+		AllowedDomains: "github.com",
+		WorkflowData: &WorkflowData{
+			On:           "workflow_call",
+			EngineConfig: &EngineConfig{ID: "copilot"},
+			NetworkPermissions: &NetworkPermissions{
+				Allowed:      []string{"defaults"},
+				AllowedInput: true,
+				Firewall:     &FirewallConfig{Enabled: true},
+			},
+		},
+	}
+
+	command := BuildAWFCommand(config)
+
+	assert.Contains(t, command, `os.environ.get("RUNNER_TEMP")`, "workflow_call network updater should resolve RUNNER_TEMP inside Python")
+	assert.NotContains(t, command, `Path("${RUNNER_TEMP}/gh-aw/awf-config.json")`, "workflow_call network updater should not embed an unexpanded RUNNER_TEMP literal")
+}
+
+// TestBuildAWFCommand_WritesAgentCLIStartTimestamp verifies that BuildAWFCommand
+// always emits a printf command that writes the epoch-ms timestamp to
+// AgentCLIStartMsPath at the very beginning of the run block, before any
+// PathSetup or config-file write, so sendJobConclusionSpan can use it as the
+// true start time of the Execute Agent CLI step.
+func TestBuildAWFCommand_WritesAgentCLIStartTimestamp(t *testing.T) {
+	tests := []struct {
+		name      string
+		pathSetup string
+	}{
+		{"with PathSetup", "touch " + AgentStepSummaryPath},
+		{"without PathSetup", ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			config := AWFCommandConfig{
+				EngineName:     "claude",
+				EngineCommand:  "claude --print",
+				LogFile:        "/tmp/gh-aw/agent-stdio.log",
+				AllowedDomains: "api.anthropic.com",
+				PathSetup:      tc.pathSetup,
+				WorkflowData: &WorkflowData{
+					EngineConfig: &EngineConfig{ID: "claude"},
+					NetworkPermissions: &NetworkPermissions{
+						Firewall: &FirewallConfig{Enabled: true},
+					},
+				},
+			}
+
+			command := BuildAWFCommand(config)
+
+			// The timestamp write must appear in the command.
+			assert.Contains(t, command, AgentCLIStartMsPath,
+				"command must write agent CLI start timestamp to %s", AgentCLIStartMsPath)
+			assert.Contains(t, command, "date +%s%3N",
+				"command must use date +%%s%%3N to capture epoch milliseconds")
+
+			// The timestamp write must appear before the AWF invocation so it captures
+			// the step start time rather than the time after AWF container setup.
+			tsIdx := strings.Index(command, AgentCLIStartMsPath)
+			awfIdx := strings.Index(command, "sudo -E awf")
+			assert.Less(t, tsIdx, awfIdx,
+				"timestamp write must appear before AWF invocation")
+
+			// The timestamp write must be the first substantive line after set -o pipefail.
+			pipefailIdx := strings.Index(command, "set -o pipefail")
+			assert.Less(t, pipefailIdx, tsIdx,
+				"set -o pipefail must appear before timestamp write")
+			// Nothing between set -o pipefail and the timestamp write should reference
+			// PathSetup content (timestamp must come first).
+			if tc.pathSetup != "" {
+				pathSetupIdx := strings.Index(command, tc.pathSetup)
+				assert.Greater(t, pathSetupIdx, tsIdx,
+					"timestamp write must appear before PathSetup content")
+			}
+		})
+	}
 }

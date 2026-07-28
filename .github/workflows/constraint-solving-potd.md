@@ -1,4 +1,5 @@
 ---
+emoji: "🧩"
 on:
   schedule: daily
   workflow_dispatch:
@@ -8,10 +9,11 @@ permissions:
 
 engine:
   id: copilot
+  model: claude-haiku-4.5
   bare: true
 
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   cache-memory: true

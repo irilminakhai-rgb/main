@@ -1,4 +1,5 @@
 ---
+emoji: "🧪"
 description: Daily exploratory testing of audit, logs, and compile tools in gh-aw CLI
 on:
   schedule: daily
@@ -28,7 +29,7 @@ imports:
       title-prefix: "[cli-tools-test] "
       expires: 3d
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # Daily CLI Tools Exploratory Tester
@@ -63,7 +64,6 @@ You have access to the `agentic-workflows` MCP tool which provides:
 - `audit` - Audit a workflow run and generate detailed report
 - `logs` - Download workflow logs with filtering and analysis
 - `compile` - Compile workflow markdown files to YAML
-- `list` - List all workflows in the repository
 - `status` - Get status and metadata for workflows
 
 **CRITICAL**: Use the MCP tool exclusively - do NOT try to run `gh aw` commands directly via bash as authentication is not configured for direct CLI usage.
@@ -87,7 +87,7 @@ Use the agentic-workflows MCP tool's "status" command to verify the server is op
 Get a comprehensive list of workflows to test:
 
 ```
-Use the agentic-workflows MCP tool's "list" command to enumerate all workflows in the repository.
+Use the agentic-workflows MCP tool's "status" command to enumerate all workflows in the repository.
 ```
 
 Expected output: List of workflow markdown files with metadata
@@ -428,14 +428,14 @@ Test whether compilation correctly detects changes:
 
 ```bash
 # Record current state
-ls -la .github/workflows/*.lock.yml > /tmp/before.txt
+ls -la .github/workflows/*.lock.yml > /tmp/gh-aw/agent/before.txt
 
 # Compile again without changes
 # Use the "compile" tool to recompile all workflows
 
 # Check if lock files changed
-ls -la .github/workflows/*.lock.yml > /tmp/after.txt
-diff /tmp/before.txt /tmp/after.txt
+ls -la .github/workflows/*.lock.yml > /tmp/gh-aw/agent/after.txt
+diff /tmp/gh-aw/agent/before.txt /tmp/gh-aw/agent/after.txt
 ```
 
 **Expected**: Lock files should not change if markdown source hasn't changed
@@ -538,7 +538,7 @@ Monitor resource consumption during testing:
 
 ```bash
 # Check disk usage
-df -h /tmp/gh-aw/
+df -h /tmp/gh-aw/agent/
 
 # Count log files downloaded
 find /tmp/gh-aw/aw-mcp/logs/ -type f | wc -l

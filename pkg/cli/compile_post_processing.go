@@ -35,6 +35,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,6 +71,7 @@ func generateDependabotManifestsWrapper(
 
 // generateMaintenanceWorkflowWrapper generates maintenance workflow if any workflow uses expires field
 func generateMaintenanceWorkflowWrapper(
+	ctx context.Context,
 	compiler *workflow.Compiler,
 	workflowDataList []*workflow.WorkflowData,
 	workflowsDir string,
@@ -89,12 +91,40 @@ func generateMaintenanceWorkflowWrapper(
 		repoConfig = nil
 	}
 
-	if err := workflow.GenerateMaintenanceWorkflow(workflowDataList, workflowsDir, compiler.GetVersion(), compiler.GetActionMode(), compiler.GetActionTag(), verbose, repoConfig, compiler.GetRepositorySlug()); err != nil {
+	if err := workflow.GenerateMaintenanceWorkflow(ctx, workflow.GenerateMaintenanceWorkflowOptions{
+		WorkflowDataList: workflowDataList,
+		WorkflowDir:      workflowsDir,
+		Version:          compiler.GetVersion(),
+		ActionMode:       compiler.GetActionMode(),
+		ActionTag:        compiler.GetActionTag(),
+		RepoConfig:       repoConfig,
+		RepoSlug:         compiler.GetRepositorySlug(),
+	}); err != nil {
 		if strict {
 			return fmt.Errorf("failed to generate maintenance workflow: %w", err)
 		}
 		// Non-strict mode: just report as warning
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to generate maintenance workflow: %v", err)))
+	}
+
+	return nil
+}
+
+// generateCentralSlashCommandWorkflowWrapper generates a single centralized
+// slash-command trigger workflow for all participating workflows.
+func generateCentralSlashCommandWorkflowWrapper(
+	ctx context.Context,
+	workflowDataList []*workflow.WorkflowData,
+	workflowsDir string,
+	strict bool,
+) error {
+	compilePostProcessingLog.Print("Generating centralized slash-command workflow")
+
+	if err := workflow.GenerateCentralSlashCommandWorkflow(ctx, workflowDataList, workflowsDir); err != nil {
+		if strict {
+			return fmt.Errorf("failed to generate centralized slash-command workflow: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to generate centralized slash-command workflow: %v", err)))
 	}
 
 	return nil
@@ -215,6 +245,38 @@ func displaySafeUpdateWarnings(compiler *workflow.Compiler, jsonOutput bool) {
 	for _, w := range warnings {
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(w))
 	}
+}
+
+// displayCentralizedSlashCommandRecommendation warns when a repository has many
+// slash commands still using non-centralized strategy.
+func displayCentralizedSlashCommandRecommendation(compiler *workflow.Compiler, workflowDataList []*workflow.WorkflowData, jsonOutput bool) {
+	if jsonOutput {
+		return
+	}
+
+	totalSlashCommands := 0
+	nonCentralizedSlashCommands := 0
+	for _, wd := range workflowDataList {
+		if wd == nil || len(wd.Command) == 0 {
+			continue
+		}
+		totalSlashCommands += len(wd.Command)
+		if !wd.CommandCentralized {
+			nonCentralizedSlashCommands += len(wd.Command)
+		}
+	}
+
+	if totalSlashCommands < 3 || nonCentralizedSlashCommands == 0 {
+		return
+	}
+
+	msg := fmt.Sprintf(
+		"Detected %d slash_command entries in this repository; %d are not using centralized routing. Consider setting `on.slash_command.strategy: centralized` to reduce duplicate triggers and route through `agentic_commands.yml`.",
+		totalSlashCommands,
+		nonCentralizedSlashCommands,
+	)
+	fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
+	compiler.IncrementWarningCount()
 }
 
 // pruneStaleActionCacheEntries removes stale gh-aw-actions entries from the

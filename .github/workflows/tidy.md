@@ -1,4 +1,5 @@
 ---
+emoji: "🧹"
 name: Tidy
 description: Automatically formats and tidies code files (Go, JS, TypeScript) when code changes are pushed or on command
 on:
@@ -6,6 +7,7 @@ on:
     - cron: 'daily around 7:00'  # ~7 AM UTC
   workflow_dispatch:
   slash_command:
+    strategy: centralized
     events: [pull_request_comment]
   reaction: "eyes"
   push:
@@ -32,7 +34,7 @@ network:
   allowed: ["defaults", "go"]
 
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:

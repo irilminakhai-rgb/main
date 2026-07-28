@@ -64,6 +64,7 @@ func ParseCheckoutConfigs(raw any) ([]*CheckoutConfig, error) {
 		currentTargets[key] = struct{}{}
 	}
 	if len(currentTargets) > 1 {
+		checkoutManagerLog.Printf("Rejecting checkout config: %d distinct current targets, only one allowed", len(currentTargets))
 		return nil, fmt.Errorf("only one checkout target may have current: true, found %d", len(currentTargets))
 	}
 
@@ -134,6 +135,7 @@ func checkoutConfigFromMap(m map[string]any) (*CheckoutConfig, error) {
 
 	// Validate mutual exclusivity of github-token and github-app
 	if cfg.GitHubToken != "" && cfg.GitHubApp != nil {
+		checkoutManagerLog.Print("Rejecting checkout config: github-token and github-app are mutually exclusive")
 		return nil, errors.New("checkout: github-token and github-app are mutually exclusive; use one or the other")
 	}
 
@@ -159,6 +161,9 @@ func checkoutConfigFromMap(m map[string]any) (*CheckoutConfig, error) {
 			cfg.FetchDepth = &depth
 		default:
 			return nil, errors.New("checkout.fetch-depth must be an integer")
+		}
+		if cfg.FetchDepth != nil && *cfg.FetchDepth < 0 {
+			return nil, errors.New("checkout.fetch-depth must be >= 0")
 		}
 	}
 
@@ -235,6 +240,14 @@ func checkoutConfigFromMap(m map[string]any) (*CheckoutConfig, error) {
 		cfg.Wiki = b
 	}
 
+	if v, ok := m["force-clean-git-credentials"]; ok {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, errors.New("checkout.force-clean-git-credentials must be a boolean")
+		}
+		cfg.CleanGitCredentials = b
+	}
+
 	return cfg, nil
 }
 
@@ -250,6 +263,7 @@ func checkoutConfigFromMap(m map[string]any) (*CheckoutConfig, error) {
 // so the placeholder substitution step can resolve them at runtime.
 func buildCheckoutsPromptContent(checkouts []*CheckoutConfig) string {
 	if len(checkouts) == 0 {
+		checkoutManagerLog.Print("buildCheckoutsPromptContent: no checkouts configured, returning empty content")
 		return ""
 	}
 	checkoutManagerLog.Printf("Building checkouts prompt content for %d checkout(s)", len(checkouts))

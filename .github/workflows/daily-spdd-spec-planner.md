@@ -1,4 +1,5 @@
 ---
+emoji: "📋"
 name: Daily SPDD Spec Planner
 description: Runs daily SPDD planning over repository specifications and creates a prioritized issue with actionable work items.
 on:
@@ -22,7 +23,7 @@ imports:
       labels: [spdd, specifications, planning, automation]
       assignees: [copilot]
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:
@@ -93,6 +94,7 @@ Use cache-memory at `/tmp/gh-aw/cache-memory/spdd-daily/rotation.json` to rotate
 - Process up to 5 files per run
 - Continue from next file on the next run
 - If cache is missing, initialize from the start of the sorted file list
+- Persist rotation state using the `write` tool at that exact path (do not use shell write commands for cache updates)
 
 ### SPDD Evaluation Rules
 

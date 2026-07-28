@@ -1,4 +1,5 @@
 ---
+emoji: "📋"
 name: Changeset Generator
 description: Automatically creates changeset files when PRs are labeled with 'changeset' or 'smoke' to document changes for release notes
 on:
@@ -14,7 +15,7 @@ permissions:
   issues: read
 engine:
   id: codex
-  model: gpt-5.4-mini
+  model: gpt-5.3-codex
 strict: true
 safe-outputs:
   push-to-pull-request-branch:
@@ -48,7 +49,7 @@ imports:
   - ../skills/jqschema/SKILL.md
 
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # Changeset Generator

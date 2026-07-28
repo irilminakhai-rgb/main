@@ -41,6 +41,12 @@ describe("add_comment", () => {
               html_url: "https://github.com/owner/repo/issues/42#issuecomment-12345",
             },
           }),
+          updateComment: async () => ({
+            data: {
+              id: 12345,
+              html_url: "https://github.com/owner/repo/issues/42#issuecomment-12345",
+            },
+          }),
           listComments: async () => ({ data: [] }),
         },
         pulls: {
@@ -94,6 +100,7 @@ describe("add_comment", () => {
     global.core = originalGlobals.core;
     global.github = originalGlobals.github;
     global.context = originalGlobals.context;
+    delete process.env.GH_AW_COMMENT_ID;
   });
 
   describe("target configuration", () => {
@@ -602,6 +609,84 @@ describe("add_comment", () => {
           comment_id: 777,
         })
       );
+    });
+
+    it("should update existing status comment when target=status is requested", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+      process.env.GH_AW_COMMENT_ID = "55555";
+
+      let capturedUpdateParams = null;
+      let createCommentCalled = false;
+      mockGithub.rest.issues.updateComment = async params => {
+        capturedUpdateParams = params;
+        return {
+          data: {
+            id: params.comment_id,
+            html_url: `https://github.com/${params.owner}/${params.repo}/issues/8535#issuecomment-${params.comment_id}`,
+          },
+        };
+      };
+      mockGithub.rest.issues.createComment = async () => {
+        createCommentCalled = true;
+        return {
+          data: {
+            id: 12345,
+            html_url: "https://github.com/owner/repo/issues/8535#issuecomment-12345",
+          },
+        };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ target: 'triggering' }); })()`);
+      const result = await handler({ type: "add_comment", body: "Final output", target: "status" }, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedUpdateParams).toEqual(
+        expect.objectContaining({
+          owner: "owner",
+          repo: "repo",
+          comment_id: 55555,
+        })
+      );
+      expect(createCommentCalled).toBe(false);
+      delete process.env.GH_AW_COMMENT_ID;
+    });
+
+    it("should update existing comment when comment-id alias is provided", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      let capturedUpdateParams = null;
+      let createCommentCalled = false;
+      mockGithub.rest.issues.updateComment = async params => {
+        capturedUpdateParams = params;
+        return {
+          data: {
+            id: params.comment_id,
+            html_url: `https://github.com/${params.owner}/${params.repo}/issues/8535#issuecomment-${params.comment_id}`,
+          },
+        };
+      };
+      mockGithub.rest.issues.createComment = async () => {
+        createCommentCalled = true;
+        return {
+          data: {
+            id: 12345,
+            html_url: "https://github.com/owner/repo/issues/8535#issuecomment-12345",
+          },
+        };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ target: 'triggering' }); })()`);
+      const result = await handler({ type: "add_comment", body: "Updated output", "comment-id": 55555 }, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedUpdateParams).toEqual(
+        expect.objectContaining({
+          owner: "owner",
+          repo: "repo",
+          comment_id: 55555,
+        })
+      );
+      expect(createCommentCalled).toBe(false);
     });
   });
 
@@ -1431,7 +1516,7 @@ describe("add_comment", () => {
       expect(result.warning).toContain("not found");
       expect(result.skipped).toBe(true);
       expect(warningCalls.length).toBeGreaterThan(0);
-      expect(warningCalls[0]).toContain("not found");
+      expect(warningCalls.some(w => w.toLowerCase().includes("not found"))).toBe(true);
       expect(errorCalls.length).toBe(0);
     });
 
@@ -1924,7 +2009,7 @@ describe("add_comment", () => {
       const result = await handler(message, resolvedTemporaryIds);
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain("Invalid explicit target number specified");
+      expect(result.error).toContain("Invalid item number");
     });
 
     it("should replace temporary IDs in comment body", async () => {
@@ -2163,7 +2248,8 @@ describe("add_comment", () => {
       const bodyIndex = capturedBody.indexOf("Comment body for warning case");
       expect(cautionIndex).toBeGreaterThanOrEqual(0);
       expect(cautionIndex).toBeLessThan(bodyIndex);
-      expect(capturedBody).toContain("**Security scanning requires review**");
+      expect(capturedBody).toContain("agentic threat detected");
+      expect(capturedBody).toContain("<!-- gh-aw-threat-detected -->");
       expect(capturedBody).toContain("> Generated by [Security Test Workflow]");
       expect(capturedBody).toMatch(/> \[!CAUTION\][\s\S]*\n\n> Generated by \[Security Test Workflow\]/);
 
@@ -2393,6 +2479,149 @@ describe("add_comment", () => {
       // PR author mention should be preserved (not neutralized)
       expect(capturedBody).toContain("@PRAuthor");
       expect(capturedBody).not.toContain("`@PRAuthor`");
+    });
+
+    it("should neutralize @copilot mention by default", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      mockContext.payload = {
+        pull_request: {
+          number: 8535,
+          user: { login: "PRAuthor", type: "User" },
+        },
+      };
+
+      let capturedBody = null;
+      mockGithub.rest.issues.createComment = async params => {
+        capturedBody = params.body;
+        return {
+          data: {
+            id: 12345,
+            html_url: "https://github.com/owner/repo/issues/8535#issuecomment-12345",
+          },
+        };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({}); })()`);
+
+      const message = {
+        type: "add_comment",
+        body: "@copilot review all comments",
+      };
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedBody).toBeDefined();
+      expect(capturedBody).toContain("`@copilot`");
+    });
+
+    it("should preserve @copilot mention when mentions allowlist includes copilot", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      mockContext.payload = {
+        pull_request: {
+          number: 8535,
+          user: { login: "PRAuthor", type: "User" },
+        },
+      };
+
+      let capturedBody = null;
+      mockGithub.rest.issues.createComment = async params => {
+        capturedBody = params.body;
+        return {
+          data: {
+            id: 12345,
+            html_url: "https://github.com/owner/repo/issues/8535#issuecomment-12345",
+          },
+        };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ mentions: { allowed: ["@copilot"] } }); })()`);
+
+      const message = {
+        type: "add_comment",
+        body: "@copilot review all comments",
+      };
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedBody).toBeDefined();
+      expect(capturedBody).toContain("@copilot");
+      expect(capturedBody).not.toContain("`@copilot`");
+    });
+
+    it("should escape all mentions when mentions.enabled is false", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      mockContext.payload = {
+        pull_request: {
+          number: 8535,
+          user: { login: "PRAuthor", type: "User" },
+        },
+      };
+
+      let capturedBody = null;
+      mockGithub.rest.issues.createComment = async params => {
+        capturedBody = params.body;
+        return {
+          data: {
+            id: 12345,
+            html_url: "https://github.com/owner/repo/issues/8535#issuecomment-12345",
+          },
+        };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ mentions: { enabled: false, allowed: ["@copilot"] } }); })()`);
+
+      const message = {
+        type: "add_comment",
+        body: "@copilot ping @PRAuthor",
+      };
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedBody).toBeDefined();
+      expect(capturedBody).toContain("`@copilot`");
+      expect(capturedBody).toContain("`@PRAuthor`");
+    });
+
+    it("should escape all mentions when mentions is false", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      mockContext.payload = {
+        pull_request: {
+          number: 8535,
+          user: { login: "PRAuthor", type: "User" },
+        },
+      };
+
+      let capturedBody = null;
+      mockGithub.rest.issues.createComment = async params => {
+        capturedBody = params.body;
+        return {
+          data: {
+            id: 12345,
+            html_url: "https://github.com/owner/repo/issues/8535#issuecomment-12345",
+          },
+        };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ mentions: false }); })()`);
+
+      const message = {
+        type: "add_comment",
+        body: "@copilot ping @PRAuthor",
+      };
+
+      const result = await handler(message, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedBody).toBeDefined();
+      expect(capturedBody).toContain("`@copilot`");
+      expect(capturedBody).toContain("`@PRAuthor`");
     });
 
     it("should fetch and preserve issue author for explicit item_number", async () => {
@@ -2630,6 +2859,69 @@ describe("add_comment", () => {
       // capturedBody may be undefined if the graphql mock doesn't capture it,
       // but the key test is that the handler succeeds
       expect(result.isDiscussion).toBe(true);
+    });
+
+    it("should deduplicate allowed aliases case-insensitively across parentAuthors and configured mentions", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      // Issue author is "Alice"; configured mentions also include "alice" (different casing)
+      mockContext.eventName = "issues";
+      mockContext.payload = {
+        issue: {
+          number: 42,
+          user: { login: "Alice", type: "User" },
+        },
+      };
+
+      const infoMessages = [];
+      mockCore.info = msg => infoMessages.push(msg);
+
+      let capturedBody = null;
+      mockGithub.rest.issues.createComment = async ({ body }) => {
+        capturedBody = body;
+        return { data: { id: 12345, html_url: "https://github.com/owner/repo/issues/42#issuecomment-12345" } };
+      };
+
+      // configured mentions includes "alice" (lowercase dup) and "Bob" (unique)
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ mentions: { allowed: ["alice", "Bob"] } }); })()`);
+
+      const result = await handler({ type: "add_comment", body: "@Alice @Bob check this out" }, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedBody).toContain("@Alice");
+      expect(capturedBody).toContain("@Bob");
+      expect(infoMessages).toContain("[MENTIONS] Allowing aliases in comment: Alice, Bob");
+    });
+
+    it("should preserve order: parentAuthors first, then configuredMentionAliases", async () => {
+      const addCommentScript = fs.readFileSync(path.join(__dirname, "add_comment.cjs"), "utf8");
+
+      mockContext.eventName = "issues";
+      mockContext.payload = {
+        issue: {
+          number: 42,
+          user: { login: "Charlie", type: "User" },
+        },
+      };
+
+      const infoMessages = [];
+      mockCore.info = msg => infoMessages.push(msg);
+
+      let capturedBody = null;
+      mockGithub.rest.issues.createComment = async ({ body }) => {
+        capturedBody = body;
+        return { data: { id: 12345, html_url: "https://github.com/owner/repo/issues/42#issuecomment-12345" } };
+      };
+
+      const handler = await eval(`(async () => { ${addCommentScript}; return await main({ mentions: { allowed: ["Dave", "Eve"] } }); })()`);
+
+      const result = await handler({ type: "add_comment", body: "@Charlie @Dave @Eve thanks!" }, {});
+
+      expect(result.success).toBe(true);
+      expect(capturedBody).toContain("@Charlie");
+      expect(capturedBody).toContain("@Dave");
+      expect(capturedBody).toContain("@Eve");
+      expect(infoMessages).toContain("[MENTIONS] Allowing aliases in comment: Charlie, Dave, Eve");
     });
   });
 

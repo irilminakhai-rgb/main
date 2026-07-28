@@ -59,6 +59,10 @@ func (c *Compiler) generateInitialAndCheckoutSteps(yaml *strings.Builder, data *
 	if isOTLPHeadersPresent(data) {
 		yaml.WriteString(generateOTLPHeadersMaskStep())
 	}
+	// Mask custom OTLP attribute values so user-supplied values cannot leak into runner logs.
+	if isOTLPAttributesPresent(data) {
+		yaml.WriteString(generateOTLPAttributesMaskStep())
+	}
 
 	// Add pre-steps before checkout and the subsequent built-in steps in this agent job.
 	// This allows users to mint short-lived tokens (via custom actions) in the same
@@ -111,7 +115,7 @@ func (c *Compiler) generateInitialAndCheckoutSteps(yaml *strings.Builder, data *
 		defaultLines := checkoutMgr.GenerateDefaultCheckoutStep(
 			c.trialMode,
 			c.trialLogicalRepoSlug,
-			getActionPin,
+			c.getActionPin,
 		)
 		for _, line := range defaultLines {
 			yaml.WriteString(line)
@@ -131,7 +135,7 @@ func (c *Compiler) generateInitialAndCheckoutSteps(yaml *strings.Builder, data *
 	}
 
 	// Emit additional (non-default) user-configured checkouts
-	additionalLines := checkoutMgr.GenerateAdditionalCheckoutSteps(getActionPin)
+	additionalLines := checkoutMgr.GenerateAdditionalCheckoutSteps(c.getActionPin)
 	for _, line := range additionalLines {
 		yaml.WriteString(line)
 	}
@@ -380,7 +384,7 @@ func (c *Compiler) generateEngineInstallAndPreAgentSteps(yaml *strings.Builder, 
 	compilerYamlLog.Print("Adding activation artifact download step")
 	activationArtifactName := artifactPrefixExprForDownstreamJob(data) + constants.ActivationArtifactName
 	yaml.WriteString("      - name: Download activation artifact\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", getActionPin("actions/download-artifact"))
+	fmt.Fprintf(yaml, "        uses: %s\n", c.getActionPin("actions/download-artifact"))
 	yaml.WriteString("        with:\n")
 	fmt.Fprintf(yaml, "          name: %s\n", activationArtifactName)
 	yaml.WriteString("          path: /tmp/gh-aw\n")
@@ -421,6 +425,7 @@ func (c *Compiler) generateEngineInstallAndPreAgentSteps(yaml *strings.Builder, 
 	// is not clobbered. Inline sub-agents are enabled by default.
 	if isFeatureEnabled(constants.FeatureFlag("inline-agents"), data) {
 		generateRestoreInlineSubAgentsStep(yaml, data)
+		generateRestoreInlineSkillsStep(yaml, data)
 	}
 
 	// Add pre-agent-steps (if any) after base-branch restore but before MCP setup.
@@ -494,16 +499,11 @@ func (c *Compiler) generateAgentRunSteps(yaml *strings.Builder, data *WorkflowDa
 	// Stop CLI proxy after AWF execution (always runs to ensure cleanup)
 	c.generateStopCliProxyStep(yaml, data)
 
-	// Add Copilot error detection step (inference access + MCP policy)
-	// This single step detects both inference access errors and MCP policy errors
-	// It must run in the main job (not threat detection job) to avoid step ID conflicts
-	if _, ok := engine.(*CopilotEngine); ok {
-		detectionStep := generateCopilotErrorDetectionStep()
-		for _, line := range detectionStep {
-			yaml.WriteString(line)
-			yaml.WriteByte('\n')
-		}
-	}
+	// Detect agent errors on the host runner immediately after the AWF container exits.
+	// GITHUB_OUTPUT is not accessible inside the AWF sandbox, so this step must run here
+	// (on the host runner) rather than from within the container. Engines that provide a
+	// detection script via GetErrorDetectionScriptId will emit this step.
+	c.generateDetectAgentErrorsStep(yaml, data, engine)
 
 	// Mark that we've completed agent execution - step order validation starts from here
 	compilerYamlLog.Print("Marking agent execution as complete for step order tracking")
@@ -573,7 +573,7 @@ func (c *Compiler) collectArtifactPaths(data *WorkflowData, engine CodingAgentEn
 	// separate agent_outputs artifact.
 	paths = append(paths, getEngineArtifactPaths(engine)...)
 
-	// Collect MCP logs path if any MCP tools were used
+	// Collect MCP logs.
 	paths = append(paths, "/tmp/gh-aw/mcp-logs/")
 
 	// Collect DIFC proxy logs (proxy-tls certs + container stderr) when proxy was injected
@@ -612,7 +612,7 @@ func (c *Compiler) collectArtifactPaths(data *WorkflowData, engine CodingAgentEn
 	// Only included when OTLP is configured for this workflow.
 	if isOTLPEnabled(data) {
 		paths = append(paths, "/tmp/gh-aw/"+constants.OtelJsonlFilename)
-		paths = append(paths, "/tmp/gh-aw/"+constants.CopilotOtelJsonlFilename)
+		paths = append(paths, "/tmp/gh-aw/"+constants.OtlpExportErrorsFilename)
 	}
 
 	// Collect safe outputs and agent output paths for the unified artifact.
@@ -744,7 +744,7 @@ func (c *Compiler) generatePostAgentCollectionAndUpload(yaml *strings.Builder, d
 	}
 
 	// Add repo-memory artifact upload to save state for push job
-	generateRepoMemoryArtifactUpload(yaml, data)
+	generateRepoMemoryArtifactUpload(yaml, data, c.getActionPin)
 
 	// Add cache-memory git commit steps (after agent execution, before validation)
 	// This commits agent-written changes to the current integrity branch.
@@ -756,16 +756,16 @@ func (c *Compiler) generatePostAgentCollectionAndUpload(yaml *strings.Builder, d
 
 	// Add cache-memory artifact upload (after agent execution)
 	// This ensures artifacts are uploaded after the agent has finished modifying the cache
-	generateCacheMemoryArtifactUpload(yaml, data)
+	generateCacheMemoryArtifactUpload(yaml, data, c.getActionPin)
 
 	// Add safe-outputs assets artifact upload (after agent execution)
 	// This creates a separate artifact for assets that will be downloaded by upload_assets job
-	generateSafeOutputsAssetsArtifactUpload(yaml, data)
+	generateSafeOutputsAssetsArtifactUpload(yaml, data, c.getActionPin)
 
 	// Add safe-outputs upload-artifact staging upload (after agent execution)
 	// This creates a separate artifact for files the model staged for artifact upload,
 	// to be downloaded and processed by the upload_artifact job
-	generateSafeOutputsArtifactStagingUpload(yaml, data)
+	generateSafeOutputsArtifactStagingUpload(yaml, data, c.getActionPin)
 
 	// Add post-steps (if any) after AI execution
 	c.generatePostSteps(yaml, data)

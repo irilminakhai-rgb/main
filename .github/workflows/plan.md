@@ -1,8 +1,10 @@
 ---
+emoji: "📋"
 name: Plan Command
 description: Generates project plans and task breakdowns when invoked with /plan command in issues or PRs
 on:
   slash_command:
+    strategy: centralized
     name: plan
     events: [issue_comment, discussion_comment]
 permissions:
@@ -12,7 +14,7 @@ permissions:
   pull-requests: read
 engine: copilot
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:

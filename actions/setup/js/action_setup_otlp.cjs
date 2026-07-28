@@ -25,10 +25,24 @@
  *                                     span to measure actual job execution duration)
  */
 
-const path = require("path");
 const { appendFileSync } = require("fs");
 const { nowMs } = require("./performance_now.cjs");
 const { getActionInput } = require("./action_input_utils.cjs");
+
+/**
+ * Append a key=value line to a GitHub Actions file (GITHUB_OUTPUT or GITHUB_ENV)
+ * if the file path is set and the value is truthy.
+ * @param {string | undefined} filePath - Path to the output/env file
+ * @param {string} key - The variable name
+ * @param {string} value - The value to write
+ * @param {string} logLabel - Label used in the confirmation log message
+ * @param {string} fileLabel - Human-readable file name for the log (e.g. "GITHUB_OUTPUT")
+ */
+function writeEnvLine(filePath, key, value, logLabel, fileLabel) {
+  if (!filePath || !value) return;
+  appendFileSync(filePath, `${key}=${value}\n`);
+  console.log(`[otlp] ${logLabel} written to ${fileLabel}`);
+}
 
 /**
  * Send the OTLP job-setup span and propagate trace context via GITHUB_OUTPUT /
@@ -42,7 +56,7 @@ const { getActionInput } = require("./action_input_utils.cjs");
 async function run() {
   const endpoints = process.env.GH_AW_OTLP_ENDPOINTS;
 
-  const { sendJobSetupSpan, isValidTraceId, isValidSpanId } = require(path.join(__dirname, "send_otlp_span.cjs"));
+  const { sendJobSetupSpan, isValidTraceId, isValidSpanId } = require("./send_otlp_span.cjs");
 
   const rawStartMs = process.env.SETUP_START_MS;
   const parsedMs = /^\d+$/.test(rawStartMs ?? "") ? Number(rawStartMs) : NaN;
@@ -57,12 +71,19 @@ async function run() {
   } else {
     console.log("[otlp] INPUT_TRACE_ID not set, a new trace ID will be generated");
   }
+  const inputParentSpanId = getActionInput("PARENT_SPAN_ID").toLowerCase();
+  if (inputParentSpanId) {
+    console.log(`[otlp] INPUT_PARENT_SPAN_ID=${inputParentSpanId} (will parent setup span)`);
+  }
 
   // Normalize to the canonical underscore form so sendJobSetupSpan (which
   // reads process.env.INPUT_JOB_NAME) always finds the value.
   const inputJobName = getActionInput("JOB_NAME");
   if (inputJobName) {
     process.env.INPUT_JOB_NAME = inputJobName;
+  }
+  if (inputParentSpanId) {
+    process.env.INPUT_PARENT_SPAN_ID = inputParentSpanId;
   }
 
   if (!endpoints) {
@@ -71,7 +92,11 @@ async function run() {
     console.log(`[otlp] sending setup span to configured endpoints`);
   }
 
-  const { traceId, spanId } = await sendJobSetupSpan({ startMs, traceId: inputTraceId || undefined });
+  const { traceId, spanId, parentSpanId } = await sendJobSetupSpan({
+    startMs,
+    traceId: inputTraceId || undefined,
+    parentSpanId: inputParentSpanId || undefined,
+  });
 
   console.log(`[otlp] resolved trace-id=${traceId}`);
 
@@ -79,30 +104,25 @@ async function run() {
     console.log(`[otlp] setup span sent (traceId=${traceId}, spanId=${spanId})`);
   }
 
+  const githubOutput = process.env.GITHUB_OUTPUT;
+  const githubEnv = process.env.GITHUB_ENV;
+
   // Always expose trace ID as a step output for cross-job correlation, even
   // when OTLP is not configured.  This ensures needs.*.outputs.setup-trace-id
   // is populated for downstream jobs regardless of observability configuration.
-  if (isValidTraceId(traceId) && process.env.GITHUB_OUTPUT) {
-    appendFileSync(process.env.GITHUB_OUTPUT, `trace-id=${traceId}\n`);
-    console.log(`[otlp] trace-id=${traceId} written to GITHUB_OUTPUT`);
-  }
+  if (isValidTraceId(traceId)) writeEnvLine(githubOutput, "trace-id", traceId, `trace-id=${traceId}`, "GITHUB_OUTPUT");
+  if (isValidSpanId(spanId)) writeEnvLine(githubOutput, "span-id", spanId, `span-id=${spanId}`, "GITHUB_OUTPUT");
+  if (isValidSpanId(parentSpanId)) writeEnvLine(githubOutput, "parent-span-id", parentSpanId, `parent-span-id=${parentSpanId}`, "GITHUB_OUTPUT");
 
   // Always propagate trace/span context to subsequent steps in this job so
   // that the conclusion span can find the same trace ID.
-  if (process.env.GITHUB_ENV) {
-    if (isValidTraceId(traceId)) {
-      appendFileSync(process.env.GITHUB_ENV, `GITHUB_AW_OTEL_TRACE_ID=${traceId}\n`);
-      console.log(`[otlp] GITHUB_AW_OTEL_TRACE_ID written to GITHUB_ENV`);
-    }
-    if (isValidSpanId(spanId)) {
-      appendFileSync(process.env.GITHUB_ENV, `GITHUB_AW_OTEL_PARENT_SPAN_ID=${spanId}\n`);
-      console.log(`[otlp] GITHUB_AW_OTEL_PARENT_SPAN_ID written to GITHUB_ENV`);
-    }
+  if (githubEnv) {
+    if (isValidTraceId(traceId)) writeEnvLine(githubEnv, "GITHUB_AW_OTEL_TRACE_ID", traceId, "GITHUB_AW_OTEL_TRACE_ID", "GITHUB_ENV");
+    if (isValidSpanId(spanId)) writeEnvLine(githubEnv, "GITHUB_AW_OTEL_PARENT_SPAN_ID", spanId, "GITHUB_AW_OTEL_PARENT_SPAN_ID", "GITHUB_ENV");
     // Propagate setup-end timestamp so the conclusion span can measure actual
     // job execution duration (setup-end → conclusion-start).
-    const setupEndMs = Math.floor(nowMs());
-    appendFileSync(process.env.GITHUB_ENV, `GITHUB_AW_OTEL_JOB_START_MS=${setupEndMs}\n`);
-    console.log(`[otlp] GITHUB_AW_OTEL_JOB_START_MS written to GITHUB_ENV`);
+    const setupEndMs = String(Math.floor(nowMs()));
+    writeEnvLine(githubEnv, "GITHUB_AW_OTEL_JOB_START_MS", setupEndMs, "GITHUB_AW_OTEL_JOB_START_MS", "GITHUB_ENV");
   }
 }
 

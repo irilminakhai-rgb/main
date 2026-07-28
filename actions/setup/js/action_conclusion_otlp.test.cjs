@@ -10,7 +10,7 @@ const sendOtlpModule = req("./send_otlp_span.cjs");
 const originalSendJobConclusionSpan = sendOtlpModule.sendJobConclusionSpan;
 
 // Load the module under test — it holds a reference to the same sendOtlpModule object
-const { run } = req("./action_conclusion_otlp.cjs");
+const { run, buildSpanName, parseJobStartMs } = req("./action_conclusion_otlp.cjs");
 
 // Shared mock function — patched onto the module exports in beforeEach
 const mockSendJobConclusionSpan = vi.fn();
@@ -167,16 +167,94 @@ describe("action_conclusion_otlp.cjs", () => {
 
         expect(mockSendJobConclusionSpan).toHaveBeenCalledWith("gh-aw.job.conclusion", { startMs: undefined });
       });
+
+      it("should pass startMs: undefined when GITHUB_AW_OTEL_JOB_START_MS is Infinity", async () => {
+        process.env.GITHUB_AW_OTEL_JOB_START_MS = "Infinity";
+
+        await run();
+
+        expect(mockSendJobConclusionSpan).toHaveBeenCalledWith("gh-aw.job.conclusion", { startMs: undefined });
+      });
     });
   });
 
   describe("error handling", () => {
-    it("should propagate errors from sendJobConclusionSpan", async () => {
+    it("should propagate errors from sendJobConclusionSpan when endpoint is configured", async () => {
       process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "http://localhost:4318" }]);
       mockSendJobConclusionSpan.mockRejectedValueOnce(new Error("Network error"));
 
       // run() propagates the error; callers swallow it via .catch(() => {})
       await expect(run()).rejects.toThrow("Network error");
     });
+
+    it("should propagate errors from sendJobConclusionSpan even without endpoint (JSONL mirror path)", async () => {
+      mockSendJobConclusionSpan.mockRejectedValueOnce(new Error("JSONL write error"));
+
+      await expect(run()).rejects.toThrow("JSONL write error");
+    });
+
+    it("should not log 'conclusion span export attempted' when an error occurs", async () => {
+      process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "http://localhost:4318" }]);
+      mockSendJobConclusionSpan.mockRejectedValueOnce(new Error("fail"));
+
+      await expect(run()).rejects.toThrow("fail");
+      expect(console.log).not.toHaveBeenCalledWith("[otlp] conclusion span export attempted");
+    });
+  });
+});
+
+describe("buildSpanName", () => {
+  it("returns default span name when jobName is undefined", () => {
+    expect(buildSpanName(undefined)).toBe("gh-aw.job.conclusion");
+  });
+
+  it("returns default span name when jobName is empty string", () => {
+    expect(buildSpanName("")).toBe("gh-aw.job.conclusion");
+  });
+
+  it("returns namespaced span name when jobName is provided", () => {
+    expect(buildSpanName("agent")).toBe("gh-aw.agent.conclusion");
+  });
+
+  it("handles job names with hyphens", () => {
+    expect(buildSpanName("my-job")).toBe("gh-aw.my-job.conclusion");
+  });
+
+  it("handles job names with dots", () => {
+    expect(buildSpanName("setup.v2")).toBe("gh-aw.setup.v2.conclusion");
+  });
+});
+
+describe("parseJobStartMs", () => {
+  it("returns undefined when input is undefined", () => {
+    expect(parseJobStartMs(undefined)).toBeUndefined();
+  });
+
+  it("returns undefined when input is empty string", () => {
+    expect(parseJobStartMs("")).toBeUndefined();
+  });
+
+  it("returns undefined when input is '0'", () => {
+    expect(parseJobStartMs("0")).toBeUndefined();
+  });
+
+  it("returns undefined when input is negative", () => {
+    expect(parseJobStartMs("-1000")).toBeUndefined();
+  });
+
+  it("returns undefined when input is non-numeric", () => {
+    expect(parseJobStartMs("not-a-number")).toBeUndefined();
+  });
+
+  it("returns undefined when input is 'Infinity'", () => {
+    expect(parseJobStartMs("Infinity")).toBeUndefined();
+  });
+
+  it("returns the numeric value for a valid timestamp string", () => {
+    expect(parseJobStartMs("1700000000000")).toBe(1700000000000);
+  });
+
+  it("returns the numeric value for a small positive number", () => {
+    expect(parseJobStartMs("1")).toBe(1);
   });
 });

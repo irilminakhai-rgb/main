@@ -60,12 +60,15 @@ The `firewall-audit-logs` artifact is uploaded by **all firewall-enabled workflo
 ```
 firewall-audit-logs/
 ├── api-proxy-logs/
-│   └── token-usage.jsonl        ← Token usage data (input/output/cache tokens per API request)
+│   ├── token-usage.jsonl        ← Token usage data (input/output/cache tokens per API request)
+│   └── token-diag.log           ← Token diagnostics JSONL (only when AWF_DEBUG_TOKENS=1)
 ├── squid-logs/
 │   └── access.log               ← Network policy log (domain allow/deny decisions)
 ├── audit.jsonl                  ← Firewall audit trail (policy matches, rule evaluations)
 └── policy-manifest.json         ← Policy configuration snapshot
 ```
+
+`token-diag.log` is written by the AWF api-proxy `diag()` path (`containers/api-proxy/token-persistence.js`) to `$AWF_TOKEN_LOG_DIR/token-diag.log` (default `/var/log/api-proxy/token-diag.log`). It is only emitted when `AWF_DEBUG_TOKENS=1`, so set that environment variable on the workflow step that runs with AWF enabled when you need token diagnostics.
 
 ### Accessing Token Usage Data
 
@@ -112,6 +115,17 @@ gh run download <run-id> -n firewall-audit-logs
 cat firewall-audit-logs/api-proxy-logs/token-usage.jsonl
 ```
 
+### JSON Schemas
+
+The JSONL files in this artifact are described by versioned JSON Schemas published by [github/gh-aw-firewall](https://github.com/github/gh-aw-firewall). Each record includes a `_schema` field (for example `"audit/v0.26.0"`) so consumers can identify the record type and AWF version.
+
+| File | Schema asset | Pinned URL |
+|------|--------------|------------|
+| `audit.jsonl` | `audit.schema.json` | `https://github.com/github/gh-aw-firewall/releases/download/<tag>/audit.schema.json` |
+| `api-proxy-logs/token-usage.jsonl` | `token-usage.schema.json` | `https://github.com/github/gh-aw-firewall/releases/download/<tag>/token-usage.schema.json` |
+
+Use `releases/latest/download/` in place of a specific tag to track the most recent published release. Schemas are versioned by AWF release tag; consumers should match `_schema` by prefix (for example `_schema.startsWith("audit/")`) so additive changes remain non-breaking.
+
 ## `agent`
 
 The unified `agent` artifact contains all agent job outputs.
@@ -124,6 +138,10 @@ The unified `agent` artifact contains all agent job outputs.
 - Token usage summary (`agent_usage.json`) — aggregated totals only; per-request data is in `firewall-audit-logs`
 - `otel.jsonl` — OTLP span mirror written by gh-aw's JavaScript span exporters (only present when `observability.otlp` is configured)
 - `copilot-otel.jsonl` — OTLP spans emitted by Copilot CLI (only present when `observability.otlp` is configured)
+
+For OTLP configuration, runtime environment variables, and
+span semantics, see
+[OpenTelemetry](/gh-aw/reference/open-telemetry/).
 
 ## `activation`
 
@@ -170,7 +188,7 @@ The `🧪 A/B Experiments` section of the audit report shows the variant chosen 
   • style = concise (cumulative: concise:5, detailed:4)
 ```
 
-See [A/B Experiments](/gh-aw/guides/experiments/) for how to declare experiments in workflow frontmatter.
+See [A/B Experiments](/gh-aw/experimental/experiments/) for how to declare experiments in workflow frontmatter.
 
 ## Naming Compatibility
 

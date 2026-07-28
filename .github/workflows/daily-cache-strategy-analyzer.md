@@ -1,4 +1,5 @@
 ---
+emoji: "📊"
 name: Daily Cache Strategy Analyzer
 description: Analyzes agentic workflow logs daily for cache misses and misconfigured caches in workflows that use cache-memory, tracks history across runs, and creates issues when problems or improvements are found
 on:
@@ -13,6 +14,10 @@ permissions:
 tracker-id: daily-cache-strategy-analyzer
 engine: codex
 strict: true
+network:
+  allowed:
+    - "github.com"
+    - "api.github.com"
 tools:
   cache-memory: true
 safe-outputs:
@@ -35,9 +40,7 @@ imports:
       toolsets: [default, actions]
   - shared/reporting.md
   - shared/noop-reminder.md
-  - shared/otel.md
-
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 {{#runtime-import? .github/shared-instructions.md}}
 

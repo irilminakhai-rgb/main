@@ -9,6 +9,7 @@ describe("handle_agent_failure", () => {
   let main;
   let buildCodePushFailureContext;
   let buildPushRepoMemoryFailureContext;
+  let buildReportIncompleteContext;
   let getActionFailureIssueExpiresHours;
 
   beforeEach(() => {
@@ -26,7 +27,7 @@ describe("handle_agent_failure", () => {
 
     // Reset module registry so each test gets a fresh require
     vi.resetModules();
-    ({ main, buildCodePushFailureContext, buildPushRepoMemoryFailureContext, getActionFailureIssueExpiresHours } = require("./handle_agent_failure.cjs"));
+    ({ main, buildCodePushFailureContext, buildPushRepoMemoryFailureContext, buildReportIncompleteContext, getActionFailureIssueExpiresHours } = require("./handle_agent_failure.cjs"));
   });
 
   afterEach(() => {
@@ -81,6 +82,8 @@ describe("handle_agent_failure", () => {
       process.env.GH_AW_AGENT_CONCLUSION = "failure";
       process.env.GH_AW_DETECTION_CONCLUSION = "warning";
       process.env.GH_AW_DETECTION_REASON = "threat_detected";
+      process.env.GITHUB_HEAD_REF = "feature/detection-caution";
+      process.env.GITHUB_WORKSPACE = tmpDir;
     });
 
     afterEach(() => {
@@ -91,6 +94,8 @@ describe("handle_agent_failure", () => {
       delete process.env.GH_AW_AGENT_CONCLUSION;
       delete process.env.GH_AW_DETECTION_CONCLUSION;
       delete process.env.GH_AW_DETECTION_REASON;
+      delete process.env.GITHUB_HEAD_REF;
+      delete process.env.GITHUB_WORKSPACE;
 
       if (tmpDir && fs.existsSync(tmpDir)) {
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -111,7 +116,16 @@ describe("handle_agent_failure", () => {
               return {
                 data: {
                   total_count: 1,
-                  items: [{ number: 42, html_url: "https://github.com/owner/repo/issues/42" }],
+                  items: [
+                    {
+                      number: 42,
+                      html_url: "https://github.com/owner/repo/issues/42",
+                      body:
+                        "> footer\n> - [x] expires <!-- gh-aw-expires: 2099-01-01T00:00:00.000Z --> on Jan 1, 2099, 12:00 AM UTC\n\n" +
+                        "<!-- gh-aw-agentic-workflow: Test Workflow, workflow_id: test-workflow, run: https://github.com/owner/repo/actions/runs/123456 -->\n" +
+                        "<!-- gh-aw-failure-issue: true, workflow_id: test-workflow, branch: feature/detection-caution, failure_categories: agent_failure -->",
+                    },
+                  ],
                 },
               };
             }),
@@ -174,6 +188,405 @@ describe("handle_agent_failure", () => {
       expect(capturedIssueBody.indexOf("> [!CAUTION]")).toBeLessThan(capturedIssueBody.indexOf("ISSUE TEMPLATE CONTENT"));
       expect((capturedIssueBody.match(/> \[!CAUTION\]/g) || []).length).toBe(1);
       expect(capturedIssueBody).toContain("> Generated from [Test Workflow]");
+    });
+  });
+
+  describe("main() precise failure issue matching", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const os = require("os");
+
+    /** @type {string} */
+    let tmpDir;
+    /** @type {string} */
+    let promptsDir;
+
+    function buildExistingIssueBody({ branch, categories, expires = "2099-01-01T00:00:00.000Z", pullRequestNumber, workflowName = "Test Workflow" } = {}) {
+      const prPart = pullRequestNumber ? `, pull_request: ${pullRequestNumber}` : "";
+      return (
+        `> Generated from [${workflowName}](https://github.com/owner/repo/actions/runs/123456)\n` +
+        `> - [x] expires <!-- gh-aw-expires: ${expires} --> on Jan 1, 2099, 12:00 AM UTC\n\n` +
+        `<!-- gh-aw-agentic-workflow: ${workflowName}, workflow_id: test-workflow, run: https://github.com/owner/repo/actions/runs/123456 -->\n` +
+        `<!-- gh-aw-failure-issue: true, workflow_id: test-workflow, branch: ${branch || ""}, failure_categories: ${categories.join("|")}${prPart} -->`
+      );
+    }
+
+    beforeEach(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-handle-agent-failure-match-"));
+      promptsDir = path.join(tmpDir, "gh-aw", "prompts");
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.writeFileSync(path.join(promptsDir, "agent_failure_comment.md"), "COMMENT TEMPLATE CONTENT");
+      fs.writeFileSync(path.join(promptsDir, "agent_failure_issue.md"), "ISSUE TEMPLATE CONTENT");
+
+      process.env.RUNNER_TEMP = tmpDir;
+      process.env.GH_AW_WORKFLOW_NAME = "Test Workflow";
+      process.env.GH_AW_WORKFLOW_ID = "test-workflow";
+      process.env.GH_AW_RUN_URL = "https://github.com/owner/repo/actions/runs/123456";
+      process.env.GH_AW_AGENT_CONCLUSION = "success";
+      process.env.GITHUB_HEAD_REF = "feature/current";
+      process.env.GITHUB_WORKSPACE = tmpDir;
+    });
+
+    afterEach(() => {
+      delete process.env.RUNNER_TEMP;
+      delete process.env.GH_AW_WORKFLOW_NAME;
+      delete process.env.GH_AW_WORKFLOW_ID;
+      delete process.env.GH_AW_RUN_URL;
+      delete process.env.GH_AW_AGENT_CONCLUSION;
+      delete process.env.GITHUB_HEAD_REF;
+      delete process.env.GITHUB_WORKSPACE;
+      if (tmpDir && fs.existsSync(tmpDir)) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("adds a comment only when the existing issue metadata matches exactly", async () => {
+      const createCommentMock = vi.fn(async () => ({ data: { id: 1001 } }));
+      const createIssueMock = vi.fn();
+
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: vi.fn(async ({ q }) => {
+              if (q.includes("is:pr")) {
+                return { data: { total_count: 0, items: [] } };
+              }
+              return {
+                data: {
+                  total_count: 1,
+                  items: [
+                    {
+                      number: 42,
+                      html_url: "https://github.com/owner/repo/issues/42",
+                      body: buildExistingIssueBody({ branch: "feature/current", categories: ["missing_safe_outputs"] }),
+                    },
+                  ],
+                },
+              };
+            }),
+          },
+          issues: {
+            create: createIssueMock,
+            createComment: createCommentMock,
+          },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(createCommentMock).toHaveBeenCalledOnce();
+      expect(createIssueMock).not.toHaveBeenCalled();
+    });
+
+    it("adds a comment when existing issue metadata contains commas in free-form values", async () => {
+      const createCommentMock = vi.fn(async () => ({ data: { id: 1001 } }));
+      const createIssueMock = vi.fn();
+
+      process.env.GH_AW_WORKFLOW_NAME = "Test Workflow, Retry";
+      process.env.GITHUB_HEAD_REF = "feature/current,with-comma";
+
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: vi.fn(async ({ q }) => {
+              if (q.includes("is:pr")) {
+                return { data: { total_count: 0, items: [] } };
+              }
+              return {
+                data: {
+                  total_count: 1,
+                  items: [
+                    {
+                      number: 42,
+                      html_url: "https://github.com/owner/repo/issues/42",
+                      body: buildExistingIssueBody({
+                        workflowName: "Test Workflow, Retry",
+                        branch: "feature/current,with-comma",
+                        categories: ["missing_safe_outputs"],
+                      }),
+                    },
+                  ],
+                },
+              };
+            }),
+          },
+          issues: {
+            create: createIssueMock,
+            createComment: createCommentMock,
+          },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(createCommentMock).toHaveBeenCalledOnce();
+      expect(createIssueMock).not.toHaveBeenCalled();
+    });
+
+    it("creates a new issue when an open issue with the same title has a different branch or category", async () => {
+      const createCommentMock = vi.fn();
+      const createIssueMock = vi.fn(async ({ body }) => ({
+        data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_123", body },
+      }));
+
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: vi.fn(async ({ q }) => {
+              if (q.includes("is:pr")) {
+                return { data: { total_count: 0, items: [] } };
+              }
+              return {
+                data: {
+                  total_count: 2,
+                  items: [
+                    {
+                      number: 42,
+                      html_url: "https://github.com/owner/repo/issues/42",
+                      body: buildExistingIssueBody({ branch: "feature/other", categories: ["missing_safe_outputs"] }),
+                    },
+                    {
+                      number: 43,
+                      html_url: "https://github.com/owner/repo/issues/43",
+                      body: buildExistingIssueBody({ branch: "feature/current", categories: ["agent_failure"] }),
+                    },
+                  ],
+                },
+              };
+            }),
+          },
+          issues: {
+            create: createIssueMock,
+            createComment: createCommentMock,
+          },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(createCommentMock).not.toHaveBeenCalled();
+      expect(createIssueMock).toHaveBeenCalledOnce();
+      expect(createIssueMock.mock.calls[0][0].body).toContain("gh-aw-failure-issue: true");
+      expect(createIssueMock.mock.calls[0][0].body).toContain("branch: feature/current");
+      expect(createIssueMock.mock.calls[0][0].body).toContain("failure_categories: missing_safe_outputs");
+    });
+
+    it("creates a new issue instead of commenting on an expired issue", async () => {
+      const createCommentMock = vi.fn();
+      const createIssueMock = vi.fn(async () => ({
+        data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_123" },
+      }));
+
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: vi.fn(async ({ q }) => {
+              if (q.includes("is:pr")) {
+                return { data: { total_count: 0, items: [] } };
+              }
+              return {
+                data: {
+                  total_count: 1,
+                  items: [
+                    {
+                      number: 42,
+                      html_url: "https://github.com/owner/repo/issues/42",
+                      body: buildExistingIssueBody({
+                        branch: "feature/current",
+                        categories: ["missing_safe_outputs"],
+                        expires: "2000-01-01T00:00:00.000Z",
+                      }),
+                    },
+                  ],
+                },
+              };
+            }),
+          },
+          issues: {
+            create: createIssueMock,
+            createComment: createCommentMock,
+          },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(createCommentMock).not.toHaveBeenCalled();
+      expect(createIssueMock).toHaveBeenCalledOnce();
+    });
+
+    it("continues searching later pages until it finds an exact metadata match", async () => {
+      const createCommentMock = vi.fn(async () => ({ data: { id: 1001 } }));
+      const createIssueMock = vi.fn();
+      const searchMock = vi.fn(async ({ q, page }) => {
+        if (q.includes("is:pr")) {
+          return { data: { total_count: 0, items: [] } };
+        }
+
+        if (page === 1) {
+          return {
+            data: {
+              total_count: 101,
+              items: Array.from({ length: 100 }, (_, index) => ({
+                number: index + 1,
+                html_url: `https://github.com/owner/repo/issues/${index + 1}`,
+                body: buildExistingIssueBody({ branch: `feature/other-${index + 1}`, categories: ["missing_safe_outputs"] }),
+              })),
+            },
+          };
+        }
+
+        return {
+          data: {
+            total_count: 101,
+            items: [
+              {
+                number: 101,
+                html_url: "https://github.com/owner/repo/issues/101",
+                body: buildExistingIssueBody({ branch: "feature/current", categories: ["missing_safe_outputs"] }),
+              },
+            ],
+          },
+        };
+      });
+
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: searchMock,
+          },
+          issues: {
+            create: createIssueMock,
+            createComment: createCommentMock,
+          },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(createCommentMock).toHaveBeenCalledOnce();
+      expect(createIssueMock).not.toHaveBeenCalled();
+      expect(searchMock).toHaveBeenCalledWith(expect.objectContaining({ page: 1 }));
+      expect(searchMock).toHaveBeenCalledWith(expect.objectContaining({ page: 2 }));
+    });
+
+    it("creates a new issue when the pull request metadata does not match exactly", async () => {
+      const createCommentMock = vi.fn();
+      const createIssueMock = vi.fn(async ({ body }) => ({
+        data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_123", body },
+      }));
+
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: vi.fn(async ({ q }) => {
+              if (q.includes("is:pr")) {
+                return {
+                  data: {
+                    total_count: 1,
+                    items: [{ number: 123, html_url: "https://github.com/owner/repo/pull/123" }],
+                  },
+                };
+              }
+              return {
+                data: {
+                  total_count: 1,
+                  items: [
+                    {
+                      number: 42,
+                      html_url: "https://github.com/owner/repo/issues/42",
+                      body: buildExistingIssueBody({
+                        branch: "feature/current",
+                        categories: ["missing_safe_outputs"],
+                        pullRequestNumber: 999,
+                      }),
+                    },
+                  ],
+                },
+              };
+            }),
+          },
+          issues: {
+            create: createIssueMock,
+            createComment: createCommentMock,
+          },
+          pulls: {
+            get: vi.fn(async () => ({
+              data: {
+                head: { sha: "abc123" },
+                mergeable: true,
+                mergeable_state: "clean",
+                updated_at: "2026-05-18T00:00:00Z",
+              },
+            })),
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(createCommentMock).not.toHaveBeenCalled();
+      expect(createIssueMock).toHaveBeenCalledOnce();
+      expect(createIssueMock.mock.calls[0][0].body).toContain("pull_request: 123");
+    });
+  });
+
+  describe("agent failure templates", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const { renderTemplate } = require("./messages_core.cjs");
+    const reportIncompleteMarker = "MARKER: cannot continue";
+
+    it("renders report_incomplete context in both comment and issue templates", () => {
+      const reportIncompleteContext = buildReportIncompleteContext([{ type: "report_incomplete", reason: reportIncompleteMarker }]);
+      const templateContext = {
+        run_id: "123456",
+        run_url: "https://github.com/owner/repo/actions/runs/123456",
+        workflow_name: "Test Workflow",
+        workflow_source_url: "https://github.com/owner/repo/blob/main/.github/workflows/test.md",
+        branch: "main",
+        pull_request_info: "",
+        secret_verification_context: "",
+        credential_auth_error_context: "",
+        inference_access_error_context: "",
+        mcp_policy_error_context: "",
+        model_not_supported_error_context: "",
+        effective_tokens_rate_limit_error_context: "",
+        app_token_minting_failed_context: "",
+        lockdown_check_failed_context: "",
+        stale_lock_file_failed_context: "",
+        assignment_errors_context: "",
+        assign_copilot_failure_context: "",
+        create_discussion_errors_context: "",
+        code_push_failure_context: "",
+        repo_memory_validation_context: "",
+        push_repo_memory_failure_context: "",
+        missing_data_context: "",
+        missing_tool_context: "",
+        permission_denied_context: "",
+        report_incomplete_context: reportIncompleteContext,
+        missing_safe_outputs_context: "",
+        engine_failure_context: "",
+        timeout_context: "",
+        fork_context: "",
+      };
+
+      const commentTemplate = fs.readFileSync(path.join(__dirname, "../md/agent_failure_comment.md"), "utf8");
+      const issueTemplate = fs.readFileSync(path.join(__dirname, "../md/agent_failure_issue.md"), "utf8");
+
+      expect(renderTemplate(commentTemplate, templateContext)).toContain(reportIncompleteMarker);
+      expect(renderTemplate(issueTemplate, templateContext)).toContain(reportIncompleteMarker);
     });
   });
 
@@ -711,6 +1124,7 @@ describe("handle_agent_failure", () => {
       vi.resetModules();
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-test-"));
       stdioLogPath = path.join(tmpDir, "agent-stdio.log");
+      process.env.GH_AW_OTEL_JSONL_PATH = path.join(tmpDir, "otel.jsonl");
       promptsDir = path.join(tmpDir, "gh-aw", "prompts");
       fs.mkdirSync(promptsDir, { recursive: true });
       process.env.GH_AW_AGENT_OUTPUT = path.join(tmpDir, "agent_output.json");
@@ -721,6 +1135,7 @@ describe("handle_agent_failure", () => {
     afterEach(() => {
       delete process.env.GH_AW_AGENT_OUTPUT;
       delete process.env.GH_AW_ENGINE_ID;
+      delete process.env.GH_AW_OTEL_JSONL_PATH;
       delete process.env.RUNNER_TEMP;
       // Clean up temp dir
       if (fs.existsSync(tmpDir)) {
@@ -751,11 +1166,64 @@ describe("handle_agent_failure", () => {
       expect(result).toContain("Error details:");
     });
 
+    it("returns dedicated context for engine 429/rate-limit failures in stdio logs", () => {
+      fs.writeFileSync(stdioLogPath, "Failed to get response from the AI model; retried 5 times. Last error: CAPIError: 429 429 Sorry, you've exceeded your rate limit for utility models.\n");
+      const result = buildEngineFailureContext();
+      expect(result).toContain("Engine Rate Limited (HTTP 429)");
+      expect(result).toContain("OTLP telemetry");
+      expect(result).not.toContain("Last agent output");
+    });
+
+    it("returns dedicated context when 429/rate-limit is only present in OTLP mirror", () => {
+      fs.writeFileSync(stdioLogPath, "Agent terminated unexpectedly without clear error details\n");
+      fs.writeFileSync(
+        process.env.GH_AW_OTEL_JSONL_PATH,
+        JSON.stringify({
+          resourceSpans: [
+            {
+              scopeSpans: [
+                {
+                  spans: [
+                    {
+                      name: "gh-aw.agent.conclusion",
+                      status: { code: 2, message: "agent failure: CAPIError: 429 Too Many Requests" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }) + "\n"
+      );
+      const result = buildEngineFailureContext();
+      expect(result).toContain("Engine Rate Limited (HTTP 429)");
+      expect(result).toContain("OTLP telemetry");
+      expect(result).not.toContain("Last agent output");
+    });
+
     it("detects Error: prefix pattern (Node.js style)", () => {
       fs.writeFileSync(stdioLogPath, "Error: connect ECONNREFUSED 127.0.0.1:8080\n");
       const result = buildEngineFailureContext();
       expect(result).toContain("Engine Failure");
       expect(result).toContain("connect ECONNREFUSED 127.0.0.1:8080");
+    });
+
+    it("extracts AWF startup errors from dependency lines and container startup failures", () => {
+      const lines = [
+        " Container awf-squid  Error",
+        "dependency failed to start: container awf-squid is unhealthy",
+        "[ERROR] Failed to start containers: Error: Command failed with exit code 1: docker compose up -d --pull never",
+        "  stdout: undefined,",
+        "  stderr: undefined,",
+      ];
+      fs.writeFileSync(stdioLogPath, lines.join("\n") + "\n");
+      const result = buildEngineFailureContext();
+      expect(result).toContain("Engine Failure");
+      expect(result).toContain("dependency failed to start: container awf-squid is unhealthy");
+      expect(result).toContain("Failed to start containers: Error: Command failed with exit code 1: docker compose up -d --pull never");
+      expect(result).not.toContain("Last agent output");
+      expect(result).not.toContain("stdout: undefined");
+      expect(result).not.toContain("stderr: undefined");
     });
 
     it("detects Fatal: prefix pattern", () => {
@@ -838,6 +1306,7 @@ describe("handle_agent_failure", () => {
         "[SUCCESS] Containers stopped successfully",
         "[INFO] Agent session state preserved at: /tmp/awf-agent-session-state-abc123",
         "[INFO] API proxy logs available at: /tmp/gh-aw/sandbox/firewall/logs/api-proxy-logs",
+        "[ERROR] Command completed with exit code: 1",
         "[WARN] Command completed with exit code: 1",
         "Process exiting with code: 1",
       ];
@@ -850,6 +1319,7 @@ describe("handle_agent_failure", () => {
       expect(result).not.toContain("Last agent output");
       expect(result).not.toContain("awf-squid");
       expect(result).not.toContain("Command completed with exit code");
+      expect(result).not.toContain("[ERROR]");
       expect(result).not.toContain("Process exiting with code");
     });
 
@@ -1300,6 +1770,96 @@ describe("handle_agent_failure", () => {
       expect(result).toContain("Missing Tools Reported");
       expect(result).toContain("tool1");
       expect(result).toContain("tool2");
+    });
+  });
+
+  // ──────────────────────────────────────────────────────
+  // buildPermissionDeniedContext
+  // ──────────────────────────────────────────────────────
+
+  describe("buildPermissionDeniedContext", () => {
+    let buildPermissionDeniedContext;
+    const fs = require("fs");
+    const path = require("path");
+    const os = require("os");
+
+    /** @type {string} */
+    let tmpDir;
+
+    beforeEach(() => {
+      vi.resetModules();
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-test-permission-denied-"));
+      process.env.RUNNER_TEMP = tmpDir;
+      process.env.GH_AW_AGENT_OUTPUT = path.join(tmpDir, "agent_output.json");
+      ({ buildPermissionDeniedContext } = require("./handle_agent_failure.cjs"));
+    });
+
+    afterEach(() => {
+      delete process.env.RUNNER_TEMP;
+      delete process.env.GH_AW_AGENT_OUTPUT;
+      if (fs.existsSync(tmpDir)) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it("returns empty string when agent output file does not exist", () => {
+      expect(buildPermissionDeniedContext()).toBe("");
+    });
+
+    it("returns empty string when there are no tool/permission items", () => {
+      fs.writeFileSync(path.join(tmpDir, "agent_output.json"), JSON.stringify({ items: [{ type: "noop", reason: "done" }] }));
+      expect(buildPermissionDeniedContext()).toBe("");
+    });
+
+    it("returns empty string when tool/permission item has no denied_commands", () => {
+      fs.writeFileSync(
+        path.join(tmpDir, "agent_output.json"),
+        JSON.stringify({
+          items: [{ type: "missing_tool", tool: "tool/permission", reason: "permission denied", denied_commands: [] }],
+        })
+      );
+      expect(buildPermissionDeniedContext()).toBe("");
+    });
+
+    it("returns inline fallback when template is not available (RUNNER_TEMP not set)", () => {
+      delete process.env.RUNNER_TEMP;
+      const items = [{ type: "missing_tool", tool: "tool/permission", reason: "permission denied", denied_commands: ["go version 2>&1"] }];
+      const result = buildPermissionDeniedContext(items);
+      expect(result).toContain("go version 2>&1");
+      expect(result).toContain("Repeated Permission Denied");
+    });
+
+    it("renders fallback with denied commands listed", () => {
+      delete process.env.RUNNER_TEMP;
+      const items = [{ type: "missing_tool", tool: "tool/permission", reason: "permission denied", denied_commands: ["go version 2>&1", "ls /usr/local/go/bin/go"] }];
+      const result = buildPermissionDeniedContext(items);
+      expect(result).toContain("`go version 2>&1`");
+      expect(result).toContain("`ls /usr/local/go/bin/go`");
+    });
+
+    it("deduplicates denied commands across multiple tool/permission items", () => {
+      delete process.env.RUNNER_TEMP;
+      const items = [
+        { type: "missing_tool", tool: "tool/permission", reason: "permission denied", denied_commands: ["go version 2>&1", "ls /usr/local/go/bin/go"] },
+        { type: "missing_tool", tool: "tool/permission", reason: "permission denied", denied_commands: ["go version 2>&1", "which go"] },
+      ];
+      const result = buildPermissionDeniedContext(items);
+      // "go version 2>&1" should appear exactly once (deduplicated) in the denied commands list
+      const listOccurrences = (result.match(/`go version 2>&1`/g) || []).length;
+      expect(listOccurrences).toBe(1);
+      expect(result).toContain("`ls /usr/local/go/bin/go`");
+      expect(result).toContain("`which go`");
+    });
+
+    it("renders template when permission_denied_context.md is available", () => {
+      const promptsDir = path.join(tmpDir, "gh-aw", "prompts");
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.copyFileSync(path.join(__dirname, "../md/permission_denied_context.md"), path.join(promptsDir, "permission_denied_context.md"));
+      const items = [{ type: "missing_tool", tool: "tool/permission", reason: "permission denied", denied_commands: ["go version 2>&1"] }];
+      const result = buildPermissionDeniedContext(items, "my-workflow");
+      expect(result).toContain("go version 2>&1");
+      expect(result).toContain("my-workflow");
+      expect(result).toContain("Repeated Permission Denied");
     });
   });
 
@@ -1925,6 +2485,29 @@ describe("handle_agent_failure", () => {
       });
     });
 
+    it("uses firewall reflect ET totals to suppress false ET budget exhaustion signals", () => {
+      const firewallDir = path.join(tmpDir, "sandbox", "firewall");
+      fs.mkdirSync(firewallDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(firewallDir, "awf-reflect.json"),
+        JSON.stringify({
+          effective_tokens: {
+            total_effective_tokens: 1355879.9999999995,
+            max_effective_tokens: 10000000,
+          },
+        })
+      );
+      process.env.GH_AW_AGENT_OUTPUT = path.join(tmpDir, "agent_output.json");
+      process.env.GH_AW_EFFECTIVE_TOKENS = "12202920";
+      process.env.GH_AW_EFFECTIVE_TOKENS_RATE_LIMIT_ERROR = "true";
+
+      expect(resolveEffectiveTokensFailureState()).toEqual({
+        effectiveTokens: "1355879",
+        maxEffectiveTokens: "10000000",
+        effectiveTokensRateLimitError: false,
+      });
+    });
+
     it("keeps ET budget exhaustion when usage meets the configured maximum", () => {
       const auditDir = path.join(tmpDir, "sandbox", "firewall", "audit");
       fs.mkdirSync(auditDir, { recursive: true });
@@ -1984,8 +2567,29 @@ describe("handle_agent_failure", () => {
 
   describe("buildEffectiveTokensRateLimitErrorContext", () => {
     let buildEffectiveTokensRateLimitErrorContext;
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    let tmpDir;
 
     beforeEach(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-test-et-error-context-"));
+      const promptsDir = path.join(tmpDir, "gh-aw", "prompts");
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(promptsDir, "effective_tokens_rate_limit_error.md"),
+        "**⛔ Effective Token Budget Exhausted**: The run failed due to effective-token budget/rate-limit enforcement in the API proxy.\n\n" +
+          "<details>\n" +
+          "<summary>Why this happened and how to optimize</summary>\n\n" +
+          "- Learn about [effective tokens]({et_spec_link}).\n" +
+          "{usage_line}{budget_line}{run_line}\n" +
+          "You can tune this limit with `max-effective-tokens` in workflow frontmatter.\n\n" +
+          "{et_table_section}\n" +
+          "- To optimize this workflow, follow the [token optimization instructions]({token_opt_link}).\n" +
+          "</details>\n"
+      );
+      process.env.RUNNER_TEMP = tmpDir;
+
       global.core = { info: vi.fn(), warning: vi.fn(), error: vi.fn(), debug: vi.fn(), setOutput: vi.fn(), setFailed: vi.fn() };
       global.github = {};
       global.context = { repo: { owner: "owner", repo: "repo" } };
@@ -1997,6 +2601,10 @@ describe("handle_agent_failure", () => {
       delete global.core;
       delete global.github;
       delete global.context;
+      delete process.env.RUNNER_TEMP;
+      if (tmpDir && fs.existsSync(tmpDir)) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
 
     it("formats effective token values in friendly compact form", () => {
@@ -2021,6 +2629,80 @@ describe("handle_agent_failure", () => {
       expect(result).not.toContain("Effective tokens used:");
       expect(result).not.toContain("Configured ET budget:");
       expect(result).not.toContain("- Run:");
+    });
+
+    it("includes a link to the ET specification docs", () => {
+      const result = buildEffectiveTokensRateLimitErrorContext(true, "10000000", "25000000", "https://example.com/run/1");
+      expect(result).toContain("https://github.github.com/gh-aw/reference/effective-tokens-specification/");
+    });
+
+    it("includes a link to the token optimization guide", () => {
+      const result = buildEffectiveTokensRateLimitErrorContext(true, "10000000", "25000000", "https://example.com/run/1");
+      expect(result).toContain("https://github.com/github/gh-aw/blob/main/.github/aw/token-optimization.md");
+    });
+
+    it("formats the run URL as a markdown link", () => {
+      const result = buildEffectiveTokensRateLimitErrorContext(true, "10000000", "25000000", "https://example.com/run/1");
+      expect(result).toContain("- Run: [https://example.com/run/1](https://example.com/run/1)");
+    });
+
+    it("wraps ET guidance in a collapsible details section", () => {
+      const result = buildEffectiveTokensRateLimitErrorContext(true, "10000000", "25000000", "https://example.com/run/1");
+      expect(result).toContain("<summary>Why this happened and how to optimize</summary>");
+      expect(result).toContain("token optimization instructions");
+    });
+
+    it("includes a collapsible details section for ET computation", () => {
+      const result = buildEffectiveTokensRateLimitErrorContext(true, "10000000", "25000000", "https://example.com/run/1");
+      expect(result).toContain("<details>");
+      expect(result).toContain("</details>");
+      expect(result).toContain("ET computation details");
+    });
+  });
+
+  describe("readTokenUsageMarkdown", () => {
+    let readTokenUsageMarkdown;
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    let tmpDir;
+
+    beforeEach(() => {
+      vi.resetModules();
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-usage-test-"));
+      ({ readTokenUsageMarkdown } = require("./handle_agent_failure.cjs"));
+    });
+
+    afterEach(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("returns null when no token-usage.jsonl files exist", () => {
+      const result = readTokenUsageMarkdown();
+      expect(result).toBeNull();
+    });
+
+    it("returns a markdown table when a valid token-usage.jsonl file is present", () => {
+      const { TOKEN_USAGE_PATH } = require("./parse_token_usage.cjs");
+      fs.mkdirSync(path.dirname(TOKEN_USAGE_PATH), { recursive: true });
+      const entry = JSON.stringify({ model: "claude-sonnet-4.5", input_tokens: 1000, output_tokens: 500, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 1000 });
+      const origContent = fs.existsSync(TOKEN_USAGE_PATH) ? fs.readFileSync(TOKEN_USAGE_PATH, "utf8") : null;
+      fs.writeFileSync(TOKEN_USAGE_PATH, entry + "\n");
+      try {
+        vi.resetModules();
+        ({ readTokenUsageMarkdown } = require("./handle_agent_failure.cjs"));
+        const result = readTokenUsageMarkdown();
+        expect(result).not.toBeNull();
+        expect(result).toContain("claude-sonnet-4.5");
+        expect(result).toContain("1,000");
+        expect(result).toContain("Model");
+      } finally {
+        if (origContent !== null) {
+          fs.writeFileSync(TOKEN_USAGE_PATH, origContent);
+        } else if (fs.existsSync(TOKEN_USAGE_PATH)) {
+          fs.unlinkSync(TOKEN_USAGE_PATH);
+        }
+      }
     });
   });
 
@@ -2098,6 +2780,321 @@ describe("handle_agent_failure", () => {
 
       const result = buildCredentialAuthErrorContext();
       expect(result).toContain("OpenAI");
+    });
+  });
+
+  describe("detectAndHandleFailureCascade", () => {
+    let detectAndHandleFailureCascade;
+    let findRecentFailureIssues;
+    let CASCADE_THRESHOLD;
+    let CASCADE_LABEL;
+    let CASCADE_ROLLUP_LABEL;
+    let CASCADE_ROLLUP_TITLE;
+    let CASCADE_WINDOW_MINUTES;
+
+    /**
+     * Build a list of N fake `[aw] * failed` items starting at issue number `startNum`.
+     * @param {number} count
+     * @param {number} [startNum=100]
+     */
+    function makeFailureItems(count, startNum = 100) {
+      return Array.from({ length: count }, (_, i) => ({
+        number: startNum + i,
+        title: `[aw] Workflow ${i} failed`,
+        html_url: `https://github.com/owner/repo/issues/${startNum + i}`,
+        created_at: new Date().toISOString(),
+      }));
+    }
+
+    beforeEach(() => {
+      vi.resetModules();
+      ({ detectAndHandleFailureCascade, findRecentFailureIssues, CASCADE_THRESHOLD, CASCADE_LABEL, CASCADE_ROLLUP_LABEL, CASCADE_ROLLUP_TITLE, CASCADE_WINDOW_MINUTES } = require("./handle_agent_failure.cjs"));
+    });
+
+    it("exports cascade constants with expected values", () => {
+      expect(CASCADE_THRESHOLD).toBe(10);
+      expect(CASCADE_WINDOW_MINUTES).toBe(60);
+      expect(CASCADE_LABEL).toBe("cascade-suspected");
+      expect(CASCADE_ROLLUP_LABEL).toBe("cascade-rollup");
+      expect(CASCADE_ROLLUP_TITLE).toBe("[aw] Failure cascade detected");
+    });
+
+    it("does nothing when fewer than CASCADE_THRESHOLD issues are in the window", async () => {
+      const createIssueMock = vi.fn();
+      const addLabelsMock = vi.fn();
+      const searchMock = vi.fn(async ({ q }) => {
+        if (q.includes("cascade-rollup")) return { data: { total_count: 0, items: [] } };
+        // Return 5 issues — below threshold
+        const items = makeFailureItems(5);
+        return { data: { total_count: items.length, items } };
+      });
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: {
+            getLabel: vi.fn().mockResolvedValue({ data: {} }),
+            create: createIssueMock,
+            update: vi.fn(),
+            addLabels: addLabelsMock,
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      await detectAndHandleFailureCascade("owner", "repo", 999);
+
+      expect(createIssueMock).not.toHaveBeenCalled();
+      expect(addLabelsMock).not.toHaveBeenCalled();
+    });
+
+    it("creates a rollup issue and labels individual issues when CASCADE_THRESHOLD is met", async () => {
+      const createIssueMock = vi.fn().mockResolvedValue({
+        data: { number: 200, html_url: "https://github.com/owner/repo/issues/200", node_id: "I_200" },
+      });
+      const addLabelsMock = vi.fn().mockResolvedValue({});
+      const getLabelMock = vi.fn().mockResolvedValue({ data: {} });
+
+      const recentItems = makeFailureItems(10);
+
+      const searchMock = vi.fn(async ({ q }) => {
+        if (q.includes("cascade-rollup")) return { data: { total_count: 0, items: [] } };
+        return { data: { total_count: recentItems.length, items: recentItems } };
+      });
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: {
+            getLabel: getLabelMock,
+            create: createIssueMock,
+            update: vi.fn(),
+            addLabels: addLabelsMock,
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      // triggeringIssueNumber is already in recentItems (100)
+      await detectAndHandleFailureCascade("owner", "repo", 100);
+
+      // Rollup issue created
+      expect(createIssueMock).toHaveBeenCalledOnce();
+      const createCall = createIssueMock.mock.calls[0][0];
+      expect(createCall.title).toBe(CASCADE_ROLLUP_TITLE);
+      expect(createCall.labels).toContain(CASCADE_ROLLUP_LABEL);
+      expect(createCall.labels).toContain("agentic-workflows");
+
+      // All 10 issues labeled
+      expect(addLabelsMock).toHaveBeenCalledTimes(10);
+      for (const call of addLabelsMock.mock.calls) {
+        expect(call[0].labels).toContain(CASCADE_LABEL);
+      }
+    });
+
+    it("triggers cascade when triggering issue is not in search results (search indexing lag)", async () => {
+      const createIssueMock = vi.fn().mockResolvedValue({
+        data: { number: 201, html_url: "https://github.com/owner/repo/issues/201", node_id: "I_201" },
+      });
+      const addLabelsMock = vi.fn().mockResolvedValue({});
+
+      // Search returns only 9 issues (not the triggering one — simulating indexing lag)
+      const recentItems = makeFailureItems(9);
+
+      const searchMock = vi.fn(async ({ q }) => {
+        if (q.includes("cascade-rollup")) return { data: { total_count: 0, items: [] } };
+        return { data: { total_count: recentItems.length, items: recentItems } };
+      });
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: {
+            getLabel: vi.fn().mockResolvedValue({ data: {} }),
+            create: createIssueMock,
+            update: vi.fn(),
+            addLabels: addLabelsMock,
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      // Triggering issue (109) is NOT in recentItems — total becomes 10 once merged
+      await detectAndHandleFailureCascade("owner", "repo", 109);
+
+      expect(createIssueMock).toHaveBeenCalledOnce();
+      // 9 from search + 1 triggering issue = 10 addLabels calls
+      expect(addLabelsMock).toHaveBeenCalledTimes(10);
+    });
+
+    it("updates existing rollup issue instead of creating a new one", async () => {
+      const createIssueMock = vi.fn();
+      const updateIssueMock = vi.fn().mockResolvedValue({});
+      const addLabelsMock = vi.fn().mockResolvedValue({});
+
+      const recentItems = makeFailureItems(10);
+
+      const searchMock = vi.fn(async ({ q }) => {
+        if (q.includes("cascade-rollup")) {
+          return {
+            data: {
+              total_count: 1,
+              items: [{ number: 50, html_url: "https://github.com/owner/repo/issues/50" }],
+            },
+          };
+        }
+        return { data: { total_count: recentItems.length, items: recentItems } };
+      });
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: {
+            getLabel: vi.fn().mockResolvedValue({ data: {} }),
+            create: createIssueMock,
+            update: updateIssueMock,
+            addLabels: addLabelsMock,
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      await detectAndHandleFailureCascade("owner", "repo", 100);
+
+      // Should update, not create
+      expect(createIssueMock).not.toHaveBeenCalled();
+      expect(updateIssueMock).toHaveBeenCalledOnce();
+      expect(updateIssueMock.mock.calls[0][0].issue_number).toBe(50);
+    });
+
+    it("creates cascade-suspected label when it does not exist (404)", async () => {
+      const createLabelMock = vi.fn().mockResolvedValue({});
+      const createIssueMock = vi.fn().mockResolvedValue({
+        data: { number: 202, html_url: "https://github.com/owner/repo/issues/202", node_id: "I_202" },
+      });
+      const addLabelsMock = vi.fn().mockResolvedValue({});
+
+      const recentItems = makeFailureItems(10);
+
+      const searchMock = vi.fn(async ({ q }) => {
+        if (q.includes("cascade-rollup")) return { data: { total_count: 0, items: [] } };
+        return { data: { total_count: recentItems.length, items: recentItems } };
+      });
+
+      const getLabelMock = vi.fn().mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: {
+            getLabel: getLabelMock,
+            createLabel: createLabelMock,
+            create: createIssueMock,
+            update: vi.fn(),
+            addLabels: addLabelsMock,
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      await detectAndHandleFailureCascade("owner", "repo", 100);
+
+      // Both cascade-suspected and cascade-rollup labels should be created
+      expect(createLabelMock).toHaveBeenCalledTimes(2);
+      const createdNames = createLabelMock.mock.calls.map(c => c[0].name);
+      expect(createdNames).toContain(CASCADE_LABEL);
+      expect(createdNames).toContain(CASCADE_ROLLUP_LABEL);
+    });
+
+    it("rollup body includes affected workflow list", async () => {
+      let capturedBody = "";
+      const createIssueMock = vi.fn(async ({ body }) => {
+        capturedBody = body;
+        return { data: { number: 203, html_url: "https://github.com/owner/repo/issues/203", node_id: "I_203" } };
+      });
+
+      const recentItems = makeFailureItems(10);
+
+      const searchMock = vi.fn(async ({ q }) => {
+        if (q.includes("cascade-rollup")) return { data: { total_count: 0, items: [] } };
+        return { data: { total_count: recentItems.length, items: recentItems } };
+      });
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: {
+            getLabel: vi.fn().mockResolvedValue({ data: {} }),
+            create: createIssueMock,
+            update: vi.fn(),
+            addLabels: vi.fn().mockResolvedValue({}),
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      await detectAndHandleFailureCascade("owner", "repo", 100);
+
+      expect(capturedBody).toContain("⚠️ Failure Cascade Detected");
+      expect(capturedBody).toContain("cascade-suspected");
+      expect(capturedBody).toContain("#100");
+      expect(capturedBody).toContain("[aw] Workflow 0 failed");
+    });
+
+    it("filters out non-[aw] failed issues from findRecentFailureIssues", async () => {
+      const mixedItems = [
+        {
+          number: 1,
+          title: "[aw] My Workflow failed",
+          html_url: "https://github.com/owner/repo/issues/1",
+          created_at: new Date().toISOString(),
+        },
+        {
+          number: 2,
+          title: "Some other issue title",
+          html_url: "https://github.com/owner/repo/issues/2",
+          created_at: new Date().toISOString(),
+        },
+        {
+          number: 3,
+          title: "[aw] Another Workflow failed",
+          html_url: "https://github.com/owner/repo/issues/3",
+          created_at: new Date().toISOString(),
+        },
+      ];
+
+      const searchMock = vi.fn().mockResolvedValue({ data: { total_count: mixedItems.length, items: mixedItems } });
+
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: searchMock },
+          issues: { getLabel: vi.fn(), addLabels: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      const result = await findRecentFailureIssues("owner", "repo");
+      expect(result).toHaveLength(2);
+      expect(result.map(i => i.number)).toEqual([1, 3]);
+    });
+
+    it("is non-fatal: handles search API errors gracefully", async () => {
+      global.github = {
+        rest: {
+          search: {
+            issuesAndPullRequests: vi.fn().mockRejectedValue(new Error("API rate limit exceeded")),
+          },
+          issues: {
+            getLabel: vi.fn(),
+            create: vi.fn(),
+            addLabels: vi.fn(),
+          },
+        },
+        graphql: vi.fn(),
+      };
+
+      // Should not throw
+      await expect(detectAndHandleFailureCascade("owner", "repo", 999)).resolves.toBeUndefined();
     });
   });
 });

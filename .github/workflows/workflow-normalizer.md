@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 description: Daily review of agentic workflow prompts to ensure consistent markdown style and progressive disclosure formatting in reports
 on:
   schedule: daily
@@ -28,7 +29,7 @@ safe-outputs:
 imports:
   - shared/reporting.md
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # Workflow Normalizer

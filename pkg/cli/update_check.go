@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
@@ -125,7 +127,7 @@ func getLastCheckFilePathFor(fileName string) string {
 
 	// Create a gh-aw subdirectory in temp
 	ghAwTmpDir := filepath.Join(tmpDir, "gh-aw")
-	if err := os.MkdirAll(ghAwTmpDir, 0755); err != nil {
+	if err := os.MkdirAll(ghAwTmpDir, constants.DirPermPublic); err != nil {
 		updateCheckLog.Printf("Error creating gh-aw temp directory: %v", err)
 		return ""
 	}
@@ -141,7 +143,7 @@ func updateLastCheckTime() {
 	}
 
 	timestamp := time.Now().Format(time.RFC3339)
-	if err := os.WriteFile(lastCheckFile, []byte(timestamp), 0644); err != nil {
+	if err := os.WriteFile(lastCheckFile, []byte(timestamp), constants.FilePermPublic); err != nil {
 		updateCheckLog.Printf("Error writing last check time: %v", err)
 	}
 }
@@ -208,7 +210,7 @@ func checkForUpdates(noCheckUpdate bool, verbose bool) {
 	// A newer version is available - display update message
 	updateCheckLog.Printf("Newer version available: %s (current: %s)", latestVersion, currentVersion)
 	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("A new version of gh-aw is available: %s (current: %s)", latestVersion, currentVersion)))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("A new version of gh-aw is available: %s (current: %s)", renderReleaseVersion(latestVersion), renderReleaseVersion(currentVersion))))
 	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Update with: gh extension upgrade github/gh-aw"))
 	fmt.Fprintln(os.Stderr, "")
 }
@@ -217,8 +219,10 @@ func checkForUpdates(noCheckUpdate bool, verbose bool) {
 func getLatestRelease(includePrereleases bool) (string, error) {
 	updateCheckLog.Print("Querying GitHub API for latest release...")
 
-	// Create GitHub REST client using go-gh
-	client, err := api.NewRESTClient(api.ClientOptions{})
+	// Always target github.com explicitly: gh-aw is only published to github.com,
+	// and users in mixed-host environments (e.g. a GHE active auth host) must
+	// still reach the canonical registry to get the correct release metadata.
+	client, err := api.NewRESTClient(api.ClientOptions{Host: "github.com"})
 	if err != nil {
 		return "", fmt.Errorf("failed to create GitHub client: %w", err)
 	}

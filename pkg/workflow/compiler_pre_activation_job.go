@@ -41,7 +41,7 @@ func (c *Compiler) buildPreActivationJob(data *WorkflowData, needsPermissionChec
 
 	// Pre-activation job doesn't need project support (no safe outputs processed here)
 	// Pre-activation generates the root trace ID; activation will reuse it via setup-trace-id output
-	steps = append(steps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, false, "")...)
+	steps = append(steps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, false, "", "")...)
 
 	// Determine permissions for pre-activation job
 	var perms *Permissions
@@ -359,8 +359,11 @@ func (c *Compiler) buildPreActivationJob(data *WorkflowData, needsPermissionChec
 		// The activated output is unconditionally true; the user controls
 		// agent execution through their own if: condition referencing the
 		// on.steps outputs (e.g., needs.pre_activation.outputs.gate_result).
-		if len(data.OnSteps) > 0 || len(data.OnNeeds) > 0 {
-			compilerActivationJobsLog.Printf("Pre-activation created with no checks (on.steps=%d, on.needs=%d); activated output is unconditionally true", len(data.OnSteps), len(data.OnNeeds))
+		if len(data.OnSteps) > 0 || len(data.OnNeeds) > 0 || len(data.SkipAuthorAssociations) > 0 {
+			compilerActivationJobsLog.Printf(
+				"Pre-activation created with no output checks (on.steps=%d, on.needs=%d, skip-author-associations=%d); activated output is unconditionally true",
+				len(data.OnSteps), len(data.OnNeeds), len(data.SkipAuthorAssociations),
+			)
 			activatedNode = BuildStringLiteral("true")
 		} else {
 			// This should never happen - it means pre-activation job was created without any checks
@@ -382,8 +385,10 @@ func (c *Compiler) buildPreActivationJob(data *WorkflowData, needsPermissionChec
 	activatedExpression := fmt.Sprintf("${{ %s }}", activatedNode.Render())
 
 	outputs := map[string]string{
-		"activated":      activatedExpression,
-		"setup-trace-id": "${{ steps.setup.outputs.trace-id }}",
+		"activated":            activatedExpression,
+		"setup-trace-id":       "${{ steps.setup.outputs.trace-id }}",
+		"setup-span-id":        "${{ steps.setup.outputs.span-id }}",
+		"setup-parent-span-id": "${{ steps.setup.outputs.parent-span-id || steps.setup.outputs.span-id }}",
 	}
 
 	// Always declare matched_command output so actionlint can resolve the type.
@@ -467,6 +472,21 @@ func (c *Compiler) buildPreActivationJob(data *WorkflowData, needsPermissionChec
 		}
 	}
 
+	// Add optional skip-author-associations event guards as a job-level if condition.
+	// This compiles to a static expression so skipped runs exit early without pre-activation
+	// script execution cost for matching event/association combinations.
+	if len(data.SkipAuthorAssociations) > 0 {
+		skipAuthorAssocCondition := RenderCondition(buildSkipAuthorAssociationsCondition(data.SkipAuthorAssociations))
+		if jobIfCondition != "" {
+			jobIfCondition = RenderCondition(BuildAnd(
+				&ExpressionNode{Expression: skipAuthorAssocCondition},
+				&ExpressionNode{Expression: jobIfCondition},
+			))
+		} else {
+			jobIfCondition = skipAuthorAssocCondition
+		}
+	}
+
 	// In script mode, explicitly add a cleanup step (mirrors post.js in dev/release/action mode).
 	if c.actionMode.IsScript() {
 		steps = append(steps, c.generateScriptModeCleanupStep())
@@ -533,61 +553,6 @@ func botsContainExpression(bots []string) bool {
 		}
 	}
 	return false
-}
-
-// buildCommentAuthorAssociationCondition returns a ConditionNode that passes for non-comment
-// events and for comment events whose author is an OWNER, MEMBER, or COLLABORATOR.
-// Actors listed in bots (from on.bots) are also exempted so that bot/app-triggered workflows
-// continue to work even though bots rarely carry an OWNER/MEMBER/COLLABORATOR association.
-//
-// The generated expression (without bots) is:
-//
-//	(github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment')
-//	|| contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
-//
-// With one or more bots an additional OR clause is appended for each bot:
-//
-//	|| github.actor == 'dependabot[bot]'
-//
-// This satisfies the RGS-004 rule (explicit author_association check for comment-triggered
-// workflows) while remaining transparent to non-comment events such as push or schedule,
-// and preserves existing on.bots allow-list behaviour.
-func buildCommentAuthorAssociationCondition(bots []string) ConditionNode {
-	notIssueComment := BuildNotEquals(
-		BuildPropertyAccess("github.event_name"),
-		BuildStringLiteral("issue_comment"),
-	)
-	notPRReviewComment := BuildNotEquals(
-		BuildPropertyAccess("github.event_name"),
-		BuildStringLiteral("pull_request_review_comment"),
-	)
-	notCommentEvent := BuildAnd(notIssueComment, notPRReviewComment)
-
-	authorizedAssoc := BuildFunctionCall(
-		"contains",
-		BuildFunctionCall("fromJSON", BuildStringLiteral(`["OWNER","MEMBER","COLLABORATOR"]`)),
-		BuildPropertyAccess("github.event.comment.author_association"),
-	)
-
-	result := BuildOr(notCommentEvent, authorizedAssoc)
-
-	// Allow explicitly listed bot/app actors so on.bots behaviour is preserved.
-	// Bots typically carry no OWNER/MEMBER/COLLABORATOR association, so we exempt
-	// them by actor login rather than by author_association.
-	// Use BuildDisjunction to collect all bot conditions into a flat OR rather than
-	// building a deeply nested binary tree with repeated BuildOr calls.
-	if len(bots) > 0 {
-		botTerms := make([]ConditionNode, len(bots))
-		for i, bot := range bots {
-			botTerms[i] = BuildEquals(
-				BuildPropertyAccess("github.actor"),
-				BuildStringLiteral(bot),
-			)
-		}
-		result = BuildOr(result, BuildDisjunction(false, botTerms...))
-	}
-
-	return result
 }
 
 // generateReportSkipStep generates the "Report skip reason" step for the pre-activation job.
@@ -690,6 +655,9 @@ func (c *Compiler) buildPreActivationAppTokenMintStep(app *GitHubAppConfig) []st
 
 	steps = append(steps, "      - name: Generate GitHub App token for skip-if checks\n")
 	steps = append(steps, fmt.Sprintf("        id: %s\n", tokenStepID))
+	if app.shouldIgnoreMissingKey() {
+		steps = append(steps, fmt.Sprintf("        if: %s\n", buildIgnoreIfMissingCondition(app)))
+	}
 	steps = append(steps, fmt.Sprintf("        uses: %s\n", getActionPin("actions/create-github-app-token")))
 	steps = append(steps, "        with:\n")
 	steps = append(steps, fmt.Sprintf("          client-id: %s\n", app.AppID))
@@ -724,6 +692,12 @@ func (c *Compiler) buildPreActivationAppTokenMintStep(app *GitHubAppConfig) []st
 // When non-empty, callers should emit `with.github-token: <value>` in the step.
 func (c *Compiler) resolvePreActivationSkipIfToken(data *WorkflowData) string {
 	if data.ActivationGitHubApp != nil {
+		if data.ActivationGitHubApp.shouldIgnoreMissingKey() {
+			return combineTokenExpressions(
+				fmt.Sprintf("${{ steps.%s.outputs.token }}", constants.PreActivationAppTokenStepID),
+				"${{ secrets.GITHUB_TOKEN }}",
+			)
+		}
 		return fmt.Sprintf("${{ steps.%s.outputs.token }}", constants.PreActivationAppTokenStepID)
 	}
 	if data.ActivationGitHubToken != "" {

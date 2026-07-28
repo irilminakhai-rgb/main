@@ -254,18 +254,19 @@ func (c *Compiler) buildPreActivationAndActivationJobs(data *WorkflowData, front
 	hasSkipIfNoMatch := data.SkipIfNoMatch != nil
 	hasSkipRoles := len(data.SkipRoles) > 0
 	hasSkipBots := len(data.SkipBots) > 0
+	hasSkipAuthorAssociations := len(data.SkipAuthorAssociations) > 0
 	hasCommandTrigger := len(data.Command) > 0
 	hasRateLimit := data.RateLimit != nil
 	hasOnSteps := len(data.OnSteps) > 0
 	hasOnNeeds := len(data.OnNeeds) > 0
 	hasLabelNames := len(data.LabelNames) > 0
-	compilerJobsLog.Printf("Job configuration: needsPermissionCheck=%v, hasStopTime=%v, hasSkipIfMatch=%v, hasSkipIfNoMatch=%v, hasSkipRoles=%v, hasSkipBots=%v, hasCommand=%v, hasRateLimit=%v, hasOnSteps=%v, hasOnNeeds=%v, hasLabelNames=%v", needsPermissionCheck, hasStopTime, hasSkipIfMatch, hasSkipIfNoMatch, hasSkipRoles, hasSkipBots, hasCommandTrigger, hasRateLimit, hasOnSteps, hasOnNeeds, hasLabelNames)
+	compilerJobsLog.Printf("Job configuration: needsPermissionCheck=%v, hasStopTime=%v, hasSkipIfMatch=%v, hasSkipIfNoMatch=%v, hasSkipRoles=%v, hasSkipBots=%v, hasSkipAuthorAssociations=%v, hasCommand=%v, hasRateLimit=%v, hasOnSteps=%v, hasOnNeeds=%v, hasLabelNames=%v", needsPermissionCheck, hasStopTime, hasSkipIfMatch, hasSkipIfNoMatch, hasSkipRoles, hasSkipBots, hasSkipAuthorAssociations, hasCommandTrigger, hasRateLimit, hasOnSteps, hasOnNeeds, hasLabelNames)
 
 	// Build pre-activation job if needed. The job combines:
 	//   - membership checks, stop-time validation, skip-if-match/no-match checks
 	//   - skip-roles/bots checks, rate limit check, command position check
 	//   - on.steps injection, label-names filter
-	if needsPermissionCheck || hasStopTime || hasSkipIfMatch || hasSkipIfNoMatch || hasSkipRoles || hasSkipBots || hasCommandTrigger || hasRateLimit || hasOnSteps || hasOnNeeds || hasLabelNames {
+	if needsPermissionCheck || hasStopTime || hasSkipIfMatch || hasSkipIfNoMatch || hasSkipRoles || hasSkipBots || hasSkipAuthorAssociations || hasCommandTrigger || hasRateLimit || hasOnSteps || hasOnNeeds || hasLabelNames {
 		compilerJobsLog.Print("Building pre-activation job")
 		preActivationJob, err := c.buildPreActivationJob(data, needsPermissionCheck)
 		if err != nil {
@@ -953,7 +954,7 @@ func insertPreStepsAfterSetupBeforeCheckout(steps []string, preSteps []string) [
 		insertIdx = len(steps)
 	}
 
-	result := make([]string, 0, len(steps)+len(preSteps))
+	result := make([]string, 0, safeAllocationCapacity(len(steps), len(preSteps)))
 	result = append(result, steps[:insertIdx]...)
 	result = append(result, preSteps...)
 	result = append(result, steps[insertIdx:]...)
@@ -984,7 +985,12 @@ func (c *Compiler) extractPinnedJobSteps(fieldName string, jobName string, confi
 		}
 
 		pinnedStep := applyActionPinToTypedStep(typedStep, data)
-		stepYAML, err := ConvertStepToYAML(pinnedStep.ToMap())
+		finalStepMap := pinnedStep.ToMap()
+		sanitizedMap, warnings, _ := sanitizeRunStepExpressions(finalStepMap)
+		for _, w := range warnings {
+			compilerJobsLog.Printf("sanitized run: expression in job '%s' step: %s", jobName, w)
+		}
+		stepYAML, err := ConvertStepToYAML(sanitizedMap)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert %s to YAML for job '%s': %w", fieldName, jobName, err)
 		}
@@ -1006,17 +1012,17 @@ func (c *Compiler) extractPinnedJobSteps(fieldName string, jobName string, confi
 func (c *Compiler) shouldAddCheckoutStep(data *WorkflowData) bool {
 	// If checkout was explicitly disabled via checkout: false, skip it
 	if data.CheckoutDisabled {
-		log.Print("Skipping checkout step: checkout disabled via checkout: false")
+		workflowLog.Print("Skipping checkout step: checkout disabled via checkout: false")
 		return false
 	}
 
 	// If custom steps already contain checkout, don't add another one
 	if data.CustomSteps != "" && ContainsCheckout(data.CustomSteps) {
-		log.Print("Skipping checkout step: custom steps already contain checkout")
+		workflowLog.Print("Skipping checkout step: custom steps already contain checkout")
 		return false
 	}
 
 	// Always add checkout to ensure agent has repository access
-	log.Print("Adding checkout step: agent job requires repository access")
+	workflowLog.Print("Adding checkout step: agent job requires repository access")
 	return true
 }

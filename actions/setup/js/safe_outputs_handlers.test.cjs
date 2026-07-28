@@ -2,7 +2,18 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
 import { execSync } from "child_process";
-import { createHandlers } from "./safe_outputs_handlers.cjs";
+import { createHandlers, hasUpdatePullRequestFields } from "./safe_outputs_handlers.cjs";
+import {
+  looksLikeExploratoryBranch,
+  normalizeProbeValue,
+  resolveIssueTitleForValidation,
+  validateAddCommentIntent,
+  validateCreateIssueIntent,
+  validateCreatePullRequestIntent,
+  validatePushToPullRequestBranchIntent,
+} from "./intent_probe.cjs";
+
+const LARGE_CONTENT_BODY = "A".repeat(70000);
 
 // Mock the global objects that GitHub Actions provides
 const mockCore = {
@@ -44,8 +55,6 @@ describe("safe_outputs_handlers", () => {
 
     mockAppendSafeOutput = vi.fn();
 
-    handlers = createHandlers(mockServer, mockAppendSafeOutput);
-
     // Create temporary workspace directory
     const testId = Math.random().toString(36).substring(7);
     testWorkspaceDir = `/tmp/test-handlers-workspace-${testId}`;
@@ -55,6 +64,9 @@ describe("safe_outputs_handlers", () => {
     process.env.GITHUB_WORKSPACE = testWorkspaceDir;
     process.env.GITHUB_SERVER_URL = "https://github.com";
     process.env.GITHUB_REPOSITORY = "owner/repo";
+    process.env.GH_AW_WORKFLOW_ID = "test-workflow";
+
+    handlers = createHandlers(mockServer, mockAppendSafeOutput);
   });
 
   afterEach(() => {
@@ -71,9 +83,68 @@ describe("safe_outputs_handlers", () => {
     delete process.env.GITHUB_WORKSPACE;
     delete process.env.GITHUB_SERVER_URL;
     delete process.env.GITHUB_REPOSITORY;
+    delete process.env.GH_AW_WORKFLOW_ID;
     delete process.env.GH_AW_ASSETS_BRANCH;
     delete process.env.GH_AW_ASSETS_MAX_SIZE_KB;
     delete process.env.GH_AW_ASSETS_ALLOWED_EXTS;
+  });
+
+  describe("probe intent helpers", () => {
+    it("normalizes probe values consistently", () => {
+      expect(normalizeProbeValue("  Test   No   Base  ")).toBe("test no base");
+      expect(normalizeProbeValue(null)).toBe("");
+    });
+
+    it("detects exploratory branch markers", () => {
+      expect(looksLikeExploratoryBranch("docs/pr-17198-test-from-main-1853f10f924372d4")).toBe(true);
+      expect(looksLikeExploratoryBranch("feature/probe-auth")).toBe(true);
+      expect(looksLikeExploratoryBranch("feature/real-work")).toBe(false);
+    });
+
+    it("resolves issue title using the create_issue fallback order", () => {
+      expect(resolveIssueTitleForValidation({ title: "Real title", body: "Ignored body" })).toBe("Real title");
+      expect(resolveIssueTitleForValidation({ body: "Body title" })).toBe("Body title");
+      expect(resolveIssueTitleForValidation({})).toBe("Agent Output");
+    });
+
+    it("rejects exploratory pull request payloads and allows real ones", () => {
+      expect(
+        validateCreatePullRequestIntent({
+          branch: "docs/pr-17198-test-from-main-1853f10f924372d4",
+          title: "test",
+          body: "test",
+        })
+      ).toContain("Refusing to record an exploratory pull request");
+      expect(
+        validateCreatePullRequestIntent({
+          branch: "feature/fix-real-bug",
+          title: "Fix retry loop",
+          body: "Describe the actual fix",
+        })
+      ).toBeNull();
+    });
+
+    it("rejects exploratory issue and comment payloads", () => {
+      expect(validateCreateIssueIntent({ title: "test", body: "test" })).toContain("Refusing to record an exploratory issue");
+      expect(validateCreateIssueIntent({ title: "Investigate flaky setup", body: "Track the real issue" })).toBeNull();
+      expect(validateAddCommentIntent({ body: "test" })).toContain("Refusing to record an exploratory comment");
+      expect(validateAddCommentIntent({ body: "This is the real follow-up comment." })).toBeNull();
+    });
+
+    it("rejects exploratory pull request branch updates and allows real ones", () => {
+      expect(
+        validatePushToPullRequestBranchIntent({
+          branch: "feature/probe-auth",
+          message: "test",
+        })
+      ).toContain("Refusing to record an exploratory pull request branch update");
+      expect(
+        validatePushToPullRequestBranchIntent({
+          branch: "feature/real-follow-up",
+          message: "Apply review fixes",
+        })
+      ).toBeNull();
+    });
   });
 
   describe("defaultHandler", () => {
@@ -441,8 +512,70 @@ describe("safe_outputs_handlers", () => {
   });
 
   describe("createPullRequestHandler", () => {
+    /**
+     * Creates a side-repo checkout where:
+     * - main is the default branch
+     * - release-1.12.x has an existing remote-tracked commit not on main
+     * - the checked-out local release branch has one extra local-only commit
+     *
+     * This lets the test verify that create_pull_request diffs against
+     * origin/release-1.12.x instead of origin/main, so only the local fix
+     * ends up in the generated patch.
+     */
+    function createSideRepoOnReleaseBranchWithLocalCommit() {
+      const targetRepoDir = path.join(testWorkspaceDir, "target-repo");
+      fs.mkdirSync(targetRepoDir, { recursive: true });
+
+      execSync("git init -b main", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git config user.email 'test@example.com'", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git config user.name 'Test User'", { cwd: targetRepoDir, stdio: "pipe" });
+
+      fs.writeFileSync(path.join(targetRepoDir, "README.md"), "base\n");
+      execSync("git add README.md", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git commit -m 'base commit'", { cwd: targetRepoDir, stdio: "pipe" });
+
+      execSync("git checkout -b release-1.12.x", { cwd: targetRepoDir, stdio: "pipe" });
+      fs.writeFileSync(path.join(targetRepoDir, "README.md"), "release tracked\n");
+      execSync("git add README.md", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git commit -m 'release tracked commit'", { cwd: targetRepoDir, stdio: "pipe" });
+      const releaseCommitSha = execSync("git rev-parse HEAD", { cwd: targetRepoDir, stdio: "pipe" }).toString().trim();
+
+      execSync("git checkout main", { cwd: targetRepoDir, stdio: "pipe" });
+      fs.writeFileSync(path.join(targetRepoDir, "MAIN_ONLY.md"), "main only\n");
+      execSync("git add MAIN_ONLY.md", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git commit -m 'main only commit'", { cwd: targetRepoDir, stdio: "pipe" });
+      const mainCommitSha = execSync("git rev-parse HEAD", { cwd: targetRepoDir, stdio: "pipe" }).toString().trim();
+
+      execSync("git checkout release-1.12.x", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git remote add origin https://github.com/test-owner/test-repo.git", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync(`git update-ref refs/remotes/origin/main ${mainCommitSha}`, { cwd: targetRepoDir, stdio: "pipe" });
+      execSync(`git update-ref refs/remotes/origin/release-1.12.x ${releaseCommitSha}`, { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main", { cwd: targetRepoDir, stdio: "pipe" });
+
+      fs.writeFileSync(path.join(targetRepoDir, "README.md"), "release local only\n");
+      execSync("git add README.md", { cwd: targetRepoDir, stdio: "pipe" });
+      execSync("git commit -m 'local only fix'", { cwd: targetRepoDir, stdio: "pipe" });
+
+      return { targetRepoDir };
+    }
+
     it("should be defined", () => {
       expect(handlers.createPullRequestHandler).toBeDefined();
+    });
+
+    it("should reject obvious exploratory test payloads before recording a PR intent", async () => {
+      const result = await handlers.createPullRequestHandler({
+        branch: "docs/pr-17198-test-from-main-1853f10f924372d4",
+        title: "test",
+        body: "test",
+      });
+
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.result).toBe("error");
+      expect(responseData.error).toContain("Refusing to record an exploratory pull request");
+      expect(responseData.error).toContain("noop or report_incomplete");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
     });
 
     it("should return error response when patch generation fails (not throw)", async () => {
@@ -586,6 +719,127 @@ describe("safe_outputs_handlers", () => {
       }
     });
 
+    it("should reject create_pull_request when branch still equals base_branch after detection (unresolvable base)", async () => {
+      // Simulates the scenario where getBaseBranch() incorrectly resolves to the
+      // feature branch itself (e.g., GITHUB_BASE_REF set to the feature branch).
+      // Detection calls getCurrentBranch() which also returns the feature branch,
+      // so both entry.branch and entry.base_branch remain the same value.
+      // This must be rejected with a clear error rather than writing a malformed
+      // safe output that causes a cryptic git exit-1 in the safe_outputs job.
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: {
+          allow_empty: true,
+        },
+      });
+
+      // GITHUB_BASE_REF set to the feature branch (incorrectly), simulating the bug
+      process.env.GITHUB_BASE_REF = "repo-assist/fix-issue-129";
+      process.env.GITHUB_HEAD_REF = "repo-assist/fix-issue-129";
+      process.env.GITHUB_REF_NAME = "repo-assist/fix-issue-129";
+      try {
+        const result = await handlers.createPullRequestHandler({
+          branch: "repo-assist/fix-issue-129",
+          title: "Fix issue 129",
+          body: "Applies the fix for issue 129",
+        });
+
+        expect(result.isError).toBe(true);
+        const responseData = JSON.parse(result.content[0].text);
+        expect(responseData.result).toBe("error");
+        expect(responseData.error).toContain("equals base_branch");
+        expect(responseData.error).toContain("Cannot create a pull request from a branch into itself");
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.GITHUB_BASE_REF;
+        delete process.env.GITHUB_HEAD_REF;
+        delete process.env.GITHUB_REF_NAME;
+      }
+    });
+
+    it("should enforce create_pull_request allowed_branches against resolved branch", async () => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: {
+          allow_empty: true,
+          base_branch: "main",
+          allowed_branches: ["feature/*"],
+        },
+      });
+
+      process.env.GITHUB_HEAD_REF = "feature/from-detection";
+      process.env.GITHUB_REF_NAME = "feature/from-detection";
+      try {
+        const result = await handlers.createPullRequestHandler({
+          branch: "main",
+          title: "Test PR",
+          body: "Test description",
+        });
+
+        expect(result.isError).toBeUndefined();
+        const responseData = JSON.parse(result.content[0].text);
+        expect(responseData.result).toBe("success");
+        expect(responseData.branch).toBe("feature/from-detection");
+        expect(mockAppendSafeOutput).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "create_pull_request",
+            branch: "feature/from-detection",
+          })
+        );
+      } finally {
+        delete process.env.GITHUB_HEAD_REF;
+        delete process.env.GITHUB_REF_NAME;
+      }
+    });
+
+    it("should reject create_pull_request when branch does not match allowed_branches", async () => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: {
+          allow_empty: true,
+          allowed_branches: ["feature/*"],
+        },
+      });
+
+      const result = await handlers.createPullRequestHandler({
+        branch: "hotfix/not-allowed",
+        title: "Test PR",
+        body: "Test description",
+      });
+
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.result).toBe("error");
+      expect(responseData.error).toContain("does not match allowed-branches");
+      expect(responseData.error).toContain("feature/*");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
+    it("should validate the resolved current branch before recording a PR intent", async () => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: {
+          allow_empty: true,
+          base_branch: "main",
+        },
+      });
+
+      process.env.GITHUB_HEAD_REF = "docs/pr-17198-test-from-main-1853f10f924372d4";
+      process.env.GITHUB_REF_NAME = "docs/pr-17198-test-from-main-1853f10f924372d4";
+      try {
+        const result = await handlers.createPullRequestHandler({
+          branch: "main",
+          title: "Real looking title",
+          body: "Real looking body",
+        });
+
+        expect(result.isError).toBe(true);
+        const responseData = JSON.parse(result.content[0].text);
+        expect(responseData.result).toBe("error");
+        expect(responseData.error).toContain("Refusing to record an exploratory pull request");
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.GITHUB_HEAD_REF;
+        delete process.env.GITHUB_REF_NAME;
+      }
+    });
+
     it("should fail closed when patch_format resolves to an invalid value", async () => {
       handlers = createHandlers(mockServer, mockAppendSafeOutput, {
         create_pull_request: {
@@ -690,6 +944,44 @@ describe("safe_outputs_handlers", () => {
         delete process.env.GITHUB_BASE_REF;
       }
     });
+
+    it("should use side-repo origin/HEAD base branch so patch includes branch commits since main", async () => {
+      const { targetRepoDir } = createSideRepoOnReleaseBranchWithLocalCommit();
+
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: {
+          "target-repo": "test-owner/test-repo",
+          patch_format: "am",
+        },
+      });
+
+      const result = await handlers.createPullRequestHandler({
+        branch: "release-1.12.x",
+        title: "Release fix",
+        body: "Prepare release branch fix",
+      });
+
+      expect(result.isError).toBeUndefined();
+      expect(mockServer.debug).toHaveBeenCalledWith(expect.stringContaining(`Found repo checkout at: ${targetRepoDir}`));
+      // No base-branch override is configured. The checked-out branch is release-1.12.x,
+      // but origin/HEAD points to origin/main, so base_branch must resolve to main.
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "create_pull_request",
+          base_branch: "main",
+          branch: "release-1.12.x",
+          patch_path: expect.any(String),
+        })
+      );
+
+      const appendedEntry = mockAppendSafeOutput.mock.calls.at(-1)[0];
+      const patchContent = fs.readFileSync(appendedEntry.patch_path, "utf8");
+      // Diffing release-1.12.x against base main includes both release-only commits:
+      // the tracked release commit and the local-only fix.
+      expect(patchContent).toContain("local only fix");
+      expect(patchContent).toContain("release tracked commit");
+      expect(patchContent).not.toContain("MAIN_ONLY.md");
+    });
   });
 
   describe("pushToPullRequestBranchHandler", () => {
@@ -754,6 +1046,20 @@ describe("safe_outputs_handlers", () => {
       expect(mockAppendSafeOutput).not.toHaveBeenCalled();
     });
 
+    it("should reject obvious exploratory test payloads before recording a PR branch update intent", async () => {
+      const result = await handlers.pushToPullRequestBranchHandler({
+        branch: "docs/pr-17198-test-from-main-1853f10f924372d4",
+        message: "test",
+      });
+
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.result).toBe("error");
+      expect(responseData.error).toContain("Refusing to record an exploratory pull request branch update");
+      expect(responseData.error).toContain("noop or report_incomplete");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
     it("should include helpful details in error response", async () => {
       const args = {
         branch: "test-branch",
@@ -801,6 +1107,31 @@ describe("safe_outputs_handlers", () => {
       expect(responseData.error).toContain("Repository 'test-owner/test-repo' not found in workspace");
       expect(responseData.error).toContain("actions/checkout");
       expect(responseData.error).toContain("'path' input");
+    });
+
+    it("should reject push_to_pull_request_branch when branch still equals base_branch after detection", async () => {
+      // Simulates the scenario where getBaseBranch() incorrectly resolves to the
+      // feature branch itself. Detection cannot recover when getCurrentBranch()
+      // also returns the same branch, so the handler must reject with a clear error.
+      process.env.GITHUB_BASE_REF = "repo-assist/fix-issue-129";
+      process.env.GITHUB_HEAD_REF = "repo-assist/fix-issue-129";
+      process.env.GITHUB_REF_NAME = "repo-assist/fix-issue-129";
+      try {
+        const result = await handlers.pushToPullRequestBranchHandler({
+          branch: "repo-assist/fix-issue-129",
+        });
+
+        expect(result.isError).toBe(true);
+        const responseData = JSON.parse(result.content[0].text);
+        expect(responseData.result).toBe("error");
+        expect(responseData.error).toContain("equals base_branch");
+        expect(responseData.error).toContain("Cannot push to a pull request branch that targets itself");
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      } finally {
+        delete process.env.GITHUB_BASE_REF;
+        delete process.env.GITHUB_HEAD_REF;
+        delete process.env.GITHUB_REF_NAME;
+      }
     });
 
     it("should detect branch from defaultTargetRepo checkout when entry.repo is not provided", async () => {
@@ -1104,7 +1435,10 @@ describe("safe_outputs_handlers", () => {
       expect(handlers.createPullRequestHandler).toBeDefined();
       expect(handlers.pushToPullRequestBranchHandler).toBeDefined();
       expect(handlers.pushRepoMemoryHandler).toBeDefined();
+      expect(handlers.createIssueHandler).toBeDefined();
       expect(handlers.addCommentHandler).toBeDefined();
+      expect(handlers.createPullRequestReviewCommentHandler).toBeDefined();
+      expect(handlers.submitPullRequestReviewHandler).toBeDefined();
     });
 
     it("should create handlers that return proper structure", () => {
@@ -1161,6 +1495,101 @@ describe("safe_outputs_handlers", () => {
       const longBody = "a".repeat(70000);
 
       expect(() => handlers.addCommentHandler({ body: longBody })).toThrow();
+    });
+
+    it("should reject obvious exploratory placeholder comments before recording them", () => {
+      const result = handlers.addCommentHandler({ body: "test" });
+
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.result).toBe("error");
+      expect(responseData.error).toContain("Refusing to record an exploratory comment");
+      expect(responseData.error).toContain("noop or report_incomplete");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("createIssueHandler", () => {
+    it("should append create_issue entry when dedup is disabled", () => {
+      handlers.createIssueHandler({ title: "Issue A", body: "Body A" });
+      handlers.createIssueHandler({ title: "Issue A", body: "Body A again" });
+
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(2);
+      const first = mockAppendSafeOutput.mock.calls[0][0];
+      const second = mockAppendSafeOutput.mock.calls[1][0];
+      expect(first.type).toBe("create_issue");
+      expect(second.type).toBe("create_issue");
+      expect(second._dropped_duplicate_by_title).toBeUndefined();
+    });
+
+    it("should drop duplicate create_issue titles in MCP pre-check when enabled", () => {
+      const h = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_issue: {
+          deduplicate_by_title: true,
+        },
+      });
+
+      const first = h.createIssueHandler({ title: "Duplicate Issue", body: "First body" });
+      const second = h.createIssueHandler({ title: "Duplicate Issue", body: "Second body" });
+
+      const firstResponse = JSON.parse(first.content[0].text);
+      const secondResponse = JSON.parse(second.content[0].text);
+      expect(firstResponse.result).toBe("success");
+      expect(secondResponse.result).toBe("duplicate_dropped");
+      const droppedEntry = mockAppendSafeOutput.mock.calls[1][0];
+      expect(droppedEntry._dropped_duplicate_by_title).toBe(true);
+      expect(droppedEntry._duplicate_distance).toBe(0);
+    });
+
+    it("should support Levenshtein distance threshold in MCP pre-check", () => {
+      const h = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_issue: {
+          deduplicate_by_title: 1,
+        },
+      });
+
+      h.createIssueHandler({ title: "Fix login bug", body: "A" });
+      const second = h.createIssueHandler({ title: "Fix login bag", body: "B" });
+      const secondResponse = JSON.parse(second.content[0].text);
+
+      expect(secondResponse.result).toBe("duplicate_dropped");
+    });
+
+    it("should offload large body when appending duplicate create_issue entry", () => {
+      const h = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_issue: {
+          deduplicate_by_title: true,
+        },
+      });
+
+      h.createIssueHandler({ title: "Duplicate Issue", body: "First body" });
+      h.createIssueHandler({ title: "Duplicate Issue", body: LARGE_CONTENT_BODY });
+
+      expect(mockAppendSafeOutput.mock.calls).toHaveLength(2);
+      const droppedEntry = mockAppendSafeOutput.mock.calls[1][0];
+      expect(droppedEntry._dropped_duplicate_by_title).toBe(true);
+      expect(droppedEntry.body).toContain("[Content too large, saved to file:");
+    });
+
+    it("should reject invalid deduplicate-by-title configuration", () => {
+      expect(() =>
+        createHandlers(mockServer, mockAppendSafeOutput, {
+          create_issue: {
+            deduplicate_by_title: "invalid",
+          },
+        })
+      ).toThrow("deduplicate-by-title");
+    });
+
+    it("should reject obvious exploratory placeholder issues before recording them", () => {
+      const result = handlers.createIssueHandler({ title: "test", body: "test" });
+
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.result).toBe("error");
+      expect(responseData.error).toContain("Refusing to record an exploratory issue");
+      expect(responseData.error).toContain("noop or report_incomplete");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
     });
   });
 
@@ -1321,5 +1750,264 @@ describe("safe_outputs_handlers", () => {
       expect(data.result).toBe("success");
       expect(data.message).toContain("validation passed");
     });
+  });
+
+  describe("submitPullRequestReviewHandler", () => {
+    // Each test gets fresh handlers via beforeEach, so inlineReviewCommentCount starts at 0.
+
+    it("should write entry and return success when body is provided", () => {
+      const result = handlers.submitPullRequestReviewHandler({ body: "Looks good!", event: "COMMENT" });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "submit_pull_request_review", body: "Looks good!" }));
+    });
+
+    it("should write entry and return success when body is empty but inline comments were buffered", () => {
+      // First buffer an inline comment
+      handlers.createPullRequestReviewCommentHandler({ path: "src/foo.js", line: 1, body: "nit" });
+      // Then submit with no body — should succeed because comments were buffered
+      const result = handlers.submitPullRequestReviewHandler({ event: "COMMENT" });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+    });
+
+    it("should throw MCP error when body is empty and no inline comments were buffered", () => {
+      expect(() => handlers.submitPullRequestReviewHandler({ event: "COMMENT" })).toThrow(
+        expect.objectContaining({
+          code: -32602,
+          message: expect.stringContaining("review body is empty"),
+        })
+      );
+    });
+
+    it("should throw MCP error when body is whitespace-only and no inline comments were buffered", () => {
+      expect(() => handlers.submitPullRequestReviewHandler({ body: "   ", event: "COMMENT" })).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should throw MCP error when event is REQUEST_CHANGES and body is empty", () => {
+      expect(() => handlers.submitPullRequestReviewHandler({ event: "REQUEST_CHANGES" })).toThrow(
+        expect.objectContaining({
+          code: -32602,
+          message: expect.stringContaining("'body' is required when event is REQUEST_CHANGES"),
+        })
+      );
+    });
+
+    it("should throw MCP error when event is REQUEST_CHANGES, body is empty, and comments exist", () => {
+      handlers.createPullRequestReviewCommentHandler({ path: "src/foo.js", line: 1, body: "nit" });
+      expect(() => handlers.submitPullRequestReviewHandler({ event: "REQUEST_CHANGES" })).toThrow(
+        expect.objectContaining({
+          code: -32602,
+          message: expect.stringContaining("'body' is required when event is REQUEST_CHANGES"),
+        })
+      );
+    });
+
+    it("should succeed when event is REQUEST_CHANGES and body is provided", () => {
+      const result = handlers.submitPullRequestReviewHandler({ event: "REQUEST_CHANGES", body: "Please fix the issues." });
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+    });
+
+    it("should succeed for APPROVE with no body when inline comments are buffered", () => {
+      handlers.createPullRequestReviewCommentHandler({ path: "src/foo.js", line: 1, body: "nit" });
+      const result = handlers.submitPullRequestReviewHandler({ event: "APPROVE" });
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+    });
+
+    it("should default to COMMENT event when event is omitted", () => {
+      const result = handlers.submitPullRequestReviewHandler({ body: "LGTM" });
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "submit_pull_request_review" }));
+    });
+    it("should reset inline comment counter after a successful submit, allowing a second review to guard correctly", () => {
+      // First review: submit with a body (succeeds, resets counter)
+      handlers.createPullRequestReviewCommentHandler({ path: "src/a.js", line: 1, body: "nit" });
+      handlers.submitPullRequestReviewHandler({ event: "COMMENT", body: "First review" });
+
+      // Counter is now reset to 0. A second empty-body submit should be rejected.
+      expect(() => handlers.submitPullRequestReviewHandler({ event: "COMMENT" })).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should throw MCP error when event is an invalid value", () => {
+      expect(() => handlers.submitPullRequestReviewHandler({ body: "LGTM", event: "COMMENTT" })).toThrow(
+        expect.objectContaining({
+          code: -32602,
+          message: expect.stringContaining("invalid event 'COMMENTT'"),
+        })
+      );
+    });
+
+    it("should throw MCP error when event has leading/trailing whitespace that resolves to unknown value", () => {
+      expect(() => handlers.submitPullRequestReviewHandler({ body: "LGTM", event: "APPROVE " })).toThrow(
+        expect.objectContaining({
+          code: -32602,
+          message: expect.stringContaining("invalid event"),
+        })
+      );
+    });
+
+    it("should accept all valid event values case-insensitively", () => {
+      // APPROVE (no body needed when comments buffered, but here we use body)
+      expect(() => handlers.submitPullRequestReviewHandler({ body: "LGTM", event: "approve" })).not.toThrow();
+      expect(() => handlers.submitPullRequestReviewHandler({ body: "LGTM", event: "comment" })).not.toThrow();
+      expect(() => handlers.submitPullRequestReviewHandler({ body: "needs work", event: "request_changes" })).not.toThrow();
+    });
+  });
+
+  describe("createPullRequestReviewCommentHandler", () => {
+    it("should write entry and return success", () => {
+      const result = handlers.createPullRequestReviewCommentHandler({ path: "src/foo.js", line: 5, body: "Consider renaming." });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "create_pull_request_review_comment", path: "src/foo.js" }));
+    });
+
+    it("should allow empty-body submit after buffering a comment", () => {
+      handlers.createPullRequestReviewCommentHandler({ path: "src/bar.js", line: 10, body: "typo" });
+      handlers.createPullRequestReviewCommentHandler({ path: "src/baz.js", line: 20, body: "unused import" });
+      // Two inline comments buffered — empty-body submit must succeed
+      expect(() => handlers.submitPullRequestReviewHandler({ event: "COMMENT" })).not.toThrow();
+    });
+
+    it("should not increment counter when the underlying append throws", () => {
+      // Make the append call throw to simulate a failure after MCP validation
+      mockAppendSafeOutput.mockImplementationOnce(() => {
+        throw new Error("write error");
+      });
+      expect(() => handlers.createPullRequestReviewCommentHandler({ path: "src/foo.js", line: 1, body: "nit" })).toThrow();
+      // Counter was NOT incremented, so empty-body submit should still be rejected
+      expect(() => handlers.submitPullRequestReviewHandler({ event: "COMMENT" })).toThrow(expect.objectContaining({ code: -32602, message: expect.stringContaining("review body is empty") }));
+    });
+  });
+
+  describe("updatePullRequestHandler", () => {
+    it("should throw MCP error when no fields are provided", () => {
+      expect(() => handlers.updatePullRequestHandler({})).toThrow(
+        expect.objectContaining({
+          code: -32602,
+          message: expect.stringContaining("requires at least one of"),
+        })
+      );
+    });
+
+    it("should throw MCP error when called with null/undefined args", () => {
+      expect(() => handlers.updatePullRequestHandler(null)).toThrow(expect.objectContaining({ code: -32602 }));
+      expect(() => handlers.updatePullRequestHandler(undefined)).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should throw MCP error when update_branch is explicitly false and no other fields", () => {
+      expect(() => handlers.updatePullRequestHandler({ update_branch: false })).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should throw MCP error when title is null", () => {
+      expect(() => handlers.updatePullRequestHandler({ title: null })).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should throw MCP error when body is null", () => {
+      expect(() => handlers.updatePullRequestHandler({ body: null })).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should throw MCP error when update_branch is null", () => {
+      expect(() => handlers.updatePullRequestHandler({ update_branch: null })).toThrow(expect.objectContaining({ code: -32602 }));
+    });
+
+    it("should write entry and return success when title is provided", () => {
+      const result = handlers.updatePullRequestHandler({ title: "New Title" });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "update_pull_request", title: "New Title" }));
+    });
+
+    it("should write entry and return success when body is provided", () => {
+      const result = handlers.updatePullRequestHandler({ body: "Updated body" });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "update_pull_request", body: "Updated body" }));
+    });
+
+    it("should write entry and return success when update_branch is true", () => {
+      const result = handlers.updatePullRequestHandler({ update_branch: true });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "update_pull_request", update_branch: true }));
+    });
+
+    it("should write entry and return success when both title and body are provided", () => {
+      const result = handlers.updatePullRequestHandler({ title: "New Title", body: "New body" });
+      expect(result).toHaveProperty("content");
+      const data = JSON.parse(result.content[0].text);
+      expect(data.result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "update_pull_request", title: "New Title", body: "New body" }));
+    });
+
+    it("error message should mention all required fields", () => {
+      try {
+        handlers.updatePullRequestHandler({});
+        expect.fail("Should have thrown");
+      } catch (err) {
+        expect(err.message).toContain("'title'");
+        expect(err.message).toContain("'body'");
+        expect(err.message).toContain("'update_branch'");
+      }
+    });
+  });
+});
+
+describe("hasUpdatePullRequestFields", () => {
+  it("returns false for empty object", () => {
+    expect(hasUpdatePullRequestFields({})).toBe(false);
+  });
+
+  it("returns false for null", () => {
+    expect(hasUpdatePullRequestFields(null)).toBe(false);
+  });
+
+  it("returns false for undefined", () => {
+    expect(hasUpdatePullRequestFields(undefined)).toBe(false);
+  });
+
+  it("returns false when update_branch is false", () => {
+    expect(hasUpdatePullRequestFields({ update_branch: false })).toBe(false);
+  });
+
+  it("returns false when title is null", () => {
+    expect(hasUpdatePullRequestFields({ title: null })).toBe(false);
+  });
+
+  it("returns false when body is null", () => {
+    expect(hasUpdatePullRequestFields({ body: null })).toBe(false);
+  });
+
+  it("returns false when update_branch is null", () => {
+    expect(hasUpdatePullRequestFields({ update_branch: null })).toBe(false);
+  });
+
+  it("returns true when title is a string", () => {
+    expect(hasUpdatePullRequestFields({ title: "New Title" })).toBe(true);
+  });
+
+  it("returns true when body is a string", () => {
+    expect(hasUpdatePullRequestFields({ body: "Updated body" })).toBe(true);
+  });
+
+  it("returns true when update_branch is exactly true", () => {
+    expect(hasUpdatePullRequestFields({ update_branch: true })).toBe(true);
+  });
+
+  it("returns true when both title and body are provided", () => {
+    expect(hasUpdatePullRequestFields({ title: "t", body: "b" })).toBe(true);
+  });
+
+  it("returns true for empty string title (typeof === 'string')", () => {
+    expect(hasUpdatePullRequestFields({ title: "" })).toBe(true);
   });
 });

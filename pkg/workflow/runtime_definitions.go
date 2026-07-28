@@ -28,6 +28,7 @@ type RuntimeRequirement struct {
 	ExtraFields map[string]any // Additional 'with' fields from user's setup step (e.g., cache settings)
 	GoModFile   string         // Path to go.mod file for Go runtime (Go-specific)
 	IfCondition string         // Optional GitHub Actions if condition
+	Cooldown    bool           // If false, disables default dependency cooldown behavior for installs associated with this runtime
 }
 
 // knownRuntimes is the list of all supported runtime configurations (alphabetically sorted by ID)
@@ -87,6 +88,17 @@ var knownRuntimes = []*Runtime{
 			"cache": "false", // Disable caching to prevent cache poisoning in agentic workflows
 		},
 		ManifestFiles: []string{"go.mod", "go.sum"},
+	},
+	{
+		ID:            "gh-aw",
+		Name:          "gh-aw CLI",
+		ActionRepo:    "github/gh-aw/actions/setup-cli",
+		ActionVersion: "v0.72.1",
+		VersionField:  "version",
+		// Default version is computed at generation time from the current gh-aw build.
+		DefaultVersion: "",
+		Commands:       []string{"gh-aw"},
+		ManifestFiles:  nil,
 	},
 	{
 		ID:             "haskell",

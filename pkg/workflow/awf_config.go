@@ -25,7 +25,7 @@
 //	      "openai":    { "host": "api.openai.com" },
 //	      "anthropic": { "host": "api.anthropic.com" },
 //	      "copilot":   { "host": "api.githubcopilot.com" },
-//	      "gemini":    { "host": "generativelanguage.googleapis.com" }
+//	      "antigravity":    { "host": "generativelanguage.googleapis.com" }
 //	    },
 //	    "models": {
 //	      "sonnet": ["mygateway/*sonnet*"],
@@ -153,11 +153,21 @@ type AWFAPIProxyConfig struct {
 	// Maps to: --enable-api-proxy
 	Enabled bool `json:"enabled"`
 
+	// EnableTokenSteering enables budget-warning system message injection near ET budget exhaustion.
+	EnableTokenSteering bool `json:"enableTokenSteering,omitempty"`
+
+	// MaxRuns is the maximum number of LLM invocations allowed for a run.
+	MaxRuns int `json:"maxRuns,omitempty"`
+
 	// MaxEffectiveTokens is the explicit ET budget enforced by the API proxy.
 	MaxEffectiveTokens int64 `json:"maxEffectiveTokens,omitempty"`
 
+	// ModelMultipliers configures per-model ET accounting multipliers in AWF.
+	ModelMultipliers map[string]float64 `json:"modelMultipliers,omitempty"`
+
 	// Targets holds per-provider API target overrides.
 	// Supported keys: "openai", "anthropic", "copilot", "gemini"
+	// The "gemini" target is also used for Antigravity engine routing.
 	Targets map[string]*AWFAPITargetConfig `json:"targets,omitempty"`
 
 	// Models contains model alias and fallback policy definitions.
@@ -245,13 +255,36 @@ func BuildAWFConfigJSON(config AWFCommandConfig) (string, error) {
 
 	// ── API proxy section ─────────────────────────────────────────────────────
 	maxEffectiveTokens := constants.DefaultMaxEffectiveTokens
+	maxRuns := constants.DefaultMaxRuns
 	if config.WorkflowData != nil && config.WorkflowData.EngineConfig != nil {
 		maxEffectiveTokens = config.WorkflowData.EngineConfig.GetMaxEffectiveTokens()
+		maxRuns = config.WorkflowData.EngineConfig.GetMaxRuns()
+	}
+
+	// Token steering is enabled by default; a negative max-effective-tokens value
+	// disables both budget enforcement and token steering.
+	enableTokenSteering := maxEffectiveTokens >= 0
+	if maxEffectiveTokens < 0 {
+		// Negative signals "disabled" — omit the budget from the AWF config.
+		maxEffectiveTokens = 0
 	}
 
 	apiProxy := &AWFAPIProxyConfig{
-		Enabled:            true,
-		MaxEffectiveTokens: maxEffectiveTokens,
+		Enabled:             true,
+		MaxRuns:             maxRuns,
+		MaxEffectiveTokens:  maxEffectiveTokens,
+		EnableTokenSteering: enableTokenSteering && awfSupportsTokenSteering(firewallConfig),
+	}
+
+	if !enableTokenSteering {
+		awfConfigLog.Printf("Skipping apiProxy.enableTokenSteering: max-effective-tokens is negative (disabled)")
+	} else if !awfSupportsTokenSteering(firewallConfig) {
+		awfConfigLog.Printf("Skipping apiProxy.enableTokenSteering: AWF version %q requires at least %s", getAWFImageTag(firewallConfig), constants.AWFTokenSteeringMinVersion)
+	}
+
+	if modelMultipliers := extractModelMultipliers(config.WorkflowData); len(modelMultipliers) > 0 {
+		apiProxy.ModelMultipliers = modelMultipliers
+		awfConfigLog.Printf("API proxy: %d model multipliers configured", len(apiProxy.ModelMultipliers))
 	}
 
 	targets := map[string]*AWFAPITargetConfig{}
@@ -268,9 +301,18 @@ func BuildAWFConfigJSON(config AWFCommandConfig) (string, error) {
 		targets["copilot"] = &AWFAPITargetConfig{Host: copilotTarget}
 		awfConfigLog.Printf("API proxy: custom copilot target=%s", copilotTarget)
 	}
-	if geminiTarget := GetGeminiAPITarget(config.WorkflowData, config.EngineName); geminiTarget != "" {
-		targets["gemini"] = &AWFAPITargetConfig{Host: geminiTarget}
+	if antigravityTarget := GetAntigravityAPITarget(config.WorkflowData, config.EngineName); antigravityTarget != "" {
+		// Route the Antigravity-resolved API target through the "gemini" provider key
+		// to match AWF's supported target providers.
+		geminiTarget := GetGeminiAPITarget(config.WorkflowData, config.EngineName)
+		if geminiTarget != "" && geminiTarget != antigravityTarget {
+			awfConfigLog.Printf("API proxy: overriding gemini target %s with antigravity target %s; configure only one of GEMINI_API_BASE_URL or ANTIGRAVITY_API_BASE_URL to avoid ambiguity", geminiTarget, antigravityTarget)
+		}
+		awfConfigLog.Printf("API proxy: mapped antigravity target to gemini provider target=%s", antigravityTarget)
+		targets["gemini"] = &AWFAPITargetConfig{Host: antigravityTarget}
+	} else if geminiTarget := GetGeminiAPITarget(config.WorkflowData, config.EngineName); geminiTarget != "" {
 		awfConfigLog.Printf("API proxy: custom gemini target=%s", geminiTarget)
+		targets["gemini"] = &AWFAPITargetConfig{Host: geminiTarget}
 	}
 
 	if len(targets) > 0 {
@@ -323,4 +365,14 @@ func splitDomainList(domains string) []string {
 		}
 	}
 	return result
+}
+
+func extractModelMultipliers(workflowData *WorkflowData) map[string]float64 {
+	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.TokenWeights == nil {
+		return nil
+	}
+	if len(workflowData.EngineConfig.TokenWeights.Multipliers) == 0 {
+		return nil
+	}
+	return workflowData.EngineConfig.TokenWeights.Multipliers
 }

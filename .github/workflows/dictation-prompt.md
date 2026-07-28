@@ -1,4 +1,5 @@
 ---
+emoji: "🎙️"
 name: Dictation Prompt Generator
 description: Generates optimized prompts for voice dictation and speech-to-text workflows
 on:
@@ -18,7 +19,7 @@ network: defaults
 imports:
   - shared/reporting.md
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   edit:

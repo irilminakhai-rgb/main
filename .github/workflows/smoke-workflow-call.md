@@ -1,4 +1,5 @@
 ---
+emoji: "🧪"
 name: Smoke Workflow Call
 description: Reusable workflow to validate checkout from fork works correctly in workflow_call context
 on:
@@ -28,7 +29,7 @@ network:
   allowed:
     - defaults
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   bash:
     - "git status"

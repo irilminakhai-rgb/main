@@ -6,6 +6,7 @@
 //   - OperationError - errors that occurred during an operation (e.g., fetching a resource)
 //   - ConfigurationError - errors in safe-outputs configuration
 //   - SharedWorkflowError - signal that a workflow is a shared/importable component
+//   - RedirectOnlyWorkflowError - signal that a workflow only has a redirect field and no trigger
 //
 // # Error Aggregation
 //
@@ -22,10 +23,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var errorHelpersLog = logger.New("workflow:error_helpers")
+
+// FieldLocation represents a source file location for a validation error.
+// File and Line are optional; zero values mean "location unknown".
+type FieldLocation = console.ErrorPosition
 
 // WorkflowValidationError represents an error that occurred during input validation
 type WorkflowValidationError struct {
@@ -33,15 +39,27 @@ type WorkflowValidationError struct {
 	Value      string
 	Reason     string
 	Suggestion string
+	Severity   ErrorSeverity
+	Category   string
 	Timestamp  time.Time
+	// Location context (optional — zero values mean location unknown)
+	File   string
+	Line   int
+	Column int
 }
 
 // Error implements the error interface
 func (e *WorkflowValidationError) Error() string {
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "[%s] Validation failed for field '%s'",
-		e.Timestamp.Format(time.RFC3339), e.Field)
+	if e.Line > 0 {
+		// When a source location is known, omit the timestamp so the compiler's
+		// file:line:col: prefix is not cluttered with a redundant timestamp.
+		fmt.Fprintf(&b, "Validation failed for field '%s'", e.Field)
+	} else {
+		fmt.Fprintf(&b, "[%s] Validation failed for field '%s'",
+			e.Timestamp.Format(time.RFC3339), e.Field)
+	}
 
 	if e.Value != "" {
 		// Truncate long values
@@ -66,12 +84,39 @@ func NewValidationError(field, value, reason, suggestion string) *WorkflowValida
 	if errorHelpersLog.Enabled() {
 		errorHelpersLog.Printf("Creating validation error: field=%s, reason=%s", field, reason)
 	}
+	severity, category := classifyValidationSeverity(field, reason)
 	return &WorkflowValidationError{
 		Field:      field,
 		Value:      value,
 		Reason:     reason,
 		Suggestion: suggestion,
+		Severity:   severity,
+		Category:   category,
 		Timestamp:  time.Now(),
+	}
+}
+
+// NewValidationErrorWithLocation creates a new validation error with file and line context.
+// The location is used by the compiler's error formatter to emit an IDE-compatible
+// "file:line:col: error:" prefix, enabling users to jump directly to the problematic field.
+// Use this constructor when the source location of the invalid field is known.
+func NewValidationErrorWithLocation(field, value, reason, suggestion string, loc FieldLocation) *WorkflowValidationError {
+	if errorHelpersLog.Enabled() {
+		errorHelpersLog.Printf("Creating validation error with location: field=%s, file=%s, line=%d, reason=%s",
+			field, loc.File, loc.Line, reason)
+	}
+	severity, category := classifyValidationSeverity(field, reason)
+	return &WorkflowValidationError{
+		Field:      field,
+		Value:      value,
+		Reason:     reason,
+		Suggestion: suggestion,
+		Severity:   severity,
+		Category:   category,
+		Timestamp:  time.Now(),
+		File:       loc.File,
+		Line:       loc.Line,
+		Column:     loc.Column,
 	}
 }
 
@@ -308,4 +353,36 @@ func (e *SharedWorkflowError) Error() string {
 // IsSharedWorkflow returns true, indicating this is a shared workflow
 func (e *SharedWorkflowError) IsSharedWorkflow() bool {
 	return true
+}
+
+// RedirectOnlyWorkflowError represents a workflow that has a redirect field but no 'on' trigger.
+// This typically occurs when `gh aw add` downloads a redirect-only placeholder that points to
+// the workflow's new canonical location. The redirect was not resolved to the full workflow
+// content during download.
+//
+// This is not an actual error - it is a signal that compilation should be skipped with an
+// informational message directing the user to run `gh aw update`.
+type RedirectOnlyWorkflowError struct {
+	Path   string // File path of the redirect-only workflow
+	Target string // The redirect target (workflow spec or URL)
+}
+
+// Error implements the error interface.
+// Returns an informational message explaining that the file is a redirect placeholder
+// and telling the user how to resolve it.
+func (e *RedirectOnlyWorkflowError) Error() string {
+	filename := filepath.Base(e.Path)
+
+	msg := fmt.Sprintf(
+		"Redirect-only workflow detected: %s\n\n"+
+			"This workflow file is a redirect placeholder and is missing the 'on' trigger field.\n"+
+			"The redirect was not resolved to the full workflow content during download.\n\n",
+		filename,
+	)
+	if e.Target != "" {
+		msg += fmt.Sprintf("This workflow redirects to: %s\n\n", e.Target)
+	}
+	msg += "Run 'gh aw update' to follow the redirect and get the full workflow.\n\n" +
+		"Skipping compilation."
+	return msg
 }

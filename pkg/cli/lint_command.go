@@ -18,8 +18,16 @@ var lintCommandLog = logger.New("cli:lint_command")
 var defaultGhAwActionlintIgnorePatterns = []string{
 	// gh-aw extends GitHub Actions permissions with copilot-requests.
 	`unknown permission scope "copilot-requests"`,
+	// GitHub is rolling out an additional permissions scope before actionlint support.
+	`unknown permission scope "vulnerability-alerts"`,
 	// gh-aw exposes additional job.workflow_* context properties.
 	`property "workflow_(repository|sha|ref|file_path)" is not defined in object type`,
+	// GitHub is rolling out queue under concurrency before actionlint support.
+	`unexpected key "queue" for "concurrency" section`,
+	// gh-aw injects additional activation context properties in generated workflows.
+	`property "(activation|activated)" is not defined in object type`,
+	// gh-aw injects additional artifact context properties in generated workflows.
+	`property "artifact_prefix" is not defined in object type`,
 }
 
 // NewLintCommand creates the lint command.
@@ -66,7 +74,7 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringP("dir", "d", ".github/workflows", "Directory to scan for *.lock.yml files when no arguments are provided")
+	cmd.Flags().StringP("dir", "d", constants.GetWorkflowDir(), "Directory to scan for *.lock.yml files when no arguments are provided")
 	cmd.Flags().Bool("shellcheck", false, "Enable shellcheck integration in actionlint")
 	cmd.Flags().Bool("pyflakes", false, "Enable pyflakes integration in actionlint")
 

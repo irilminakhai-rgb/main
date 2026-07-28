@@ -1,4 +1,5 @@
 ---
+emoji: "🚨"
 description: Monitors deployment failures and automatically creates deduplicated incident issues with root cause analysis.
 on:
   deployment_status:
@@ -10,7 +11,8 @@ permissions:
   deployments: read
 engine: copilot
 imports:
-  - shared/observability-otlp.md
+  - shared/reporting.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:

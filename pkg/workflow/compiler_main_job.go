@@ -24,7 +24,7 @@ func isBuiltinJobName(jobName string) bool {
 // buildMainJob creates the main agent job that runs the AI agent with the configured engine and tools.
 // This job depends on the activation job if it exists, and handles the main workflow logic.
 func (c *Compiler) buildMainJob(data *WorkflowData, activationJobCreated bool) (*Job, error) {
-	log.Printf("Building main job for workflow: %s", data.Name)
+	workflowLog.Printf("Building main job for workflow: %s", data.Name)
 	var steps []string
 
 	// Add setup action steps at the beginning of the job
@@ -36,7 +36,8 @@ func (c *Compiler) buildMainJob(data *WorkflowData, activationJobCreated bool) (
 		// Main job doesn't need project support (no safe outputs processed here)
 		// Pass activation's trace ID so all agent spans share the same OTLP trace
 		agentTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		steps = append(steps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, false, agentTraceID)...)
+		agentParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
+		steps = append(steps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, false, agentTraceID, agentParentSpanID)...)
 	}
 
 	// Set runtime paths that depend on RUNNER_TEMP via $GITHUB_ENV.
@@ -208,6 +209,10 @@ func (c *Compiler) buildMainJob(data *WorkflowData, activationJobCreated bool) (
 		"effective_tokens_rate_limit_error": fmt.Sprintf("${{ steps.%s.outputs.effective_tokens_rate_limit_error || 'false' }}", constants.ParseMCPGatewayStepID),
 		// setup-trace-id propagates the shared OTLP trace ID to downstream jobs (detection, safe_outputs, cache, etc.)
 		"setup-trace-id": "${{ steps.setup.outputs.trace-id }}",
+		// setup-span-id propagates the setup span parent so downstream setup spans form one tree.
+		"setup-span-id": "${{ steps.setup.outputs.span-id }}",
+		// setup-parent-span-id propagates the global setup parent span ID across jobs.
+		"setup-parent-span-id": "${{ steps.setup.outputs.parent-span-id || steps.setup.outputs.span-id }}",
 	}
 
 	// Note: secret_verification_result is now an output of the activation job (not the agent job).
@@ -240,23 +245,25 @@ func (c *Compiler) buildMainJob(data *WorkflowData, activationJobCreated bool) (
 	}
 
 	// Add inference_access_error, mcp_policy_error, agentic_engine_timeout, and
-	// model_not_supported_error outputs for Copilot engine only.
-	// These outputs are set by the detect-copilot-errors step which scans the agent
-	// stdio log for known error patterns in a single JavaScript step
+	// model_not_supported_error outputs for engines that provide an error detection step.
+	// These outputs are written by the host-runner detect-agent-errors step (via the
+	// engine's GetErrorDetectionScriptId script) rather than from inside the AWF container,
+	// because GITHUB_OUTPUT is not accessible inside the sandbox.
 	engine, engineErr := c.getAgenticEngine(data.AI)
 	if engineErr == nil {
-		if _, ok := engine.(*CopilotEngine); ok {
-			outputs["inference_access_error"] = "${{ steps.detect-copilot-errors.outputs.inference_access_error || 'false' }}"
-			compilerMainJobLog.Print("Added inference_access_error output (Copilot engine)")
+		if engine.GetErrorDetectionScriptId() != "" {
+			stepRef := fmt.Sprintf("steps.%s.outputs", constants.DetectAgentErrorsStepID)
+			outputs["inference_access_error"] = fmt.Sprintf("${{ %s.inference_access_error || 'false' }}", stepRef)
+			compilerMainJobLog.Printf("Added inference_access_error output (engine=%s, step=%s)", engine.GetID(), constants.DetectAgentErrorsStepID)
 
-			outputs["mcp_policy_error"] = "${{ steps.detect-copilot-errors.outputs.mcp_policy_error || 'false' }}"
-			compilerMainJobLog.Print("Added mcp_policy_error output (Copilot engine)")
+			outputs["mcp_policy_error"] = fmt.Sprintf("${{ %s.mcp_policy_error || 'false' }}", stepRef)
+			compilerMainJobLog.Printf("Added mcp_policy_error output (engine=%s, step=%s)", engine.GetID(), constants.DetectAgentErrorsStepID)
 
-			outputs["agentic_engine_timeout"] = "${{ steps.detect-copilot-errors.outputs.agentic_engine_timeout || 'false' }}"
-			compilerMainJobLog.Print("Added agentic_engine_timeout output (Copilot engine)")
+			outputs["agentic_engine_timeout"] = fmt.Sprintf("${{ %s.agentic_engine_timeout || 'false' }}", stepRef)
+			compilerMainJobLog.Printf("Added agentic_engine_timeout output (engine=%s, step=%s)", engine.GetID(), constants.DetectAgentErrorsStepID)
 
-			outputs["model_not_supported_error"] = "${{ steps.detect-copilot-errors.outputs.model_not_supported_error || 'false' }}"
-			compilerMainJobLog.Print("Added model_not_supported_error output (Copilot engine)")
+			outputs["model_not_supported_error"] = fmt.Sprintf("${{ %s.model_not_supported_error || 'false' }}", stepRef)
+			compilerMainJobLog.Printf("Added model_not_supported_error output (engine=%s, step=%s)", engine.GetID(), constants.DetectAgentErrorsStepID)
 		}
 	}
 
@@ -327,6 +334,45 @@ func (c *Compiler) buildMainJob(data *WorkflowData, activationJobCreated bool) (
 			if level, exists := perms.Get(PermissionContents); !exists || level == PermissionNone {
 				perms.Set(PermissionContents, PermissionRead)
 				permissions = perms.RenderToYAML()
+			}
+		}
+	}
+
+	// Infer permissions required by gh CLI calls in all agent job step sections.
+	// Detects write commands (which are not permitted since the agent job is read-only),
+	// and merges inferred read permissions into the existing permissions block.
+	// Skipped only when the user explicitly opted out of all permissions (permissions: {}).
+	//
+	// Top-level frontmatter sections (pre-steps, steps, pre-agent-steps, post-steps) are
+	// all applied to the agent job and must be fully scanned.
+	// For jobs.agent.* sections, only jobs.agent.pre-steps is actually injected by
+	// applyBuiltinJobPreSteps; jobs.agent.steps, jobs.agent.pre-agent-steps, and
+	// jobs.agent.post-steps are ignored for built-in jobs, so they are intentionally
+	// excluded to avoid false-positive errors or unneeded permission grants.
+	agentJobName := string(constants.AgentJobName)
+	agentAllScripts := extractRunScriptsFromSectionYAML(data.PreSteps, "pre-steps")
+	agentAllScripts = append(agentAllScripts, extractRunScriptsFromSectionYAML(data.CustomSteps, "steps")...)
+	agentAllScripts = append(agentAllScripts, extractRunScriptsFromSectionYAML(data.PreAgentSteps, "pre-agent-steps")...)
+	agentAllScripts = append(agentAllScripts, extractRunScriptsFromSectionYAML(data.PostSteps, "post-steps")...)
+	if data.Jobs != nil {
+		agentAllScripts = append(agentAllScripts, extractRunScriptsFromJobSection(data.Jobs, agentJobName, "pre-steps")...)
+	}
+	if len(agentAllScripts) > 0 {
+		if writeCmds := detectWriteCommandsInShellScripts(agentAllScripts); len(writeCmds) > 0 {
+			return nil, fmt.Errorf(
+				"agent job uses write gh command(s) [%s]; write operations are not permitted in agent job steps because the agent job runs with read-only permissions. Use safe-outputs for write operations. See: https://github.github.com/gh-aw/reference/safe-outputs/",
+				strings.Join(writeCmds, ", "),
+			)
+		}
+		// Infer read permissions unless the user explicitly zeroed out all permissions.
+		// Check data.Permissions (the original value) since needsContentsRead above may have
+		// already expanded "permissions: {}" into an explicit block.
+		// Uses the same exact-string check as tools.go (the YAML parser always normalizes
+		// "permissions: {}" to this canonical form when parsing the frontmatter).
+		if data.Permissions != "permissions: {}" && permissions != "" {
+			inferred := inferPermissionsFromShellScripts(agentAllScripts)
+			if len(inferred) > 0 {
+				permissions = mergeInferredIntoPermissionsYAML(permissions, inferred)
 			}
 		}
 	}

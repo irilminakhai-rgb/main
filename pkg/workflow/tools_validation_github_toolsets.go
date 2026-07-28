@@ -10,7 +10,7 @@ import (
 	"github.com/github/gh-aw/pkg/stringutil"
 )
 
-func validateGitHubToolsAgainstToolsetsImpl(allowedTools []string, enabledToolsets []string) error {
+func validateGitHubToolsAgainstToolsetsCore(allowedTools []string, enabledToolsets []string) error {
 	githubToolToToolsetLog.Printf("Validating GitHub tools against toolsets: allowed_tools=%d, enabled_toolsets=%d", len(allowedTools), len(enabledToolsets))
 
 	if len(allowedTools) == 0 {
@@ -75,12 +75,12 @@ func validateGitHubToolsAgainstToolsetsImpl(allowedTools []string, enabledToolse
 	if len(unknownTools) > 0 {
 		githubToolToToolsetLog.Printf("Found %d unknown tools", len(unknownTools))
 		var errMsg strings.Builder
-		errMsg.WriteString(fmt.Sprintf("Unknown GitHub tool(s): %s\n\n", stringutil.FormatList(unknownTools)))
+		fmt.Fprintf(&errMsg, "Unknown GitHub tool(s): %s\n\n", stringutil.FormatList(unknownTools))
 
 		if len(suggestions) > 0 {
 			errMsg.WriteString("Did you mean:\n")
 			for _, s := range suggestions {
-				errMsg.WriteString(fmt.Sprintf("  %s\n", s))
+				fmt.Fprintf(&errMsg, "  %s\n", s)
 			}
 			errMsg.WriteString("\n")
 		}
@@ -93,7 +93,7 @@ func validateGitHubToolsAgainstToolsetsImpl(allowedTools []string, enabledToolse
 		sort.Strings(validTools)
 
 		exampleCount := min(10, len(validTools))
-		errMsg.WriteString(fmt.Sprintf("Valid GitHub tools include: %s\n\n", stringutil.FormatList(validTools[:exampleCount])))
+		fmt.Fprintf(&errMsg, "Valid GitHub tools include: %s\n\n", stringutil.FormatList(validTools[:exampleCount]))
 		errMsg.WriteString("See all tools: https://github.com/github/gh-aw/blob/main/pkg/workflow/data/github_tool_to_toolset.json")
 
 		return errors.New(errMsg.String())

@@ -1,4 +1,5 @@
 ---
+emoji: "🦛"
 name: Hippo Embed
 description: Maintenance workflow to audit low-quality entries and embed all Hippo memories to restore semantic recall quality
 on:
@@ -39,9 +40,10 @@ steps:
       npm install -g @xenova/transformers
 
 imports:
+  - shared/pmg.md
   - shared/hippo-memory.md
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 features:
   copilot-requests: true
 

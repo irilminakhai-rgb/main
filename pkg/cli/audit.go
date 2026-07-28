@@ -13,6 +13,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
@@ -24,11 +25,28 @@ import (
 
 var auditLog = logger.New("cli:audit")
 
+// AuditOptions contains shared options for audit and audit-diff execution.
+type AuditOptions struct {
+	Owner            string
+	Repo             string
+	Hostname         string
+	OutputDir        string
+	Verbose          bool
+	Parse            bool
+	JSONOutput       bool
+	JobID            int64
+	StepNumber       int
+	Format           string
+	ArtifactSets     []string
+	ExperimentFilter string
+	VariantFilter    string
+}
+
 // NewAuditCommand creates the audit command
 func NewAuditCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "audit <run-id-or-url> [run-id-or-url]...",
-		Short: "Audit a workflow run and generate a detailed report",
+		Short: "Audit workflow runs and generate detailed reports",
 		Long: `Audit one or more workflow runs by downloading artifacts and logs, detecting errors,
 analyzing MCP tool usage, and generating a concise report suitable for AI agents.
 
@@ -133,22 +151,20 @@ Examples:
 					components.Repo = parts[1]
 				}
 
-				return AuditWorkflowRun(
-					cmd.Context(),
-					components.Number,
-					components.Owner,
-					components.Repo,
-					components.Host,
-					outputDir,
-					verbose,
-					parse,
-					jsonOutput,
-					components.JobID,
-					components.StepNumber,
-					artifacts,
-					experimentFilter,
-					variantFilter,
-				)
+				return AuditWorkflowRun(cmd.Context(), components.Number, AuditOptions{
+					Owner:            components.Owner,
+					Repo:             components.Repo,
+					Hostname:         components.Host,
+					OutputDir:        outputDir,
+					Verbose:          verbose,
+					Parse:            parse,
+					JSONOutput:       jsonOutput,
+					JobID:            components.JobID,
+					StepNumber:       components.StepNumber,
+					ArtifactSets:     artifacts,
+					ExperimentFilter: experimentFilter,
+					VariantFilter:    variantFilter,
+				})
 			}
 
 			// Multiple runs: diff mode (first is base, rest are comparisons)
@@ -219,20 +235,40 @@ func runAuditMulti(ctx context.Context, args []string, repoFlag, outputDir strin
 		compareRunIDs = append(compareRunIDs, c.Number)
 	}
 
-	return RunAuditDiff(ctx, baseComponents.Number, compareRunIDs, owner, repo, hostname, outputDir, verbose, jsonOutput, format, artifacts)
+	return RunAuditDiff(ctx, baseComponents.Number, compareRunIDs, AuditOptions{
+		Owner:        owner,
+		Repo:         repo,
+		Hostname:     hostname,
+		OutputDir:    outputDir,
+		Verbose:      verbose,
+		JSONOutput:   jsonOutput,
+		Format:       format,
+		ArtifactSets: artifacts,
+	})
 }
 
-// isPermissionError checks if an error is related to permissions/authentication
+// isPermissionErrorStr checks if a string contains any known permission/authentication error marker.
+// This is the canonical union of all auth-error substrings used across the codebase; update here
+// rather than adding new inline strings.Contains checks in callers.
+//
+//nolint:errstringmatch // gh auth and gh api permission failures are intentionally classified from gh CLI text here.
+func isPermissionErrorStr(s string) bool {
+	return strings.Contains(s, "authentication required") ||
+		strings.Contains(s, "exit status 4") ||
+		strings.Contains(s, "GitHub CLI authentication") ||
+		strings.Contains(s, "permission") ||
+		strings.Contains(s, "GH_TOKEN") ||
+		strings.Contains(s, "not logged into any GitHub hosts") ||
+		strings.Contains(s, "To use GitHub CLI in a GitHub Actions workflow") ||
+		strings.Contains(s, "gh auth login")
+}
+
+// isPermissionError checks if an error is related to permissions/authentication.
 func isPermissionError(err error) bool {
 	if err == nil {
 		return false
 	}
-	errStr := err.Error()
-	return strings.Contains(errStr, "authentication required") ||
-		strings.Contains(errStr, "exit status 4") ||
-		strings.Contains(errStr, "GitHub CLI authentication") ||
-		strings.Contains(errStr, "permission") ||
-		strings.Contains(errStr, "GH_TOKEN")
+	return isPermissionErrorStr(err.Error())
 }
 
 // AuditWorkflowRun audits a single workflow run and generates a report
@@ -241,7 +277,20 @@ func isPermissionError(err error) bool {
 // If experimentFilter is non-empty, the run is skipped when its experiment artifact does
 // not contain an assignment for that experiment name. If variantFilter is also non-empty,
 // the assigned variant must equal variantFilter.
-func AuditWorkflowRun(ctx context.Context, runID int64, owner, repo, hostname string, outputDir string, verbose bool, parse bool, jsonOutput bool, jobID int64, stepNumber int, artifactSets []string, experimentFilter string, variantFilter string) error {
+func AuditWorkflowRun(ctx context.Context, runID int64, opts AuditOptions) error {
+	owner := opts.Owner
+	repo := opts.Repo
+	hostname := opts.Hostname
+	outputDir := opts.OutputDir
+	verbose := opts.Verbose
+	parse := opts.Parse
+	jsonOutput := opts.JSONOutput
+	jobID := opts.JobID
+	stepNumber := opts.StepNumber
+	artifactSets := opts.ArtifactSets
+	experimentFilter := opts.ExperimentFilter
+	variantFilter := opts.VariantFilter
+
 	// Auto-detect GHES host from git remote if hostname is not provided
 	if hostname == "" {
 		hostname = getHostFromOriginRemote()
@@ -294,7 +343,17 @@ func AuditWorkflowRun(ctx context.Context, runID int64, owner, repo, hostname st
 
 	// If job ID is provided, handle job-specific audit
 	if jobID > 0 {
-		return auditJobRun(runID, jobID, stepNumber, owner, repo, hostname, runOutputDir, verbose, jsonOutput)
+		return auditJobRun(auditJobRunOptions{
+			runID:      runID,
+			jobID:      jobID,
+			stepNumber: stepNumber,
+			owner:      owner,
+			repo:       repo,
+			hostname:   hostname,
+			outputDir:  runOutputDir,
+			verbose:    verbose,
+			jsonOutput: jsonOutput,
+		})
 	}
 
 	// Use cached run summary when available to ensure deterministic metrics across repeated calls.
@@ -341,7 +400,15 @@ func AuditWorkflowRun(ctx context.Context, runID int64, owner, repo, hostname st
 			}
 		}
 
-		return renderAuditReport(ctx, processedRun, summary.Metrics, summary.MCPToolUsage, runOutputDir, owner, repo, hostname, verbose, parse, jsonOutput)
+		return renderAuditReport(ctx, processedRun, summary.Metrics, summary.MCPToolUsage, AuditOptions{
+			Owner:      owner,
+			Repo:       repo,
+			Hostname:   hostname,
+			OutputDir:  runOutputDir,
+			Verbose:    verbose,
+			Parse:      parse,
+			JSONOutput: jsonOutput,
+		})
 	}
 
 	// Check if we have locally cached artifacts first
@@ -653,100 +720,161 @@ func AuditWorkflowRun(ctx context.Context, runID int64, owner, repo, hostname st
 		}
 	}
 
-	return renderAuditReport(ctx, processedRun, metrics, mcpToolUsage, runOutputDir, owner, repo, hostname, verbose, parse, jsonOutput)
+	return renderAuditReport(ctx, processedRun, metrics, mcpToolUsage, AuditOptions{
+		Owner:      owner,
+		Repo:       repo,
+		Hostname:   hostname,
+		OutputDir:  runOutputDir,
+		Verbose:    verbose,
+		Parse:      parse,
+		JSONOutput: jsonOutput,
+	})
 }
 
 // renderAuditReport builds and renders the audit report from a fully-populated processedRun.
 // It is called both when serving from a cached run summary and after a fresh processing pass,
 // ensuring that the two paths produce identical output.
-func renderAuditReport(ctx context.Context, processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage *MCPToolUsageData, runOutputDir string, owner, repo, hostname string, verbose bool, parse bool, jsonOutput bool) error {
+func renderAuditReport(ctx context.Context, processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage *MCPToolUsageData, opts AuditOptions) error {
 	runID := processedRun.Run.DatabaseID
+	runOutputDir := opts.OutputDir
+	processedRun.Run.SafeItemsCount = len(extractCreatedItemsFromManifest(runOutputDir))
+	auditData := buildRenderedAuditData(ctx, processedRun, metrics, mcpToolUsage, runOutputDir, opts)
+	if err := renderAuditOutput(auditData, runOutputDir, opts.JSONOutput, opts.Verbose); err != nil {
+		return err
+	}
+	renderAuditGatewayMetrics(runOutputDir, opts.Verbose)
+	renderAuditUnifiedTimeline(runOutputDir, opts.Verbose)
+	parseAuditLogsIfRequested(runID, runOutputDir, opts)
+	renderAuditCompletion(runOutputDir, opts.JSONOutput)
+	return nil
+}
 
+func buildRenderedAuditData(ctx context.Context, processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage *MCPToolUsageData, runOutputDir string, opts AuditOptions) AuditData {
 	currentCreatedItems := extractCreatedItemsFromManifest(runOutputDir)
-	processedRun.Run.SafeItemsCount = len(currentCreatedItems)
-
 	currentSnapshot := buildAuditComparisonSnapshot(processedRun, currentCreatedItems)
-	comparison := buildAuditComparisonForRun(ctx, processedRun, currentSnapshot, runOutputDir, owner, repo, hostname, verbose)
-
-	// Build structured audit data
+	comparison := buildAuditComparisonForRun(ctx, processedRun, currentSnapshot, runOutputDir, opts.Owner, opts.Repo, opts.Hostname, opts.Verbose)
 	auditData := buildAuditData(processedRun, metrics, mcpToolUsage)
 	auditData.Comparison = comparison
+	return auditData
+}
 
-	// Render output based on format preference
+func renderAuditOutput(auditData AuditData, runOutputDir string, jsonOutput, verbose bool) error {
 	if jsonOutput {
 		if err := renderJSON(auditData); err != nil {
 			return fmt.Errorf("failed to render JSON output: %w", err)
 		}
-	} else {
-		renderConsole(auditData, runOutputDir)
+		return nil
 	}
-
-	// Display gateway metrics if available
-	if gatewayMetrics, err := parseGatewayLogs(runOutputDir, verbose); err == nil {
-		if metricsOutput := renderGatewayMetricsTable(gatewayMetrics, verbose); metricsOutput != "" {
-			fmt.Fprint(os.Stderr, metricsOutput)
-		}
+	renderConsole(auditData, runOutputDir)
+	if verbose {
+		auditLog.Printf("Rendered console audit report for %s", runOutputDir)
 	}
+	return nil
+}
 
-	// Conditionally attempt to render agentic log (similar to `logs --parse`) if --parse flag is set
-	// This creates a log.md file in the run directory for a rich, human-readable agent session summary.
-	// We intentionally do not fail the audit on parse errors; they are reported as warnings.
-	if parse {
-		awInfoPath := filepath.Join(runOutputDir, "aw_info.json")
-		if engine := extractEngineFromAwInfo(awInfoPath, verbose); engine != nil { // reuse existing helper in same package
-			if err := parseAgentLog(runOutputDir, engine, verbose); err != nil {
-				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse agent log for run %d: %v", runID, err)))
-				}
-			} else {
-				// Always show success message for parsing, not just in verbose mode
-				logMdPath := filepath.Join(runOutputDir, "log.md")
-				if _, err := os.Stat(logMdPath); err == nil {
-					fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("✓ Parsed log for run %d → %s", runID, logMdPath)))
-				}
-			}
-		} else if verbose {
+func renderAuditGatewayMetrics(runOutputDir string, verbose bool) {
+	gatewayMetrics, err := parseGatewayLogs(runOutputDir, verbose)
+	if err != nil {
+		return
+	}
+	if metricsOutput := renderGatewayMetricsTable(gatewayMetrics, verbose); metricsOutput != "" {
+		fmt.Fprint(os.Stderr, metricsOutput)
+	}
+}
+
+// renderAuditUnifiedTimeline builds the unified event timeline from the run output
+// directory (combining MCP Gateway, AWF firewall, and agent events) and writes the
+// rendered table to stderr.  It is a no-op when no events can be collected.
+func renderAuditUnifiedTimeline(runOutputDir string, verbose bool) {
+	events, err := BuildUnifiedTimeline(runOutputDir, verbose)
+	if err != nil {
+		auditLog.Printf("BuildUnifiedTimeline error for %s: %v", runOutputDir, err)
+		return
+	}
+	if output := renderUnifiedTimeline(events); output != "" {
+		fmt.Fprint(os.Stderr, output)
+	}
+}
+
+func parseAuditLogsIfRequested(runID int64, runOutputDir string, opts AuditOptions) {
+	if !opts.Parse {
+		return
+	}
+	parseAgentLogIfRequested(runID, runOutputDir, opts.Verbose)
+	parseFirewallLogsIfRequested(runID, runOutputDir, opts.Verbose)
+}
+
+func parseAgentLogIfRequested(runID int64, runOutputDir string, verbose bool) {
+	awInfoPath := filepath.Join(runOutputDir, "aw_info.json")
+	engine := extractEngineFromAwInfo(awInfoPath, verbose)
+	if engine == nil {
+		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No engine detected (aw_info.json missing or invalid); skipping agent log rendering"))
 		}
-
-		// Also parse firewall logs if they exist
-		if err := parseFirewallLogs(runOutputDir, verbose); err != nil {
-			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse firewall logs for run %d: %v", runID, err)))
-			}
-		} else {
-			// Show success message if firewall.md was created
-			firewallMdPath := filepath.Join(runOutputDir, "firewall.md")
-			if _, err := os.Stat(firewallMdPath); err == nil {
-				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("✓ Parsed firewall logs for run %d → %s", runID, firewallMdPath)))
-			}
+		return
+	}
+	if err := parseAgentLog(runOutputDir, engine, verbose); err != nil {
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse agent log for run %d: %v", runID, err)))
 		}
+		return
 	}
-
-	// Display logs location (only for console output)
-	if !jsonOutput {
-		absOutputDir, _ := filepath.Abs(runOutputDir)
-		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Audit complete. Logs saved to "+absOutputDir))
+	logMdPath := filepath.Join(runOutputDir, "log.md")
+	if _, err := os.Stat(logMdPath); err == nil {
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("✓ Parsed log for run %d → %s", runID, logMdPath)))
 	}
+}
 
-	return nil
+func parseFirewallLogsIfRequested(runID int64, runOutputDir string, verbose bool) {
+	if err := parseFirewallLogs(runOutputDir, verbose); err != nil {
+		if verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse firewall logs for run %d: %v", runID, err)))
+		}
+		return
+	}
+	firewallMdPath := filepath.Join(runOutputDir, "firewall.md")
+	if _, err := os.Stat(firewallMdPath); err == nil {
+		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("✓ Parsed firewall logs for run %d → %s", runID, firewallMdPath)))
+	}
+}
+
+func renderAuditCompletion(runOutputDir string, jsonOutput bool) {
+	if jsonOutput {
+		return
+	}
+	absOutputDir, _ := filepath.Abs(runOutputDir)
+	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Audit complete. Logs saved to "+absOutputDir))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Tip: use --artifacts to select specific artifact sets (agent, firewall, mcp, activation, detection, etc.)"))
+}
+
+// auditJobRunOptions holds parameters for auditJobRun.
+type auditJobRunOptions struct {
+	runID      int64
+	jobID      int64
+	stepNumber int
+	owner      string
+	repo       string
+	hostname   string
+	outputDir  string
+	verbose    bool
+	jsonOutput bool
 }
 
 // auditJobRun performs a targeted audit of a specific job within a workflow run
 // If stepNumber > 0, focuses on extracting output for that specific step
-func auditJobRun(runID int64, jobID int64, stepNumber int, owner, repo, hostname string, outputDir string, verbose bool, jsonOutput bool) error {
+func auditJobRun(opts auditJobRunOptions) error {
 	// Auto-detect GHES host from git remote if hostname is not provided
-	if hostname == "" {
-		hostname = getHostFromOriginRemote()
-		if hostname != "github.com" {
-			auditLog.Printf("Auto-detected GHES host from git remote: %s", hostname)
+	if opts.hostname == "" {
+		opts.hostname = getHostFromOriginRemote()
+		if opts.hostname != "github.com" {
+			auditLog.Printf("Auto-detected GHES host from git remote: %s", opts.hostname)
 		}
 	}
 
-	auditLog.Printf("Starting job-specific audit: runID=%d, jobID=%d, stepNumber=%d, hostname=%s", runID, jobID, stepNumber, hostname)
+	auditLog.Printf("Starting job-specific audit: runID=%d, jobID=%d, stepNumber=%d, hostname=%s", opts.runID, opts.jobID, opts.stepNumber, opts.hostname)
 
 	// Create output directory for job-specific artifacts
-	if err := os.MkdirAll(outputDir, 0750); err != nil {
+	if err := os.MkdirAll(opts.outputDir, constants.DirPermSensitive); err != nil {
 		return fmt.Errorf("failed to create output directory: %w", err)
 	}
 
@@ -755,19 +883,19 @@ func auditJobRun(runID int64, jobID int64, stepNumber int, owner, repo, hostname
 	args := []string{"run", "view"}
 
 	// Add repository flag if specified
-	if owner != "" && repo != "" {
-		args = append(args, "-R", fmt.Sprintf("%s/%s", owner, repo))
+	if opts.owner != "" && opts.repo != "" {
+		args = append(args, "-R", fmt.Sprintf("%s/%s", opts.owner, opts.repo))
 	}
 
-	args = append(args, "--job", strconv.FormatInt(jobID, 10), "--log")
+	args = append(args, "--job", strconv.FormatInt(opts.jobID, 10), "--log")
 
-	if verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Fetching logs for job %d...", jobID)))
+	if opts.verbose {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Fetching logs for job %d...", opts.jobID)))
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Executing: gh "+strings.Join(args, " ")))
 	}
 
 	cmd := workflow.ExecGH(args...)
-	workflow.SetGHHostEnv(cmd, hostname)
+	workflow.SetGHHostEnv(cmd, opts.hostname)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to fetch job logs: %w\nOutput: %s", err, string(output))
@@ -776,63 +904,63 @@ func auditJobRun(runID int64, jobID int64, stepNumber int, owner, repo, hostname
 	jobLogContent := string(output)
 
 	// Save full job log
-	jobLogPath := filepath.Join(outputDir, fmt.Sprintf("job-%d.log", jobID))
-	if err := os.WriteFile(jobLogPath, []byte(jobLogContent), 0600); err != nil {
+	jobLogPath := filepath.Join(opts.outputDir, fmt.Sprintf("job-%d.log", opts.jobID))
+	if err := os.WriteFile(jobLogPath, []byte(jobLogContent), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write job log: %w", err)
 	}
 
-	if verbose {
+	if opts.verbose {
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Job log saved to "+jobLogPath))
 	}
 
 	// If step number is specified, extract that step's output
-	if stepNumber > 0 {
-		stepOutput, err := extractStepOutput(jobLogContent, stepNumber)
+	if opts.stepNumber > 0 {
+		stepOutput, err := extractStepOutput(jobLogContent, opts.stepNumber)
 		if err != nil {
-			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not extract step %d output: %v", stepNumber, err)))
+			if opts.verbose {
+				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not extract step %d output: %v", opts.stepNumber, err)))
 			}
 		} else {
-			stepLogPath := filepath.Join(outputDir, fmt.Sprintf("job-%d-step-%d.log", jobID, stepNumber))
-			if err := os.WriteFile(stepLogPath, []byte(stepOutput), 0600); err != nil {
+			stepLogPath := filepath.Join(opts.outputDir, fmt.Sprintf("job-%d-step-%d.log", opts.jobID, opts.stepNumber))
+			if err := os.WriteFile(stepLogPath, []byte(stepOutput), constants.FilePermSensitive); err != nil {
 				return fmt.Errorf("failed to write step log: %w", err)
 			}
-			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Step %d output saved to %s", stepNumber, stepLogPath)))
+			if opts.verbose {
+				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Step %d output saved to %s", opts.stepNumber, stepLogPath)))
 			}
 		}
 	} else {
 		// No step specified, find and extract first failing step
 		failingStepNum, failingStepOutput := findFirstFailingStep(jobLogContent)
 		if failingStepNum > 0 {
-			stepLogPath := filepath.Join(outputDir, fmt.Sprintf("job-%d-step-%d-failed.log", jobID, failingStepNum))
-			if err := os.WriteFile(stepLogPath, []byte(failingStepOutput), 0600); err != nil {
+			stepLogPath := filepath.Join(opts.outputDir, fmt.Sprintf("job-%d-step-%d-failed.log", opts.jobID, failingStepNum))
+			if err := os.WriteFile(stepLogPath, []byte(failingStepOutput), constants.FilePermSensitive); err != nil {
 				return fmt.Errorf("failed to write failing step log: %w", err)
 			}
-			if verbose {
+			if opts.verbose {
 				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("First failing step %d output saved to %s", failingStepNum, stepLogPath)))
 			}
-		} else if verbose {
+		} else if opts.verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("No failing steps found in job"))
 		}
 	}
 
 	// Display summary
-	if !jsonOutput {
-		absOutputDir, _ := filepath.Abs(outputDir)
+	if !opts.jsonOutput {
+		absOutputDir, _ := filepath.Abs(opts.outputDir)
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Job audit complete. Logs saved to "+absOutputDir))
 
 		// Display file locations
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("\nDownloaded files:"))
 		fmt.Fprintf(os.Stderr, "  - %s (full job log)\n", jobLogPath)
 
-		if stepNumber > 0 {
-			stepLogPath := filepath.Join(outputDir, fmt.Sprintf("job-%d-step-%d.log", jobID, stepNumber))
+		if opts.stepNumber > 0 {
+			stepLogPath := filepath.Join(opts.outputDir, fmt.Sprintf("job-%d-step-%d.log", opts.jobID, opts.stepNumber))
 			if _, err := os.Stat(stepLogPath); err == nil {
-				fmt.Fprintf(os.Stderr, "  - %s (step %d output)\n", stepLogPath, stepNumber)
+				fmt.Fprintf(os.Stderr, "  - %s (step %d output)\n", stepLogPath, opts.stepNumber)
 			}
 		} else {
-			failingStepPath := filepath.Join(outputDir, fmt.Sprintf("job-%d-step-*-failed.log", jobID))
+			failingStepPath := filepath.Join(opts.outputDir, fmt.Sprintf("job-%d-step-*-failed.log", opts.jobID))
 			matches, _ := filepath.Glob(failingStepPath)
 			for _, match := range matches {
 				fmt.Fprintf(os.Stderr, "  - %s (first failing step)\n", match)
@@ -956,13 +1084,13 @@ func fetchWorkflowRunMetadata(ctx context.Context, runID int64, owner, repo, hos
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(string(output)))
 		}
 		// Provide a human-readable error when the run ID doesn't exist.
-		// GitHub CLI / API may surface the 404 in several forms depending on version.
+		// The gh CLI may surface the 404 in the Go error (checked via errorutil.IsNotFoundError)
+		// or in its combined stdout/stderr output (checked below) depending on the CLI version.
+		// "Could not resolve" catches DNS failures from git clone fallbacks.
 		outputStr := string(output)
-		if strings.Contains(outputStr, "Not Found") ||
-			strings.Contains(outputStr, "404") ||
-			strings.Contains(outputStr, "not found") ||
-			strings.Contains(outputStr, "Could not resolve") ||
-			strings.Contains(err.Error(), "404") {
+		if errorutil.IsNotFoundError(err) ||
+			errorutil.IsNotFoundError(errors.New(outputStr)) ||
+			strings.Contains(outputStr, "Could not resolve") {
 			return WorkflowRun{}, fmt.Errorf("workflow run %d not found. Please verify the run ID is correct and that you have access to the repository", runID)
 		}
 		return WorkflowRun{}, fmt.Errorf("failed to fetch run metadata: %w", err)

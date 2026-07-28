@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"os"
 
 	actionpins "github.com/github/gh-aw/pkg/actionpins"
@@ -55,6 +56,7 @@ type FileCreationTracker interface {
 
 // Compiler handles converting markdown workflows to GitHub Actions YAML
 type Compiler struct {
+	ctx                     context.Context // Context for network operations (e.g. SHA resolution); defaults to context.Background()
 	verbose                 bool
 	quiet                   bool // If true, suppress success messages (for interactive mode)
 	engineOverride          string
@@ -65,6 +67,7 @@ type Compiler struct {
 	strictMode              bool                     // If true, enforce strict validation requirements
 	allowActionRefs         bool                     // If true, unresolved action refs are warnings instead of errors
 	approve                 bool                     // If true, approve safe update changes (skip safe update enforcement)
+	forceStaged             bool                     // If true, force all safe-outputs into staged mode
 	trialMode               bool                     // If true, suppress safe outputs for trial mode execution
 	trialLogicalRepoSlug    string                   // If set in trial mode, the logical repository to checkout
 	refreshStopTime         bool                     // If true, regenerate stop-after times instead of preserving existing ones
@@ -101,6 +104,8 @@ type Compiler struct {
 	inlinePrompt            bool                     // If true, inline markdown content in YAML instead of using runtime-import macros (for Wasm builds)
 	priorManifests          map[string]*GHAWManifest // Pre-cached manifests keyed by lock file path; takes precedence over git HEAD / filesystem reads
 	requireDocker           bool                     // If true, fail validation when Docker is not available instead of silently skipping
+	ghesCompatFromCLI       bool                     // If true, GHES compat was requested via --ghes CLI flag (takes precedence over aw.json)
+	ghesArtifactCompat      bool                     // If true, emit GHES-compatible v3.x pins for artifact actions instead of the latest v7/v8
 }
 
 // NewCompiler creates a new workflow compiler with functional options.
@@ -116,6 +121,7 @@ func NewCompiler(opts ...CompilerOption) *Compiler {
 
 	// Create compiler with defaults
 	c := &Compiler{
+		ctx:               context.Background(), // Default context; override with WithContext
 		verbose:           false,
 		engineOverride:    "",
 		version:           version,
@@ -127,7 +133,8 @@ func NewCompiler(opts ...CompilerOption) *Compiler {
 		stepOrderTracker:  NewStepOrderTracker(),
 		artifactManager:   NewArtifactManager(),
 		actionPinWarnings: make(map[string]bool), // Initialize warning cache
-		gitRoot:           gitRoot,               // Auto-detected git root
+		priorManifests:    make(map[string]*GHAWManifest),
+		gitRoot:           gitRoot, // Auto-detected git root
 	}
 
 	// Apply functional options
@@ -145,6 +152,11 @@ func NewCompiler(opts ...CompilerOption) *Compiler {
 // SetSkipValidation configures whether to skip schema validation
 func (c *Compiler) SetSkipValidation(skip bool) {
 	c.skipValidation = skip
+}
+
+// SetContext sets the context used for network operations such as SHA resolution.
+func (c *Compiler) SetContext(ctx context.Context) {
+	c.ctx = ctx
 }
 
 // SetRequireDocker configures whether Docker must be available for container image validation.
@@ -171,6 +183,11 @@ func (c *Compiler) SetApprove(approve bool) {
 	c.approve = approve
 }
 
+// SetForceStaged configures whether safe-outputs should always compile in staged mode.
+func (c *Compiler) SetForceStaged(force bool) {
+	c.forceStaged = force
+}
+
 // SetFileTracker sets the file tracker for tracking created files
 func (c *Compiler) SetFileTracker(tracker FileCreationTracker) {
 	c.fileTracker = tracker
@@ -195,6 +212,14 @@ func (c *Compiler) SetStrictMode(strict bool) {
 // When false (default), unresolved action refs are compiler errors.
 func (c *Compiler) SetAllowActionRefs(allow bool) {
 	c.allowActionRefs = allow
+}
+
+// SetGHESCompat enables GHES artifact compatibility mode via the --ghes CLI flag.
+// When true, the compiler emits GHES-compatible v3.x artifact action pins
+// (upload-artifact@v3, download-artifact@v3) instead of the latest v7/v8.
+// This flag takes precedence over the aw.json ghes field.
+func (c *Compiler) SetGHESCompat(enabled bool) {
+	c.ghesCompatFromCLI = enabled
 }
 
 // SetRefreshStopTime configures whether to force regeneration of stop-after times
@@ -328,6 +353,9 @@ func (c *Compiler) GetSafeUpdateWarnings() []string {
 
 // SetPriorManifests replaces the entire pre-cached manifest map.
 func (c *Compiler) SetPriorManifests(manifests map[string]*GHAWManifest) {
+	if manifests == nil {
+		manifests = make(map[string]*GHAWManifest)
+	}
 	c.priorManifests = manifests
 }
 
@@ -419,8 +447,10 @@ type WorkflowData struct {
 	TrialMode                      bool           // whether the workflow is running in trial mode
 	TrialLogicalRepo               string         // target repository slug for trial mode (owner/repo)
 	FrontmatterName                string         // name field from frontmatter (for code scanning alert driver default)
+	FrontmatterEmoji               string         // emoji field from frontmatter (for display in footers and UI)
 	FrontmatterYAML                string         // raw frontmatter YAML content (rendered as comment in lock file for reference)
 	FrontmatterHash                string         // SHA-256 hash of frontmatter (computed before job building, used to derive stable heredoc delimiters)
+	FrontmatterFieldLines          map[string]int // absolute 1-based line numbers of top-level frontmatter keys in the source file (populated by parser)
 	RawMarkdown                    string         // raw markdown body before include expansion, used for frontmatter hash computation without re-reading the file
 	Description                    string         // optional description rendered as comment in lock file
 	Source                         string         // optional source field (owner/repo@ref/path) rendered as comment in lock file
@@ -464,6 +494,7 @@ type WorkflowData struct {
 	SkipIfCheckFailing             *SkipIfCheckFailingConfig       // skip-if-check-failing configuration
 	SkipRoles                      []string                        // roles to skip workflow for (e.g., [admin, maintainer, write])
 	SkipBots                       []string                        // users to skip workflow for (e.g., [user1, user2])
+	SkipAuthorAssociations         map[string][]string             // author associations to skip by event name (on.skip-author-associations)
 	AllowBotAuthoredTriggerComment bool                            // allow bot-posted-menu / user-checks-box pattern (on.allow-bot-authored-trigger-comment)
 	OnSteps                        []map[string]any                // steps to inject into the pre-activation job from on.steps
 	OnPermissions                  *Permissions                    // additional permissions for the pre-activation job from on.permissions
@@ -471,9 +502,11 @@ type WorkflowData struct {
 	ManualApproval                 string                          // environment name for manual approval from on: section
 	Command                        []string                        // for /command trigger support - multiple command names
 	CommandEvents                  []string                        // events where command should be active (nil = all events)
+	CommandCentralized             bool                            // when true, slash_command uses centralized dispatch routing via workflow_dispatch
 	CommandOtherEvents             map[string]any                  // for merging command with other events
 	LabelCommand                   []string                        // for label-command trigger support - label names that act as commands
 	LabelCommandEvents             []string                        // events where label-command should be active (nil = all: issues, pull_request, discussion)
+	LabelCommandDecentralized      bool                            // when true, label_command uses decentralized dispatch routing via agentic_commands.yml
 	LabelCommandOtherEvents        map[string]any                  // for merging label-command with other events
 	LabelCommandRemoveLabel        bool                            // whether to automatically remove the triggering label (default: true)
 	AIReaction                     string                          // AI reaction type like "eyes", "heart", etc.
@@ -505,6 +538,7 @@ type WorkflowData struct {
 	ToolsTimeout                   string                          // timeout for tool/MCP operations: numeric string (seconds) or GitHub Actions expression (empty = use engine default)
 	ToolsStartupTimeout            string                          // timeout for MCP server startup: numeric string (seconds) or GitHub Actions expression (empty = use engine default)
 	Features                       map[string]any                  // feature flags and configuration options from frontmatter (supports bool and string values)
+	Ctx                            context.Context                 // context propagated from the caller for network operations (e.g. SHA resolution)
 	ActionCache                    *ActionCache                    // cache for action pin resolutions
 	ActionResolver                 *ActionResolver                 // resolver for action pins
 	DockerImages                   []string                        // container images collected at compile time (pinned refs when pins are cached)
@@ -523,6 +557,7 @@ type WorkflowData struct {
 	ActionMode                     ActionMode                      // action mode for workflow compilation (dev, release, script)
 	HasExplicitGitHubTool          bool                            // true if tools.github was explicitly configured in frontmatter
 	InlinedImports                 bool                            // if true, inline all imports at compile time (from inlined-imports frontmatter field)
+	InlineSubAgentsDisabled        bool                            // true when inline-sub-agents: false is set in frontmatter (rejected at compile time)
 	CheckoutConfigs                []*CheckoutConfig               // user-configured checkout settings from frontmatter
 	CheckoutDisabled               bool                            // true when checkout: false is set in frontmatter
 	HasDispatchItemNumber          bool                            // true when workflow_dispatch has item_number input (generated by label trigger shorthand)
@@ -557,7 +592,8 @@ func (d *WorkflowData) PinContext() *actionpins.PinContext {
 	if d.ActionPinWarnings == nil {
 		d.ActionPinWarnings = make(map[string]bool)
 	}
-	ctx := &actionpins.PinContext{
+	pinCtx := &actionpins.PinContext{
+		Ctx:             d.Ctx,
 		StrictMode:      d.StrictMode,
 		EnforcePinned:   true,
 		AllowActionRefs: d.AllowActionRefs,
@@ -573,16 +609,17 @@ func (d *WorkflowData) PinContext() *actionpins.PinContext {
 	// Only set Resolver if non-nil to avoid passing a typed nil interface value
 	// (which would be non-nil in actionpins but crash on method call).
 	if d.ActionResolver != nil {
-		ctx.Resolver = d.ActionResolver
+		pinCtx.Resolver = d.ActionResolver
 	}
-	return ctx
+	return pinCtx
 }
 
 // BaseSafeOutputConfig holds common configuration fields for all safe output types
 type BaseSafeOutputConfig struct {
-	Max         *string `yaml:"max,omitempty"`          // Maximum number of items to create (supports integer or GitHub Actions expression)
-	GitHubToken string  `yaml:"github-token,omitempty"` // GitHub token for this specific output type
-	Staged      bool    `yaml:"staged,omitempty"`       // If true, emit step summary messages instead of making GitHub API calls for this specific output type
+	Max         *string          `yaml:"max,omitempty"`          // Maximum number of items to create (supports integer or GitHub Actions expression)
+	GitHubToken string           `yaml:"github-token,omitempty"` // GitHub token for this specific output type
+	GitHubApp   *GitHubAppConfig `yaml:"github-app,omitempty"`   // GitHub App credentials for minting a per-handler installation access token
+	Staged      bool             `yaml:"staged,omitempty"`       // If true, emit step summary messages instead of making GitHub API calls for this specific output type
 }
 
 // SafeOutputsConfig holds configuration for automatic output routes
@@ -603,6 +640,7 @@ type SafeOutputsConfig struct {
 	ResolvePullRequestReviewThread  *ResolvePullRequestReviewThreadConfig  `yaml:"resolve-pull-request-review-thread,omitempty"`   // Resolve a review thread on a pull request
 	CreateCodeScanningAlerts        *CreateCodeScanningAlertsConfig        `yaml:"create-code-scanning-alerts,omitempty"`
 	AutofixCodeScanningAlert        *AutofixCodeScanningAlertConfig        `yaml:"autofix-code-scanning-alert,omitempty"`
+	CreateCheckRun                  *CreateCheckRunConfig                  `yaml:"create-check-run,omitempty"` // Create GitHub Check Runs to report agent analysis results
 	AddLabels                       *AddLabelsConfig                       `yaml:"add-labels,omitempty"`
 	RemoveLabels                    *RemoveLabelsConfig                    `yaml:"remove-labels,omitempty"`
 	AddReviewer                     *AddReviewerConfig                     `yaml:"add-reviewer,omitempty"`

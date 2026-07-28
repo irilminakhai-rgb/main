@@ -125,6 +125,14 @@ function createLogParserFormatters(deps) {
                 break;
               }
             }
+          } else if (content.type === "thinking" && content.thinking) {
+            let text = content.thinking.trim();
+            text = unfenceMarkdown(text);
+            if (text && text.length > 0) {
+              if (!addContent(`<sub>◐ <em>${text.replace(/\n/g, "<br>")}</em></sub>\n\n`)) {
+                break;
+              }
+            }
           } else if (content.type === "tool_use") {
             const toolResult = toolUsePairs.get(content.id);
             const toolMarkdown = formatToolCallback(content, toolResult);
@@ -372,7 +380,29 @@ function createLogParserFormatters(deps) {
 
     const textLines = displayText.split("\n");
     for (let i = 0; i < textLines.length; i++) {
-      const prefix = i === 0 ? "◆ " : "  ";
+      if (i === 0) {
+        state.traceEventCount += 1;
+      }
+      const prefix = i === 0 ? `[${state.traceEventCount}] ◆ ` : "  ";
+      if (!appendConversationLine(lines, `${prefix}${textLines[i]}`, state)) {
+        return;
+      }
+    }
+    appendConversationLine(lines, "", state);
+  }
+
+  function appendReasoningText(lines, text, state) {
+    let displayText = text;
+    if (displayText.length > MAX_AGENT_TEXT_LENGTH) {
+      displayText = displayText.substring(0, MAX_AGENT_TEXT_LENGTH) + `... [truncated: showing first ${MAX_AGENT_TEXT_LENGTH} of ${text.length} chars]`;
+    }
+
+    const textLines = displayText.split("\n");
+    for (let i = 0; i < textLines.length; i++) {
+      if (i === 0) {
+        state.traceEventCount += 1;
+      }
+      const prefix = i === 0 ? `[${state.traceEventCount}] ◐ ` : "  ";
       if (!appendConversationLine(lines, `${prefix}${textLines[i]}`, state)) {
         return;
       }
@@ -420,7 +450,8 @@ function createLogParserFormatters(deps) {
       }
     }
 
-    if (!appendConversationLine(lines, `${statusIcon} ${displayName}`, state)) {
+    state.traceEventCount += 1;
+    if (!appendConversationLine(lines, `[${state.traceEventCount}] ${statusIcon} ${displayName}`, state)) {
       return;
     }
 
@@ -498,6 +529,7 @@ function createLogParserFormatters(deps) {
       conversationLineCount: 0,
       maxConversationLines: 5000,
       conversationTruncated: false,
+      traceEventCount: 0,
     };
 
     for (const entry of logEntries) {
@@ -518,6 +550,12 @@ function createLogParserFormatters(deps) {
             text = unfenceMarkdown(text);
             if (text && text.length > 0) {
               appendAgentText(lines, text, state);
+            }
+          } else if (content.type === "thinking" && content.thinking) {
+            let text = content.thinking.trim();
+            text = unfenceMarkdown(text);
+            if (text && text.length > 0) {
+              appendReasoningText(lines, text, state);
             }
           } else if (content.type === "tool_use") {
             appendToolExecutionLine(lines, content, toolUsePairs, state);

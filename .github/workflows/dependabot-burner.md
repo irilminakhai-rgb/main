@@ -1,4 +1,5 @@
 ---
+emoji: "🔥"
 on: weekly
 permissions:
   contents: read
@@ -14,7 +15,7 @@ imports:
   - shared/reporting.md
 
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 # Dependabot Burner
 

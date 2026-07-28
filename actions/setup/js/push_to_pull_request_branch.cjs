@@ -8,6 +8,7 @@ const { isStagedMode } = require("./safe_output_helpers.cjs");
 const { pushSignedCommits } = require("./push_signed_commits.cjs");
 const { updateActivationCommentWithCommit, updateActivationComment } = require("./update_activation_comment.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
 const { normalizeBranchName } = require("./normalize_branch_name.cjs");
 const { pushExtraEmptyCommit } = require("./extra_empty_commit.cjs");
 const { detectForkPR, checkBranchPushable } = require("./pr_helpers.cjs");
@@ -16,8 +17,9 @@ const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { checkFileProtection } = require("./manifest_file_helpers.cjs");
 const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { renderTemplateFromFile, buildProtectedFileList, getPromptPath } = require("./messages_core.cjs");
-const { getGitAuthEnv } = require("./git_helpers.cjs");
+const { ensureFullHistoryForBundle, getGitAuthEnv, extractBundlePrerequisiteCommits, linearizeRangeAsCommit } = require("./git_helpers.cjs");
 const { findRepoCheckout } = require("./find_repo_checkout.cjs");
+const { getThreatDetectedMarker } = require("./threat_detection_warning.cjs");
 
 /**
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
@@ -46,6 +48,59 @@ function looksLikeMissingRemoteBranchError(value) {
 }
 
 /**
+ * @param {unknown} rawAwContext
+ * @returns {{ item_type: string, item_number: number | null } | null}
+ */
+function parseAwContext(rawAwContext) {
+  /**
+   * @param {unknown} parsed
+   * @returns {{ item_type: string, item_number: number | null } | null}
+   */
+  function validateAndNormalizeParsedContext(parsed) {
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const parsedObj = /** @type {Record<string, unknown>} */ parsed;
+    const itemTypeValue = parsedObj["item_type"];
+    const itemNumberValue = parsedObj["item_number"];
+    const itemType = typeof itemTypeValue === "string" ? itemTypeValue : "";
+    const itemNumber = parsePositiveInteger(itemNumberValue);
+    return { item_type: itemType, item_number: itemNumber };
+  }
+
+  if (rawAwContext == null) {
+    return null;
+  }
+  if (typeof rawAwContext === "string") {
+    const trimmed = rawAwContext.trim();
+    if (!trimmed) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      return validateAndNormalizeParsedContext(parsed);
+    } catch {
+      return null;
+    }
+  }
+  return validateAndNormalizeParsedContext(rawAwContext);
+}
+
+/**
+ * Parses a value into a positive integer.
+ *
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function parsePositiveInteger(value) {
+  if (typeof value !== "string" && typeof value !== "number") {
+    return null;
+  }
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
  * Main handler factory for push_to_pull_request_branch
  * Returns a message handler function that processes individual push_to_pull_request_branch messages
  * @type {HandlerFactoryFunction}
@@ -54,11 +109,13 @@ async function main(config = {}) {
   // Extract configuration from config parameter
   const target = config.target || "triggering";
   const titlePrefix = config.title_prefix || "";
-  const envLabels = config.labels ? (Array.isArray(config.labels) ? config.labels : config.labels.split(",")).map(label => String(label).trim()).filter(label => label) : [];
+  const rawRequiredLabels = config.required_labels ?? config.labels;
+  const envLabels = rawRequiredLabels ? (Array.isArray(rawRequiredLabels) ? rawRequiredLabels : rawRequiredLabels.split(",")).map(label => String(label).trim()).filter(label => label) : [];
   const ifNoChanges = config.if_no_changes || "warn";
   const ignoreMissingBranchFailure = config.ignore_missing_branch_failure === true;
   const fallbackAsPullRequest = config.fallback_as_pull_request !== false;
   const checkBranchProtection = config.check_branch_protection !== false;
+  const signedCommits = config.signed_commits !== false;
   const commitTitleSuffix = config.commit_title_suffix || "";
   const maxSizeKb = config.max_patch_size ? parseInt(String(config.max_patch_size), 10) : 1024;
   const maxCount = config.max || 0; // 0 means no limit
@@ -96,6 +153,7 @@ async function main(config = {}) {
   core.info(`Ignore missing branch failure: ${ignoreMissingBranchFailure}`);
   core.info(`Fallback as pull request: ${fallbackAsPullRequest}`);
   core.info(`Check branch protection: ${checkBranchProtection}`);
+  core.info(`Push signed commits: ${signedCommits}`);
   if (commitTitleSuffix) {
     core.info(`Commit title suffix: ${commitTitleSuffix}`);
   }
@@ -315,6 +373,15 @@ async function main(config = {}) {
     let pullNumber;
     if (target === "triggering") {
       pullNumber = typeof context !== "undefined" ? context.payload?.pull_request?.number || context.payload?.issue?.number : undefined;
+      if (!pullNumber) {
+        const awContext = typeof context !== "undefined" ? parseAwContext(context.payload?.inputs?.aw_context) : null;
+        const awItemType = awContext?.item_type.trim() ?? "";
+        const awItemNumber = awContext?.item_number ?? null;
+        if (awItemType === "pull_request" && awItemNumber !== null) {
+          pullNumber = awItemNumber;
+          core.info(`Resolved triggering pull request number '${pullNumber}' from aw_context.`);
+        }
+      }
 
       if (!pullNumber) {
         return { success: false, error: 'push-to-pull-request-branch with target "triggering" requires pull request context' };
@@ -471,13 +538,18 @@ async function main(config = {}) {
       });
 
       try {
-        const { data: issue } = await githubClient.rest.issues.create({
-          owner: repoParts.owner,
-          repo: repoParts.repo,
-          title: issueTitle,
-          body: issueBody,
-          labels: ["agentic-workflows"],
-        });
+        const { data: issue } = await withRetry(
+          () =>
+            githubClient.rest.issues.create({
+              owner: repoParts.owner,
+              repo: repoParts.repo,
+              title: issueTitle,
+              body: issueBody,
+              labels: ["agentic-workflows"],
+            }),
+          RATE_LIMIT_RETRY_CONFIG,
+          `create manifest-protection review issue in ${repoParts.owner}/${repoParts.repo}`
+        );
         core.info(`Created manifest-protection review issue #${issue.number}: ${issue.html_url}`);
         await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
         return {
@@ -593,13 +665,50 @@ async function main(config = {}) {
         core.info(`Applying changes from bundle: ${bundleFilePath}`);
         const bundleRef = `refs/bundles/push-${branchName.replace(/[^a-zA-Z0-9-]/g, "-")}`;
         try {
-          // Fetch from bundle into a temporary ref
-          await exec.exec("git", ["fetch", bundleFilePath, `refs/heads/${message.branch}:${bundleRef}`], baseGitOpts);
+          await ensureFullHistoryForBundle(exec, {
+            env: { ...process.env, ...gitAuthEnv },
+            ...baseGitOpts,
+          });
+
+          // Fetch from bundle into a temporary ref.
+          // Use getExecOutput with ignoreReturnCode so we can read the actual stderr from git —
+          // exec() only throws "The process '...' failed with exit code 1" which loses the
+          // "lacks these prerequisite commits" text needed for the recovery path below.
+          const bundleFetchRef = `refs/heads/${branchName}:${bundleRef}`;
+          const initialBundleFetch = await exec.getExecOutput("git", ["fetch", bundleFilePath, bundleFetchRef], { ...baseGitOpts, ignoreReturnCode: true });
+          if (initialBundleFetch.exitCode !== 0) {
+            const initialFetchErrorOutput = initialBundleFetch.stderr || `exit code ${initialBundleFetch.exitCode}`;
+
+            // Recovery path for bundle prerequisite failures: fetch missing prerequisite
+            // commit objects, then retry with the original bundle ref.
+            // This handles the race where main advanced between agent-time and safe_outputs-time:
+            // the bundle's base commit may not be reachable from a fetch-depth:1 shallow clone
+            // even after --unshallow (e.g. when the commit is on a ref not in the fetch refspec).
+            const prerequisiteCommits = extractBundlePrerequisiteCommits(initialFetchErrorOutput);
+            if (prerequisiteCommits.length > 0) {
+              core.warning(`Bundle fetch failed due to ${prerequisiteCommits.length} missing prerequisite commit(s); fetching prerequisites from origin and retrying`);
+              core.info(`Fetching ${prerequisiteCommits.length} prerequisite commit(s) from origin`);
+              await exec.exec("git", ["fetch", "origin", ...prerequisiteCommits], { env: { ...process.env, ...gitAuthEnv }, ...baseGitOpts });
+              core.info("Fetched prerequisite commits from origin successfully");
+              await exec.exec("git", ["fetch", bundleFilePath, bundleFetchRef], baseGitOpts);
+              core.info("Bundle fetch retry succeeded after prerequisite recovery");
+            } else {
+              throw new Error(`Failed to fetch bundle: ${initialFetchErrorOutput}`);
+            }
+          }
           core.info(`Fetched bundle to ${bundleRef}`);
 
-          // Fast-forward the current branch to the bundle tip
-          await exec.exec("git", ["merge", "--ff-only", bundleRef], baseGitOpts);
-          core.info("Fast-forwarded branch to bundle tip");
+          // Point the checked-out branch at the bundle tip directly. In shallow
+          // checkouts, merge --ff-only can fail to discover the ancestry even
+          // when the bundle tip is based on the current branch tip and the
+          // prerequisite exists locally.
+          const updateRefArgs = ["update-ref", `refs/heads/${branchName}`, bundleRef];
+          if (remoteHeadBeforePatch) {
+            updateRefArgs.push(remoteHeadBeforePatch);
+          }
+          await exec.exec("git", updateRefArgs, baseGitOpts);
+          await exec.exec("git", ["reset", "--hard"], baseGitOpts);
+          core.info("Updated branch to bundle tip");
 
           // Clean up the temporary ref
           try {
@@ -750,7 +859,9 @@ async function main(config = {}) {
           const detectionReasonEnv = process.env.GH_AW_DETECTION_REASON || "unknown";
           const prBody = [
             "> [!CAUTION]",
-            "> **This PR requires manual review** because threat detection produced a warning.",
+            "> agentic threat detected",
+            "> Threat detection flagged this output in warn mode. Manual review is REQUIRED before any follow-up automation.",
+            `> ${getThreatDetectedMarker(detectionReasonEnv)}`,
             ">",
             `> **Reason:** ${detectionReasonEnv}`,
             ">",
@@ -800,6 +911,42 @@ async function main(config = {}) {
         }
       }
 
+      // When signed commits are required, the GitHub GraphQL createCommitOnBranch mutation
+      // cannot represent merge commits.  If the range to be pushed contains merge commits
+      // (e.g. the agent ran `git merge origin/main` instead of `git rebase origin/main`),
+      // squash the entire range into a single regular commit that carries the same tree.
+      // This preserves the file-level outcome while producing a linear history that can
+      // be signed.  A warning is emitted so workflow authors and agents know that rebase
+      // should be preferred over merge in future runs.
+      if (signedCommits && hasChanges) {
+        const squashBase = remoteHeadBeforePatch || `origin/${branchName}`;
+        try {
+          const { stdout: mergeCountOut } = await exec.getExecOutput("git", ["rev-list", "--merges", "--count", `${squashBase}..HEAD`], baseGitOpts);
+          const mergeCount = parseInt(mergeCountOut.trim(), 10);
+          if (Number.isFinite(mergeCount) && mergeCount > 0) {
+            core.warning(
+              `push_to_pull_request_branch: detected ${mergeCount} merge commit(s) in range ${squashBase}..HEAD. ` +
+                `Merge commits cannot be pushed as signed commits. Squashing the range into a single regular commit to preserve content. ` +
+                `To avoid this, use 'git rebase' instead of 'git merge' when updating the PR branch.`
+            );
+            // Prefer the message from the first non-merge commit in the range — it carries
+            // the most meaningful description of the actual work.  Fall back to the last
+            // commit's message (which may be the merge commit itself) if no regular commit
+            // exists, and finally to a generic label.
+            const { stdout: firstNonMergeOut } = await exec.getExecOutput("git", ["log", "--no-merges", "--max-count=1", "--format=%B", "--reverse", `${squashBase}..HEAD`], baseGitOpts);
+            let squashMessage = firstNonMergeOut.trim();
+            if (!squashMessage) {
+              const { stdout: lastMsgOut } = await exec.getExecOutput("git", ["log", "-1", "--format=%B"], baseGitOpts);
+              squashMessage = lastMsgOut.trim() || "Merge changes";
+            }
+            await linearizeRangeAsCommit(squashBase, squashMessage, exec, { gitOpts: baseGitOpts, commitFlags: ["--allow-empty", "--no-verify"] });
+            core.info(`push_to_pull_request_branch: merge commits linearized into single regular commit for signed-commit push`);
+          }
+        } catch (squashErr) {
+          core.warning(`push_to_pull_request_branch: failed to linearize merge commits: ${getErrorMessage(squashErr)}; push may fail`);
+        }
+      }
+
       // Push the applied commits to the branch using signed GraphQL commits (outside patch try/catch so push failures are not misattributed)
       try {
         const pushedSha = await pushSignedCommits({
@@ -810,6 +957,9 @@ async function main(config = {}) {
           baseRef: remoteHeadBeforePatch || `origin/${branchName}`,
           cwd: repoCwd || process.cwd(),
           gitAuthEnv,
+          signedCommits,
+          resolvedTemporaryIds,
+          currentRepo: itemRepo,
         });
         if (pushedSha) {
           pushedCommitSha = pushedSha;

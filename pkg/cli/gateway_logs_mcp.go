@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/timeutil"
 )
 
@@ -25,7 +26,7 @@ func extractMCPToolUsageData(logDir string, verbose bool) (*MCPToolUsageData, er
 	gatewayMetrics, err := parseGatewayLogs(logDir, verbose)
 	if err != nil {
 		// Return nil if no log file exists (not an error for workflows without MCP)
-		if strings.Contains(err.Error(), "not found") {
+		if errorutil.IsNotFoundError(err) {
 			gatewayLogsLog.Print("No gateway log file found, skipping MCP tool usage extraction")
 			return nil, nil
 		}
@@ -77,6 +78,9 @@ func extractMCPToolUsageData(logDir string, verbose bool) (*MCPToolUsageData, er
 		if err != nil {
 			return nil, fmt.Errorf("failed to read rpc-messages.jsonl: %w", err)
 		}
+		// Correlate tool calls with effective-token deltas from token-usage.jsonl
+		tokenUsageFile := findTokenUsageFile(logDir)
+		toolCalls = correlateToolCallsWithTokenDelta(toolCalls, tokenUsageFile)
 		mcpData.ToolCalls = toolCalls
 		gatewayLogsLog.Printf("Loaded %d tool calls from rpc-messages.jsonl", len(toolCalls))
 	} else {
@@ -84,6 +88,9 @@ func extractMCPToolUsageData(logDir string, verbose bool) (*MCPToolUsageData, er
 		if err := extractToolCallsFromGatewayLog(gatewayLogPath, mcpData); err != nil {
 			return nil, err
 		}
+		// Correlate tool calls with effective-token deltas from token-usage.jsonl
+		tokenUsageFile := findTokenUsageFile(logDir)
+		mcpData.ToolCalls = correlateToolCallsWithTokenDelta(mcpData.ToolCalls, tokenUsageFile)
 		gatewayLogsLog.Printf("Loaded %d tool calls from gateway.jsonl", len(mcpData.ToolCalls))
 	}
 
@@ -128,6 +135,18 @@ func extractToolCallsFromGatewayLog(gatewayLogPath string, mcpData *MCPToolUsage
 				continue
 			}
 
+			// Derive status from available fields when not explicitly set.
+			// Post-OTel-collector migrations may omit the "status" string field,
+			// relying instead on "error" or "level" to signal failures.
+			status := entry.Status
+			if status == "" {
+				if entry.Error != "" || entry.Level == "error" {
+					status = "error"
+				} else {
+					status = "success"
+				}
+			}
+
 			// Create individual tool call record
 			toolCall := MCPToolCall{
 				Timestamp:  entry.Timestamp,
@@ -136,7 +155,7 @@ func extractToolCallsFromGatewayLog(gatewayLogPath string, mcpData *MCPToolUsage
 				Method:     entry.Method,
 				InputSize:  entry.InputSize,
 				OutputSize: entry.OutputSize,
-				Status:     entry.Status,
+				Status:     status,
 				Error:      entry.Error,
 			}
 

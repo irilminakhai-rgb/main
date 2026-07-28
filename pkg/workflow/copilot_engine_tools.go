@@ -88,6 +88,10 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 			// Add specific shell commands
 			for _, cmd := range bashCommands {
 				if cmdStr, ok := cmd.(string); ok {
+					// Normalize trailing " *" wildcard (e.g. "jq *" → "jq") so that
+					// all engines emit the canonical prefix form (shell(jq)) regardless
+					// of whether the command was written with or without the wildcard.
+					cmdStr, _ = normalizeBashCommand(cmdStr)
 					// For stem commands (like dotnet, npm, cargo), Copilot CLI uses
 					// subcommand matching. When the user specifies just the base command
 					// (e.g., "dotnet"), append :* so "dotnet build", "dotnet test", etc.
@@ -118,13 +122,20 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 	// ensure mounted MCP CLI commands are executable via shell(<server>:*).
 	// This avoids Copilot CLI permission blocks for mounted commands such as safeoutputs.
 	if hasRestrictedBashAllowlist {
-		for _, serverName := range getMountedCLIServerNamesIfBashRestricted(workflowData, tools, safeOutputs, mcpScripts) {
+		effectiveWorkflowData := buildCLIWorkflowDataForMounts(workflowData, tools, safeOutputs, mcpScripts)
+
+		for _, serverName := range getMountedCLIServerNamesIfBashRestricted(effectiveWorkflowData, tools, safeOutputs, mcpScripts) {
 			args = append(args, "--allow-tool", fmt.Sprintf("shell(%s:*)", serverName))
 		}
 		// When playwright is configured in CLI mode, playwright-cli must be executable.
 		// Automatically add shell(playwright-cli:*) to the restricted bash allowlist.
 		if workflowData != nil && isPlaywrightCLIMode(workflowData.Tools) {
 			args = append(args, "--allow-tool", "shell(playwright-cli:*)")
+		}
+		// When GitHub CLI mode is enabled (tools.github.mode: gh-proxy), GitHub access
+		// goes through the gh CLI, so allow shell(gh:*).
+		if isGitHubCLIModeEnabled(effectiveWorkflowData) {
+			args = append(args, "--allow-tool", "shell(gh:*)")
 		}
 	}
 

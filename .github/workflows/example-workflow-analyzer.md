@@ -1,4 +1,5 @@
 ---
+emoji: "🔍"
 description: Analyzes workflow examples to identify patterns, best practices, and potential improvements
 on:
   schedule: weekly on monday around 09:00
@@ -20,7 +21,7 @@ imports:
       expires: 1d
 
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 # Weekly Workflow Analysis
 

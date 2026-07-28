@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
@@ -23,8 +24,17 @@ import (
 
 var workflowsLog = logger.New("cli:workflows")
 
+const workflowTitleScannerBufferSize = 4 * 1024
+
+var workflowTitleScannerBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, workflowTitleScannerBufferSize)
+		return &b
+	},
+}
+
 func getWorkflowsDir() string {
-	return ".github/workflows"
+	return constants.GetWorkflowDir()
 }
 
 // readWorkflowFile reads a workflow file from either filesystem
@@ -294,19 +304,26 @@ func getMarkdownWorkflowFiles(workflowDir string) ([]string, error) {
 func filterMarkdownFilesWithFrontmatter(mdFiles []string) ([]string, error) {
 	workflowFiles := make([]string, 0, len(mdFiles))
 	for _, file := range mdFiles {
-		fd, err := os.Open(file)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read workflow file %s: %w", file, err)
-		}
+		firstLine, err := func() (firstLine string, err error) {
+			fd, err := os.Open(file)
+			if err != nil {
+				return "", fmt.Errorf("failed to read workflow file %s: %w", file, err)
+			}
+			defer func() {
+				if closeErr := fd.Close(); closeErr != nil {
+					err = fmt.Errorf("failed to close workflow file %s: %w", file, closeErr)
+				}
+			}()
 
-		reader := bufio.NewReader(fd)
-		firstLine, readErr := reader.ReadString('\n')
-		closeErr := fd.Close()
-		if closeErr != nil {
-			return nil, fmt.Errorf("failed to close workflow file %s: %w", file, closeErr)
-		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return nil, fmt.Errorf("failed to read workflow file %s: %w", file, readErr)
+			reader := bufio.NewReader(fd)
+			firstLine, err = reader.ReadString('\n')
+			if err != nil && !errors.Is(err, io.EOF) {
+				return "", fmt.Errorf("failed to read workflow file %s: %w", file, err)
+			}
+			return firstLine, nil
+		}()
+		if err != nil {
+			return nil, err
 		}
 
 		if firstLine == "" {
@@ -335,11 +352,20 @@ func filterMarkdownFilesWithFrontmatter(mdFiles []string) ([]string, error) {
 // Returns an error if frontmatter is opened but never closed.
 func fastParseTitleFromReader(r io.Reader) (string, error) {
 	scanner := bufio.NewScanner(r)
-	// Use a small initial buffer (4 KB, matching the default scanner allocation)
-	// but allow growth up to 1 MB to handle files with large frontmatter values
-	// or long base64-encoded lines.  Keeping the initial size small avoids a
-	// costly 64 KB heap allocation on every call.
-	scanner.Buffer(make([]byte, 4*1024), 1024*1024)
+	// Reuse the small initial scanner buffer across calls while still allowing
+	// growth up to 1 MB for large frontmatter values or long base64-encoded lines.
+	scannerBufferPtr := workflowTitleScannerBufferPool.Get().(*[]byte)
+	scannerBuffer := *scannerBufferPtr
+	if cap(scannerBuffer) != workflowTitleScannerBufferSize {
+		scannerBuffer = make([]byte, workflowTitleScannerBufferSize)
+	} else {
+		scannerBuffer = scannerBuffer[:workflowTitleScannerBufferSize]
+	}
+	defer func() {
+		*scannerBufferPtr = scannerBuffer
+		workflowTitleScannerBufferPool.Put(scannerBufferPtr)
+	}()
+	scanner.Buffer(scannerBuffer, 1024*1024)
 	firstLine := true
 	inFrontmatter := false
 	for scanner.Scan() {
@@ -380,31 +406,32 @@ func extractWorkflowNameFromFile(filePath string) (string, error) {
 	}
 
 	title, err := fastParseTitleFromReader(fd)
-	closeErr := fd.Close()
 	if err != nil {
+		_ = fd.Close()
 		return "", err
 	}
-	if closeErr != nil {
-		return "", fmt.Errorf("failed to close workflow file %s: %w", filePath, closeErr)
-	}
-	if title != "" {
-		return title, nil
-	}
 
-	// No H1 header found, generate default name from filename
-	baseName := filepath.Base(filePath)
-	baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
-	baseName = strings.ReplaceAll(baseName, "-", " ")
+	if title == "" {
+		// No H1 header found, generate default name from filename
+		baseName := filepath.Base(filePath)
+		baseName = strings.TrimSuffix(baseName, filepath.Ext(baseName))
+		baseName = strings.ReplaceAll(baseName, "-", " ")
 
-	// Capitalize first letter of each word
-	words := strings.Fields(baseName)
-	for i, word := range words {
-		if len(word) > 0 {
-			words[i] = strings.ToUpper(word[:1]) + word[1:]
+		// Capitalize first letter of each word
+		words := strings.Fields(baseName)
+		for i, word := range words {
+			if len(word) > 0 {
+				words[i] = strings.ToUpper(word[:1]) + word[1:]
+			}
 		}
+		title = strings.Join(words, " ")
 	}
 
-	return strings.Join(words, " "), nil
+	if closeErr := fd.Close(); closeErr != nil {
+		return title, fmt.Errorf("failed to close workflow file %s: %w", filePath, closeErr)
+	}
+
+	return title, nil
 }
 
 // extractEngineIDFromFrontmatter extracts the engine ID from a parsed frontmatter map.

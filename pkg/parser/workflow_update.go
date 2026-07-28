@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/goccy/go-yaml"
@@ -54,7 +56,7 @@ func UpdateWorkflowFrontmatter(workflowPath string, updateFunc func(frontmatter 
 	}
 
 	// Write the updated content back to the file
-	if err := os.WriteFile(workflowPath, []byte(updatedContent), 0644); err != nil {
+	if err := os.WriteFile(workflowPath, []byte(updatedContent), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write updated workflow file: %w", err)
 	}
 

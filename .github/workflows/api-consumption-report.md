@@ -1,4 +1,5 @@
 ---
+emoji: "📊"
 description: Daily report on GitHub REST API consumption by agentic workflows — with trending charts and quota analysis
 on:
   schedule: daily
@@ -22,6 +23,9 @@ safe-outputs:
     allowed-exts: [.png, .jpg, .jpeg, .svg]
 timeout-minutes: 45
 imports:
+  - uses: shared/cache-memory-trending.md
+    with:
+      workflow-name: api-consumption
   - uses: shared/daily-audit-charts.md
     with:
       title-prefix: "[api-consumption] "
@@ -29,7 +33,7 @@ imports:
   - ../skills/jqschema/SKILL.md
 
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # GitHub API Consumption Report Agent
@@ -54,11 +58,14 @@ Every day, analyse the **last 24 hours** of agentic workflow runs to understand:
 
 ## Step 1 — Collect Logs via MCP
 
+Run **Step T1** from the cache-memory trending pattern above to inspect the cache state and choose a collection window.
+
 Use the `agentic-workflows` MCP `logs` tool:
 
-```
-logs(start_date="-1d")
-```
+- **Incremental** (history is already rich per the threshold in **Step T1**): `logs(start_date="-1d")`
+- **Backfill** (first run, cache miss, or sparse history per the threshold in **Step T1**): `logs(start_date="-90d")`
+
+Record which mode you used (`incremental` vs `backfill`) and the chosen `start_date` in Step 6 (the discussion "Cache Memory Status" details block).
 
 This downloads one directory per run to `/tmp/gh-aw/aw-mcp/logs/`. Each run directory contains:
 - `aw_info.json` — engine, workflow name, status, tokens, cost, duration
@@ -110,7 +117,7 @@ For every run directory under `/tmp/gh-aw/aw-mcp/logs/`, extract from **both** `
 
 The `github_rate_limit_usage.core_consumed` field represents the **actual GitHub REST API quota** consumed by the run (computed from `x-ratelimit-*` response headers). Use this value — not safe-output counts — for REST API consumption metrics.
 
-Compute for today's dataset:
+Compute for today's dataset (UTC day = report date):
 
 | Metric | How |
 |--------|-----|
@@ -128,6 +135,32 @@ Save the aggregated day-summary to:
 
 ```
 /tmp/gh-aw/python/data/today.json
+```
+
+When running in `backfill` mode, also compute **daily summaries grouped by UTC date** for every day present in the fetched window, using the same metric schema as `today.json`. Persist this collection for the merge operation below at:
+
+```
+/tmp/gh-aw/python/data/backfill_entries.json
+```
+
+Structure:
+
+```json
+[
+  {
+    "date": "2024-01-14",
+    "recorded_at": "2024-01-14-23-59-59",
+    "total_runs": 40,
+    "successful_runs": 38,
+    "failed_runs": 2,
+    "success_rate_pct": 95.0,
+    "github_api_calls": 4600,
+    "github_safe_output_calls": 9,
+    "github_api_by_workflow": [],
+    "avg_duration_s": 280,
+    "p95_duration_s": 820
+  }
+]
 ```
 
 Example structure:
@@ -153,25 +186,9 @@ Example structure:
 
 ## Step 3 — Update Cache-Memory Trending History
 
-**Cache validation**: Before appending, check whether the cache was restored from a previous run:
+Run **Steps T2–T4** from the cache-memory trending pattern above.
 
-```bash
-history_file="/tmp/gh-aw/cache-memory/trending/api-consumption/history.jsonl"
-if [ -f "$history_file" ] && [ -s "$history_file" ]; then
-  entry_count=$(wc -l < "$history_file")
-  echo "Cache restored from previous run: yes ($entry_count existing entries)"
-else
-  echo "Cache restored from previous run: no (first run or empty cache)"
-fi
-```
-
-Append today's summary to the rolling history file:
-
-```
-/tmp/gh-aw/cache-memory/trending/api-consumption/history.jsonl
-```
-
-Each line must be a single JSON object. Use `date` (YYYY-MM-DD) as the primary time key for retention logic; `recorded_at` uses the filesystem-safe format (no colons, no "T" separator) for traceability:
+Each history entry must include the following metric fields (in addition to the required `date` and `recorded_at` fields):
 
 ```json
 {
@@ -189,25 +206,6 @@ Each line must be a single JSON object. Use `date` (YYYY-MM-DD) as the primary t
   ],
   "avg_duration_s": 180,
   "p95_duration_s": 420
-}
-```
-
-Implement a **90-day retention policy**: after appending, prune any lines whose `date` is older than 90 days and rewrite the file.
-
-Also write a metadata file:
-
-```
-/tmp/gh-aw/cache-memory/trending/api-consumption/metadata.json
-```
-
-```json
-{
-  "metric": "api-consumption",
-  "description": "Daily GitHub REST API consumption by agentic workflows",
-  "started_tracking": "<date of earliest entry>",
-  "last_updated": "<today>",
-  "data_points": <count>,
-  "retention_days": 90
 }
 ```
 
@@ -419,6 +417,8 @@ Create a discussion with the following structure. Replace placeholders with real
 
 - **Location**: `/tmp/gh-aw/cache-memory/trending/api-consumption/history.jsonl`
 - **Cache restored from previous run**: {yes (N entries) / no (first run)}
+- **Collection mode**: {incremental / backfill}
+- **Logs start_date used**: {-1d / -90d}
 - **Data points stored**: {data_points}
 - **Earliest entry**: {earliest_date}
 - **Retention policy**: 90 days

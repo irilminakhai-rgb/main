@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
@@ -16,7 +18,7 @@ import (
 	"github.com/goccy/go-yaml"
 )
 
-var log = logger.New("workflow:compiler")
+var workflowLog = logger.New("workflow:compiler")
 
 const (
 	// MaxLockFileSize is the maximum allowed size for generated lock workflow files (500KB)
@@ -60,7 +62,7 @@ func (c *Compiler) CompileWorkflow(markdownPath string) error {
 	c.markdownPath = markdownPath
 
 	// Parse the markdown file
-	log.Printf("Parsing workflow file")
+	workflowLog.Printf("Parsing workflow file")
 	workflowData, err := c.ParseWorkflowFile(markdownPath)
 	if err != nil {
 		// ParseWorkflowFile already returns formatted compiler errors; pass them through.
@@ -126,13 +128,13 @@ func (c *Compiler) generateAndValidateYAML(workflowData *WorkflowData, markdownP
 
 	// Always validate expression sizes - this is a hard limit from GitHub Actions (21KB)
 	// that cannot be bypassed, so we validate it unconditionally
-	log.Print("Validating expression sizes")
+	workflowLog.Print("Validating expression sizes")
 	if err := c.validateExpressionSizes(yamlContent); err != nil {
 		// Store error first so we can write invalid YAML before returning
 		formattedErr := formatCompilerError(markdownPath, "error", fmt.Sprintf("expression size validation failed: %v", err), err)
 		// Write the invalid YAML to a .invalid.yml file for inspection
 		invalidFile := strings.TrimSuffix(lockFile, ".lock.yml") + ".invalid.yml"
-		if writeErr := os.WriteFile(invalidFile, []byte(yamlContent), 0644); writeErr == nil {
+		if writeErr := os.WriteFile(invalidFile, []byte(yamlContent), constants.FilePermPublic); writeErr == nil {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Invalid workflow YAML written to: "+console.ToRelativePath(invalidFile)))
 		}
 		return "", nil, nil, formattedErr
@@ -154,7 +156,7 @@ func (c *Compiler) generateAndValidateYAML(workflowData *WorkflowData, markdownP
 	if needsSchemaCheck {
 		// Schema validation requires parsed YAML; parse once and share with the
 		// template injection validator below.
-		log.Print("Parsing compiled YAML for validation")
+		workflowLog.Print("Parsing compiled YAML for validation")
 		if parseErr := yaml.Unmarshal([]byte(yamlContent), &parsedWorkflow); parseErr != nil {
 			// If parsing fails here the subsequent validators would also fail; keep going
 			// so we surface the root error from the right validator.
@@ -175,7 +177,7 @@ func (c *Compiler) generateAndValidateYAML(workflowData *WorkflowData, markdownP
 
 	// Validate against GitHub Actions schema (unless skipped)
 	if needsSchemaCheck {
-		log.Print("Validating workflow against GitHub Actions schema")
+		workflowLog.Print("Validating workflow against GitHub Actions schema")
 		var schemaErr error
 		if parsedWorkflow != nil {
 			schemaErr = c.validateGitHubActionsSchemaFromParsed(parsedWorkflow)
@@ -199,14 +201,14 @@ func (c *Compiler) generateAndValidateYAML(workflowData *WorkflowData, markdownP
 				fmt.Sprintf("invalid workflow: %v", schemaErr), schemaErr)
 			// Write the invalid YAML to a .invalid.yml file for inspection
 			invalidFile := strings.TrimSuffix(lockFile, ".lock.yml") + ".invalid.yml"
-			if writeErr := os.WriteFile(invalidFile, []byte(yamlContent), 0644); writeErr == nil {
+			if writeErr := os.WriteFile(invalidFile, []byte(yamlContent), constants.FilePermPublic); writeErr == nil {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Invalid workflow YAML written to: "+console.ToRelativePath(invalidFile)))
 			}
 			return "", nil, nil, formattedErr
 		}
 
 		// Validate container images used in MCP configurations
-		log.Print("Validating container images")
+		workflowLog.Print("Validating container images")
 		if err := c.validateContainerImages(workflowData); err != nil {
 			// Treat container image validation failures as warnings, not errors
 			// This is because validation may fail due to auth issues locally (e.g., private registries)
@@ -215,19 +217,19 @@ func (c *Compiler) generateAndValidateYAML(workflowData *WorkflowData, markdownP
 		}
 
 		// Validate runtime packages (npx, uv)
-		log.Print("Validating runtime packages")
+		workflowLog.Print("Validating runtime packages")
 		if err := c.validateRuntimePackages(workflowData); err != nil {
 			return "", nil, nil, formatCompilerError(markdownPath, "error", fmt.Sprintf("runtime package validation failed: %v", err), err)
 		}
 
 		// Validate firewall configuration (log-level enum)
-		log.Print("Validating firewall configuration")
+		workflowLog.Print("Validating firewall configuration")
 		if err := c.validateFirewallConfig(workflowData); err != nil {
 			return "", nil, nil, formatCompilerError(markdownPath, "error", fmt.Sprintf("firewall configuration validation failed: %v", err), err)
 		}
 
 		// Validate repository features (discussions, issues)
-		log.Print("Validating repository features")
+		workflowLog.Print("Validating repository features")
 		if err := c.validateRepositoryFeatures(workflowData); err != nil {
 			return "", nil, nil, formatCompilerError(markdownPath, "error", fmt.Sprintf("repository feature validation failed: %v", err), err)
 		}
@@ -244,9 +246,9 @@ func (c *Compiler) generateAndValidateYAML(workflowData *WorkflowData, markdownP
 func (c *Compiler) writeWorkflowOutput(lockFile, yamlContent string, markdownPath string) error {
 	// Write to lock file (unless noEmit is enabled)
 	if c.noEmit {
-		log.Print("Validation completed - no lock file generated (--no-emit enabled)")
+		workflowLog.Print("Validation completed - no lock file generated (--no-emit enabled)")
 	} else {
-		log.Printf("Writing output to: %s", lockFile)
+		workflowLog.Printf("Writing output to: %s", lockFile)
 
 		// Check if content has actually changed
 		contentUnchanged := false
@@ -254,16 +256,16 @@ func (c *Compiler) writeWorkflowOutput(lockFile, yamlContent string, markdownPat
 			if normalizeHeredocDelimiters(string(existingContent)) == normalizeHeredocDelimiters(yamlContent) {
 				// Content is identical (modulo random heredoc tokens) - skip write to preserve timestamp
 				contentUnchanged = true
-				log.Print("Lock file content unchanged - skipping write to preserve timestamp")
+				workflowLog.Print("Lock file content unchanged - skipping write to preserve timestamp")
 			}
 		}
 
 		// Only write if content has changed
 		if !contentUnchanged {
-			if err := os.WriteFile(lockFile, []byte(yamlContent), 0644); err != nil {
+			if err := os.WriteFile(lockFile, []byte(yamlContent), constants.FilePermPublic); err != nil {
 				return formatCompilerError(lockFile, "error", fmt.Sprintf("failed to write lock file: %v", err), err)
 			}
-			log.Print("Lock file written successfully")
+			workflowLog.Print("Lock file written successfully")
 		}
 
 		// Validate file size after writing
@@ -303,10 +305,10 @@ func (c *Compiler) writeWorkflowOutput(lockFile, yamlContent string, markdownPat
 // tree, which is faster than re-scanning the full YAML string with a regex.
 //
 // When parsedWorkflow is nil (schema validation disabled via skipValidation), the
-// function first uses the lightweight hasUnsafeExpressionInRunContent text scan
-// to avoid an unnecessary yaml.Unmarshal call.  When the scan detects unsafe
-// expressions, the YAML is parsed with github.com/goccy/go-yaml for consistency
-// with validateNoTemplateInjection.
+// function first uses the lightweight hasAnyExpressionInRunContent text scan
+// to avoid an unnecessary yaml.Unmarshal call. When the scan detects expressions
+// in run blocks, the YAML is parsed with github.com/goccy/go-yaml for consistency
+// with the parsed-workflow validators.
 func (c *Compiler) validateTemplateInjection(yamlContent, lockFile, markdownPath string, parsedWorkflow map[string]any) error {
 	var templateErr error
 
@@ -314,14 +316,18 @@ func (c *Compiler) validateTemplateInjection(yamlContent, lockFile, markdownPath
 		// Path A: YAML was already parsed for schema validation; reuse it.
 		// Walking the pre-parsed tree (run: block values only) is faster than
 		// scanning the full YAML string.
-		log.Print("Validating for template injection vulnerabilities")
+		workflowLog.Print("Validating for template injection vulnerabilities")
 		templateErr = validateNoTemplateInjectionFromParsed(parsedWorkflow)
+		if templateErr == nil {
+			templateErr = validateNoGitHubExpressionsInRunScriptsFromParsed(parsedWorkflow)
+		}
 	} else {
 		// Path B: schema validation is disabled (parsedWorkflow is nil).
-		// Use the text scan to cheaply determine whether unsafe expressions appear
-		// inside a run: block before paying the cost of a full yaml.Unmarshal.
-		if hasUnsafeExpressionInRunContent(yamlContent) {
-			log.Print("Validating for template injection vulnerabilities")
+		// Use the text scan to cheaply determine whether any expressions (safe or
+		// unsafe) appear inside a run: block before paying the cost of a full
+		// yaml.Unmarshal for layered security + regression validation.
+		if hasAnyExpressionInRunContent(yamlContent) {
+			workflowLog.Print("Validating for template injection vulnerabilities")
 			var reparsed map[string]any
 			if err := yaml.Unmarshal([]byte(yamlContent), &reparsed); err != nil {
 				// Malformed YAML: skip validation (compilation would have surfaced this elsewhere).
@@ -330,6 +336,9 @@ func (c *Compiler) validateTemplateInjection(yamlContent, lockFile, markdownPath
 			}
 			if reparsed != nil {
 				templateErr = validateNoTemplateInjectionFromParsed(reparsed)
+				if templateErr == nil {
+					templateErr = validateNoGitHubExpressionsInRunScriptsFromParsed(reparsed)
+				}
 			}
 		}
 	}
@@ -339,7 +348,7 @@ func (c *Compiler) validateTemplateInjection(yamlContent, lockFile, markdownPath
 		formattedErr := formatCompilerError(markdownPath, "error", templateErr.Error(), templateErr)
 		// Write the invalid YAML to a .invalid.yml file for inspection
 		invalidFile := strings.TrimSuffix(lockFile, ".lock.yml") + ".invalid.yml"
-		if writeErr := os.WriteFile(invalidFile, []byte(yamlContent), 0644); writeErr == nil {
+		if writeErr := os.WriteFile(invalidFile, []byte(yamlContent), constants.FilePermPublic); writeErr == nil {
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("Workflow with template injection risks written to: "+console.ToRelativePath(invalidFile)))
 		}
 		return formattedErr
@@ -354,7 +363,7 @@ func (c *Compiler) readLockFileFromHEAD(lockFile string) (string, error) {
 	if c.gitRoot == "" {
 		return "", errors.New("git root not available (not in a git repository or git not installed)")
 	}
-	return gitutil.ReadFileFromHEADWithRoot(lockFile, c.gitRoot)
+	return gitutil.ReadFileFromHEAD(lockFile, c.gitRoot)
 }
 
 // CompileWorkflowData compiles pre-parsed workflow content into GitHub Actions YAML.
@@ -377,7 +386,7 @@ func (c *Compiler) CompileWorkflowData(workflowData *WorkflowData, markdownPath 
 	// Track compilation time for performance monitoring
 	startTime := time.Now()
 	defer func() {
-		log.Printf("Compilation completed in %v", time.Since(startTime))
+		workflowLog.Printf("Compilation completed in %v", time.Since(startTime))
 	}()
 
 	// Reset the step order tracker for this compilation
@@ -393,57 +402,87 @@ func (c *Compiler) CompileWorkflowData(workflowData *WorkflowData, markdownPath 
 		c.artifactManager.Reset()
 	}
 
+	// Enable GHES artifact compatibility from CLI flag or aw.json (CLI flag wins).
+	// c.ghesCompatFromCLI is set once per compiler instance via SetGHESCompat().
+	c.ghesArtifactCompat = c.ghesCompatFromCLI
+	if !c.ghesArtifactCompat {
+		// Fall back to aw.json ghes field when CLI flag was not passed.
+		if repoConfig, err := c.loadRepoConfig(); err == nil && repoConfig != nil {
+			c.ghesArtifactCompat = repoConfig.GHES
+		}
+	}
+	if c.ghesArtifactCompat {
+		actionPinsLog.Print("GHES artifact compatibility mode enabled: artifact actions will use v3.x pins")
+	}
+
 	// Generate lock file name
 	lockFile := stringutil.MarkdownToLockFile(markdownPath)
 
 	// Sanitize the lock file path to prevent path traversal attacks
 	lockFile = filepath.Clean(lockFile)
 
-	log.Printf("Starting compilation: %s -> %s", markdownPath, lockFile)
+	workflowLog.Printf("Starting compilation: %s -> %s", markdownPath, lockFile)
 
-	// Read the existing lock file to extract the previous gh-aw-manifest for safe update
-	// enforcement.
-	//
-	// Priority (highest to lowest):
-	//  1. Pre-cached manifest supplied by the caller (e.g. MCP server collected at startup
-	//     before any agent interaction, making it tamper-proof without requiring git access).
-	//  2. Content from the last git commit (HEAD) – prevents a local agent from modifying
-	//     the .lock.yml file on disk to forge an approved manifest.
-	//  3. Filesystem read – fallback for first-time compilations or non-git environments.
+	// Resolve and cache the baseline manifest only when safe update mode is active.
+	// This avoids unnecessary git/filesystem reads on compile paths that skip safe update
+	// enforcement (e.g., --approve or strict: false).
+	safeUpdateEnabled := c.effectiveSafeUpdate(workflowData)
 	var oldManifest *GHAWManifest
-	if cached, ok := c.priorManifests[lockFile]; ok {
-		oldManifest = cached
-		secretCount := 0
-		if cached != nil {
-			secretCount = len(cached.Secrets)
-		}
-		log.Printf("Using pre-cached gh-aw-manifest for %s: %d secret(s)", lockFile, secretCount)
-	} else if committedContent, readErr := c.readLockFileFromHEAD(lockFile); readErr == nil {
-		if m, parseErr := ExtractGHAWManifestFromLockFile(committedContent); parseErr == nil {
-			oldManifest = m
-			if oldManifest != nil {
-				log.Printf("Loaded committed gh-aw-manifest from HEAD: %d secret(s)", len(oldManifest.Secrets))
+	if safeUpdateEnabled {
+		// Read the existing lock file to extract the previous gh-aw-manifest for safe update
+		// enforcement.
+		//
+		// Priority (highest to lowest):
+		//  1. Pre-cached manifest supplied by the caller (e.g. MCP server collected at startup
+		//     before any agent interaction, making it tamper-proof without requiring git access).
+		//  2. Content from the last git commit (HEAD) – prevents a local agent from modifying
+		//     the .lock.yml file on disk to forge an approved manifest.
+		//  3. Filesystem read – fallback for first-time compilations or non-git environments.
+		if cached, ok := c.priorManifests[lockFile]; ok {
+			oldManifest = cached
+			secretCount := 0
+			if cached != nil {
+				secretCount = len(cached.Secrets)
 			}
-		} else {
-			log.Printf("Failed to parse committed gh-aw-manifest: %v. Safe update enforcement will proceed without baseline comparison (all secrets will be considered new).", parseErr)
-		}
-	} else {
-		log.Printf("Lock file %s not found in HEAD commit (%v); falling back to filesystem read.", lockFile, readErr)
-		if existingContent, fsErr := os.ReadFile(lockFile); fsErr == nil {
-			if m, parseErr := ExtractGHAWManifestFromLockFile(string(existingContent)); parseErr == nil {
+			workflowLog.Printf("Using pre-cached gh-aw-manifest for %s: %d secret(s)", lockFile, secretCount)
+		} else if committedContent, readErr := c.readLockFileFromHEAD(lockFile); readErr == nil {
+			if m, parseErr := ExtractGHAWManifestFromLockFile(committedContent); parseErr == nil {
 				oldManifest = m
 				if oldManifest != nil {
-					log.Printf("Loaded gh-aw-manifest from filesystem: %d secret(s)", len(oldManifest.Secrets))
+					workflowLog.Printf("Loaded committed gh-aw-manifest from HEAD: %d secret(s)", len(oldManifest.Secrets))
 				}
 			} else {
-				log.Printf("Failed to parse filesystem gh-aw-manifest: %v. Safe update enforcement will treat as empty manifest.", parseErr)
+				workflowLog.Printf("Failed to parse committed gh-aw-manifest: %v. Safe update enforcement will proceed without baseline comparison (all secrets will be considered new).", parseErr)
 			}
 		} else {
-			// No lock file anywhere — this is a brand-new workflow.  Use an empty
-			// (non-nil) manifest so EnforceSafeUpdate applies enforcement and flags
-			// any newly introduced secrets or actions for review.
-			log.Printf("Lock file %s not found (new workflow). Safe update enforcement will use an empty baseline.", lockFile)
-			oldManifest = &GHAWManifest{Version: currentGHAWManifestVersion}
+			workflowLog.Printf("Lock file %s not found in HEAD commit (%v); falling back to filesystem read.", lockFile, readErr)
+			if existingContent, fsErr := os.ReadFile(lockFile); fsErr == nil {
+				if m, parseErr := ExtractGHAWManifestFromLockFile(string(existingContent)); parseErr == nil {
+					oldManifest = m
+					if oldManifest != nil {
+						workflowLog.Printf("Loaded gh-aw-manifest from filesystem: %d secret(s)", len(oldManifest.Secrets))
+					}
+				} else {
+					workflowLog.Printf("Failed to parse filesystem gh-aw-manifest: %v. Safe update enforcement will treat as empty manifest.", parseErr)
+				}
+			} else {
+				// No lock file anywhere — this is a brand-new workflow.  Use an empty
+				// (non-nil) manifest so EnforceSafeUpdate applies enforcement and flags
+				// any newly introduced secrets or actions for review.
+				workflowLog.Printf("Lock file %s not found (new workflow). Safe update enforcement will use an empty baseline.", lockFile)
+				oldManifest = &GHAWManifest{Version: currentGHAWManifestVersion}
+			}
+		}
+		// Keep the first non-nil baseline seen by this compiler instance.
+		// This intentionally does not overwrite an existing cache entry so repeated
+		// compiles in the same process continue to compare against the same trusted
+		// baseline rather than a just-generated local lock file.
+		// Nil baselines (e.g., legacy lock files without gh-aw-manifest) are not
+		// cached so future compiles can pick up a newly available manifest.
+		if oldManifest != nil {
+			if _, ok := c.priorManifests[lockFile]; !ok {
+				c.priorManifests[lockFile] = oldManifest
+			}
 		}
 	}
 
@@ -458,7 +497,7 @@ func (c *Compiler) CompileWorkflowData(workflowData *WorkflowData, markdownPath 
 	}
 
 	// Note: Markdown content size is now handled by splitting into multiple steps in generatePrompt
-	log.Printf("Workflow: %s, Tools: %d", workflowData.Name, len(workflowData.Tools))
+	workflowLog.Printf("Workflow: %s, Tools: %d", workflowData.Name, len(workflowData.Tools))
 
 	// Note: compute-text functionality is now inlined directly in the task job
 	// instead of using a shared action file
@@ -482,7 +521,7 @@ func (c *Compiler) CompileWorkflowData(workflowData *WorkflowData, markdownPath 
 	//
 	// Emitting a warning instead of failing allows compilation to succeed so that the lock
 	// file is written and the agent receives the actionable guidance embedded in the warning.
-	if c.effectiveSafeUpdate(workflowData) {
+	if safeUpdateEnabled {
 		if enforceErr := EnforceSafeUpdate(oldManifest, bodySecrets, bodyActions, workflowData.Redirect); enforceErr != nil {
 			warningMsg := buildSafeUpdateWarningPrompt(enforceErr.Error())
 			c.AddSafeUpdateWarning(warningMsg)

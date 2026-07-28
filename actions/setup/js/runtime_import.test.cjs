@@ -480,6 +480,39 @@ describe("runtime_import", () => {
         expect(evaluateExpression("inputs.missing || 42")).toBe("42");
         expect(evaluateExpression("inputs.missing || true")).toBe("true");
       });
+      describe("aw_context fallback for slash-command event fields", () => {
+        it("should resolve github.event.issue.number from aw_context when item_type is issue", () => {
+          global.context.payload.inputs = { aw_context: JSON.stringify({ item_type: "issue", item_number: 123 }) };
+          expect(evaluateExpression("github.event.issue.number")).toBe("123");
+        });
+        it("should return unresolved for github.event.issue.number when aw_context item_type is discussion", () => {
+          global.context.payload.inputs = { aw_context: JSON.stringify({ item_type: "discussion", item_number: 99 }) };
+          expect(evaluateExpression("github.event.issue.number")).toContain("${{");
+        });
+        it("should resolve github.event.discussion.number from aw_context when item_type is discussion", () => {
+          global.context.payload.inputs = { aw_context: JSON.stringify({ item_type: "discussion", item_number: 99 }) };
+          expect(evaluateExpression("github.event.discussion.number")).toBe("99");
+        });
+        it("should return unresolved for github.event.discussion.number when aw_context item_type is issue", () => {
+          global.context.payload.inputs = { aw_context: JSON.stringify({ item_type: "issue", item_number: 123 }) };
+          expect(evaluateExpression("github.event.discussion.number")).toContain("${{");
+        });
+        it("should resolve github.event.pull_request.number from aw_context when item_type is pull_request", () => {
+          global.context.payload.inputs = { aw_context: JSON.stringify({ item_type: "pull_request", item_number: 7 }) };
+          expect(evaluateExpression("github.event.pull_request.number")).toBe("7");
+        });
+        it("should resolve github.event.comment.id from aw_context when comment_id is present", () => {
+          global.context.payload.inputs = { aw_context: JSON.stringify({ item_type: "issue", item_number: 1, comment_id: 555 }) };
+          expect(evaluateExpression("github.event.comment.id")).toBe("555");
+        });
+        it("should return unresolved for github.event.issue.number when aw_context is absent", () => {
+          expect(evaluateExpression("github.event.issue.number")).toContain("${{");
+        });
+        it("should return unresolved for github.event.issue.number when aw_context is invalid JSON", () => {
+          global.context.payload.inputs = { aw_context: "not-json" };
+          expect(evaluateExpression("github.event.issue.number")).toContain("${{");
+        });
+      });
     }),
     describe("processRuntimeImport", () => {
       (it("should read and return file content", async () => {
@@ -1050,6 +1083,7 @@ describe("runtime_import", () => {
           expect(isSafeExpression("github.event.inputs.branch")).toBe(true);
           expect(isSafeExpression("inputs.version")).toBe(true);
           expect(isSafeExpression("env.NODE_VERSION")).toBe(true);
+          expect(isSafeExpression("experiments.prompt_style")).toBe(true);
         });
 
         it("should reject unsafe expressions", () => {
@@ -1172,6 +1206,69 @@ describe("runtime_import", () => {
           const result = evaluateExpression("github.event.nonexistent.property");
           expect(result).toContain("github.event.nonexistent.property");
         });
+
+        describe("compound || expressions with deterministic env vars (compiler fix)", () => {
+          // These tests verify the runtime side of the compiler/runtime naming fix.
+          // The compiler now emits GH_AW_STEPS_* / GH_AW_INPUTS_* env vars for each
+          // needs.*/steps.*/inputs.* terminal sub-expression of a compound || expression,
+          // so that the recursive evaluator can resolve each operand by its deterministic name.
+
+          it("should resolve compound || when left env var (steps.*) is set", () => {
+            process.env.GH_AW_STEPS_SANITIZED_OUTPUTS_TEXT = "/repo-assist some instruction";
+            try {
+              const result = evaluateExpression("steps.sanitized.outputs.text || inputs.command");
+              expect(result).toBe("/repo-assist some instruction");
+            } finally {
+              delete process.env.GH_AW_STEPS_SANITIZED_OUTPUTS_TEXT;
+            }
+          });
+
+          it("should resolve compound || when only right env var (inputs.*) is set", () => {
+            process.env.GH_AW_INPUTS_COMMAND = "manual dispatch command";
+            try {
+              const result = evaluateExpression("steps.sanitized.outputs.text || inputs.command");
+              expect(result).toBe("manual dispatch command");
+            } finally {
+              delete process.env.GH_AW_INPUTS_COMMAND;
+            }
+          });
+
+          it("should prefer left side when both env vars are set (left-biased || semantics)", () => {
+            process.env.GH_AW_STEPS_SANITIZED_OUTPUTS_TEXT = "slash-command text";
+            process.env.GH_AW_INPUTS_COMMAND = "manual dispatch command";
+            try {
+              const result = evaluateExpression("steps.sanitized.outputs.text || inputs.command");
+              expect(result).toBe("slash-command text");
+            } finally {
+              delete process.env.GH_AW_STEPS_SANITIZED_OUTPUTS_TEXT;
+              delete process.env.GH_AW_INPUTS_COMMAND;
+            }
+          });
+
+          it("should return right-side wrapped expression when neither env var is set", () => {
+            // Both operands are unresolvable. The || evaluator tries left first: left
+            // is unresolved → try right, which is also unresolved → returns ${{ right }}.
+            // This is the pre-fix behaviour for the "neither set" case and is unchanged.
+            const result = evaluateExpression("steps.sanitized.outputs.text || inputs.command");
+            expect(result).toBe("${{ inputs.command }}");
+          });
+
+          it("should resolve compound || with needs.* left and inputs.* right", () => {
+            process.env.GH_AW_NEEDS_BUILD_OUTPUTS_VERSION = "v1.2.3";
+            try {
+              const result = evaluateExpression("needs.build.outputs.version || inputs.version_override");
+              expect(result).toBe("v1.2.3");
+            } finally {
+              delete process.env.GH_AW_NEEDS_BUILD_OUTPUTS_VERSION;
+            }
+          });
+
+          it("should fall back to literal right side when left env var is unset", () => {
+            // inputs.command is not set; right side is a string literal
+            const result = evaluateExpression("inputs.command || 'default-value'");
+            expect(result).toBe("default-value");
+          });
+        });
       });
 
       describe("processExpressions", () => {
@@ -1206,6 +1303,12 @@ describe("runtime_import", () => {
         it("should throw error for unsafe expressions", () => {
           const content = "Token: ${{ secrets.GITHUB_TOKEN }}";
           expect(() => processExpressions(content, "test.md")).toThrow("unauthorized GitHub Actions expressions");
+        });
+
+        it("should preserve experiments expressions for downstream interpolation", () => {
+          const content = "Model: ${{ experiments.subagent_model }}";
+          const result = processExpressions(content, "test.md");
+          expect(result).toBe("Model: ${{ experiments.subagent_model }}");
         });
 
         it("should throw error for multiline expressions", () => {
@@ -1350,6 +1453,51 @@ describe("runtime_import", () => {
 
           const result = await processRuntimeImports("{{#runtime-import outer.md}}", tempDir);
           expect(result).toBe("Outer \nInner  text");
+        });
+
+        it("should deduplicate imports already resolved before recursive workflow self-import", async () => {
+          const sharedDir = path.join(workflowsDir, "shared", "agent");
+          fs.mkdirSync(sharedDir, { recursive: true });
+          fs.writeFileSync(path.join(sharedDir, "foo.md"), "<wiki-context>Shared block</wiki-context>");
+          fs.writeFileSync(path.join(workflowsDir, "my-workflow.md"), "# Workflow\n\n{{#runtime-import shared/agent/foo.md}}\n\nDone.");
+
+          const result = await processRuntimeImports("{{#runtime-import .github/workflows/shared/agent/foo.md}}\n{{#runtime-import .github/workflows/my-workflow.md}}", tempDir);
+
+          expect(result).toBe("<wiki-context>Shared block</wiki-context>\n# Workflow\n\n\n\nDone.");
+          expect(core.info).toHaveBeenCalledWith("Skipping already resolved import for shared/agent/foo.md");
+        });
+
+        it("should fuzz dedup across equivalent recursive self-import path spellings", async () => {
+          const sharedDir = path.join(workflowsDir, "shared", "agent");
+          fs.mkdirSync(sharedDir, { recursive: true });
+          fs.writeFileSync(path.join(sharedDir, "foo.md"), "<wiki-context>Shared block</wiki-context>");
+
+          // Include leading "/" and "//" forms to fuzz root-absolute import normalization.
+          const sharedPathVariants = ["shared/agent/foo.md", "./shared/agent/foo.md", ".github/workflows/shared/agent/foo.md", "/.github/workflows/shared/agent/foo.md", "//.github/workflows/shared/agent/foo.md"];
+          const workflowPathVariants = ["my-workflow.md", ".github/workflows/my-workflow.md", "/.github/workflows/my-workflow.md"];
+
+          // Deterministic pseudo-random generator to keep this test stable and reproducible.
+          let seed = 123456789;
+          const nextRandomIndex = max => {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            return seed % max;
+          };
+
+          for (let i = 0; i < 50; i++) {
+            vi.clearAllMocks();
+            const topLevelPath = sharedPathVariants[nextRandomIndex(sharedPathVariants.length)];
+            const nestedPath = sharedPathVariants[nextRandomIndex(sharedPathVariants.length)];
+            const workflowPath = workflowPathVariants[nextRandomIndex(workflowPathVariants.length)];
+
+            fs.writeFileSync(path.join(workflowsDir, "my-workflow.md"), `# Workflow\n\n{{#runtime-import ${nestedPath}}}\n\nDone.`);
+
+            const result = await processRuntimeImports(`{{#runtime-import ${topLevelPath}}}\n{{#runtime-import ${workflowPath}}}`, tempDir);
+
+            expect(result.match(/<wiki-context>Shared block<\/wiki-context>/g)?.length ?? 0).toBe(1);
+            expect(result).toContain("# Workflow");
+            expect(result).toContain("Done.");
+            expect(core.info.mock.calls.some(([msg]) => String(msg).startsWith("Skipping already resolved import for "))).toBe(true);
+          }
         });
 
         it("should handle deep nesting of imports", async () => {
@@ -1730,17 +1878,60 @@ describe("runtime_import", () => {
       it("should leave plain identifier {{#if condition}} unchanged (no dot)", () => {
         expect(wrapExpressionsInTemplateConditionals("{{#if condition}}body{{/if}}")).toBe("{{#if condition}}body{{/if}}");
       });
+      it("should leave experiments.foo unchanged (not a GitHub Actions root — handled by interpolate_prompt.cjs)", () => {
+        expect(wrapExpressionsInTemplateConditionals("{{#if experiments.foo}}body{{/if}}")).toBe("{{#if experiments.foo}}body{{/if}}");
+      });
+      it('should leave experiments.prompt_style == "concise" unchanged (experiment equality expression)', () => {
+        const input = '{{#if experiments.prompt_style == "concise"}}body{{/if}}';
+        expect(wrapExpressionsInTemplateConditionals(input)).toBe(input);
+      });
     });
 
-    describe("GitHub Actions expressions — must be wrapped", () => {
-      it("should wrap {{#if github.actor}}", () => {
-        expect(wrapExpressionsInTemplateConditionals("{{#if github.actor}}body{{/if}}")).toBe("{{#if ${{ github.actor }} }}body{{/if}}");
+    describe("GitHub Actions expressions — without context — produce falsy condition", () => {
+      it("should produce {{#if }} (falsy) for github.actor when context is unavailable", () => {
+        expect(wrapExpressionsInTemplateConditionals("{{#if github.actor}}body{{/if}}")).toBe("{{#if }}body{{/if}}");
       });
-      it("should wrap {{#if needs.activation.outputs.text}}", () => {
-        expect(wrapExpressionsInTemplateConditionals("{{#if needs.activation.outputs.text}}body{{/if}}")).toBe("{{#if ${{ needs.activation.outputs.text }} }}body{{/if}}");
+      it("should produce {{#if }} (falsy) for needs.activation.outputs.text when env var is absent", () => {
+        expect(wrapExpressionsInTemplateConditionals("{{#if needs.activation.outputs.text}}body{{/if}}")).toBe("{{#if }}body{{/if}}");
       });
-      it("should wrap {{#if steps.foo.outputs.bar}}", () => {
-        expect(wrapExpressionsInTemplateConditionals("{{#if steps.foo.outputs.bar}}body{{/if}}")).toBe("{{#if ${{ steps.foo.outputs.bar }} }}body{{/if}}");
+      it("should produce {{#if }} (falsy) for steps.foo.outputs.bar when env var is absent", () => {
+        expect(wrapExpressionsInTemplateConditionals("{{#if steps.foo.outputs.bar}}body{{/if}}")).toBe("{{#if }}body{{/if}}");
+      });
+    });
+
+    describe("GitHub Actions expressions — with context — produce boolean sentinel", () => {
+      beforeEach(() => {
+        global.context = {
+          actor: "testuser",
+          eventName: "workflow_dispatch",
+          job: "test-job",
+          repo: { owner: "testorg", repo: "testrepo" },
+          runId: 12345,
+          runNumber: 67,
+          workflow: "test-workflow",
+          payload: { inputs: {} },
+        };
+      });
+      afterEach(() => {
+        delete global.context;
+      });
+      it("should produce {{#if true}} (truthy sentinel) for github.actor when actor is set", () => {
+        expect(wrapExpressionsInTemplateConditionals("{{#if github.actor}}body{{/if}}")).toBe("{{#if true}}body{{/if}}");
+      });
+      it("should produce {{#if }} (falsy) for github.event.issue.number when event has no issue", () => {
+        expect(wrapExpressionsInTemplateConditionals("{{#if github.event.issue.number}}body{{/if}}")).toBe("{{#if }}body{{/if}}");
+      });
+      it("should produce {{#if true}} (truthy) for github.event.issue.number when aw_context item_type is issue", () => {
+        global.context.payload.inputs.aw_context = JSON.stringify({ item_type: "issue", item_number: 42 });
+        expect(wrapExpressionsInTemplateConditionals("{{#if github.event.issue.number}}body{{/if}}")).toBe("{{#if true}}body{{/if}}");
+      });
+      it("should produce {{#if }} (falsy) for github.event.issue.number when aw_context item_type is discussion", () => {
+        global.context.payload.inputs.aw_context = JSON.stringify({ item_type: "discussion", item_number: 99 });
+        expect(wrapExpressionsInTemplateConditionals("{{#if github.event.issue.number}}body{{/if}}")).toBe("{{#if }}body{{/if}}");
+      });
+      it("should produce {{#if true}} (truthy) for github.event.discussion.number when aw_context item_type is discussion", () => {
+        global.context.payload.inputs.aw_context = JSON.stringify({ item_type: "discussion", item_number: 99 });
+        expect(wrapExpressionsInTemplateConditionals("{{#if github.event.discussion.number}}body{{/if}}")).toBe("{{#if true}}body{{/if}}");
       });
     });
 
@@ -1772,10 +1963,24 @@ describe("runtime_import", () => {
     });
 
     it("should handle multiple conditionals in one string", () => {
-      const input = "{{#if github.actor}}A{{/if}} and {{#if ...}}B{{/if}}";
-      const result = wrapExpressionsInTemplateConditionals(input);
-      expect(result).toContain("{{#if ${{ github.actor }} }}");
-      expect(result).toContain("{{#if ...}}");
+      global.context = {
+        actor: "testuser",
+        eventName: "workflow_dispatch",
+        job: "test-job",
+        repo: { owner: "testorg", repo: "testrepo" },
+        runId: 12345,
+        runNumber: 67,
+        workflow: "test-workflow",
+        payload: { inputs: {} },
+      };
+      try {
+        const input = "{{#if github.actor}}A{{/if}} and {{#if ...}}B{{/if}}";
+        const result = wrapExpressionsInTemplateConditionals(input);
+        expect(result).toContain("{{#if true}}");
+        expect(result).toContain("{{#if ...}}");
+      } finally {
+        delete global.context;
+      }
     });
   });
 
@@ -1845,12 +2050,26 @@ describe("runtime_import", () => {
       expect(result).toBe(content);
       expect(result).not.toContain("__GH_AW_");
     });
-    it("should convert {{#if github.actor}} to __GH_AW_GITHUB_ACTOR__ placeholder when imported", async () => {
-      const content = "{{#if github.actor}}present{{/if}}";
-      fs.writeFileSync(path.join(workflowsDir2, "actor.md"), content);
-      const result = await processRuntimeImport("actor.md", false, tempDir2);
-      expect(result).toContain("__GH_AW_GITHUB_ACTOR__");
-      expect(result).not.toContain("{{#if github.actor}}");
+    it("should inline evaluate {{#if github.actor}} to the actor value when context is set", async () => {
+      global.context = {
+        actor: "testuser",
+        eventName: "workflow_dispatch",
+        job: "test-job",
+        repo: { owner: "testorg", repo: "testrepo" },
+        runId: 12345,
+        runNumber: 67,
+        workflow: "test-workflow",
+        payload: { inputs: {} },
+      };
+      try {
+        const content = "{{#if github.actor}}present{{/if}}";
+        fs.writeFileSync(path.join(workflowsDir2, "actor.md"), content);
+        const result = await processRuntimeImport("actor.md", false, tempDir2);
+        expect(result).toContain("{{#if true}}");
+        expect(result).not.toContain("{{#if github.actor}}");
+      } finally {
+        delete global.context;
+      }
     });
     it("should preserve inline doc text containing {{#if ...}} exactly (regression test)", async () => {
       const content = "- **Conditional blocks not handled**: `{{#if ...}}` blocks are left in output → fix template processing";

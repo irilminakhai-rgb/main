@@ -1,6 +1,7 @@
 ---
+emoji: "📦"
 name: Daily Model Inventory Checker
-description: Queries model lists from OpenAI, Anthropic, Google, and Copilot APIs daily, then analyzes the combined inventory to propose updates to the builtin model alias mapping
+description: Queries model lists from OpenAI, Anthropic, and Google APIs daily, uses AWF /reflect for Copilot models, then analyzes the combined inventory to propose updates to the builtin model alias mapping
 on:
   schedule:
     - cron: daily
@@ -30,7 +31,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           set -euo pipefail
-          OUT="/tmp/gh-aw/model-inventory/openai"
+          OUT="/tmp/gh-aw/agent/model-inventory/openai"
           mkdir -p "$OUT"
           if [ -z "${OPENAI_API_KEY:-}" ]; then
             echo '{"provider":"openai","error":"OPENAI_API_KEY not set","models":[]}' > "$OUT/models.json"
@@ -64,8 +65,8 @@ jobs:
         with:
           name: openai-models
           path: |
-            /tmp/gh-aw/model-inventory/openai/models.json
-            /tmp/gh-aw/model-inventory/openai/raw.json
+            /tmp/gh-aw/agent/model-inventory/openai/models.json
+            /tmp/gh-aw/agent/model-inventory/openai/raw.json
           if-no-files-found: error
           retention-days: 7
 
@@ -82,7 +83,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
-          OUT="/tmp/gh-aw/model-inventory/anthropic"
+          OUT="/tmp/gh-aw/agent/model-inventory/anthropic"
           mkdir -p "$OUT"
           if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
             echo '{"provider":"anthropic","error":"ANTHROPIC_API_KEY not set","models":[]}' > "$OUT/models.json"
@@ -118,8 +119,8 @@ jobs:
         with:
           name: anthropic-models
           path: |
-            /tmp/gh-aw/model-inventory/anthropic/models.json
-            /tmp/gh-aw/model-inventory/anthropic/raw.json
+            /tmp/gh-aw/agent/model-inventory/anthropic/models.json
+            /tmp/gh-aw/agent/model-inventory/anthropic/raw.json
           if-no-files-found: error
           retention-days: 7
 
@@ -136,7 +137,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
-          OUT="/tmp/gh-aw/model-inventory/gemini"
+          OUT="/tmp/gh-aw/agent/model-inventory/gemini"
           mkdir -p "$OUT"
           if [ -z "${GEMINI_API_KEY:-}" ]; then
             echo '{"provider":"gemini","error":"GEMINI_API_KEY not set","models":[]}' > "$OUT/models.json"
@@ -173,64 +174,8 @@ jobs:
         with:
           name: gemini-models
           path: |
-            /tmp/gh-aw/model-inventory/gemini/models.json
-            /tmp/gh-aw/model-inventory/gemini/raw.json
-          if-no-files-found: error
-          retention-days: 7
-
-  collect_copilot_models:
-    runs-on: ubuntu-latest
-    needs: [activation]
-    permissions:
-      contents: read
-    steps:
-      - name: Fetch Copilot models
-        id: fetch
-        shell: bash
-        env:
-          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          OUT="/tmp/gh-aw/model-inventory/copilot"
-          mkdir -p "$OUT"
-          if [ -z "${COPILOT_GITHUB_TOKEN:-}" ]; then
-            echo '{"provider":"copilot","error":"COPILOT_GITHUB_TOKEN not set","models":[]}' > "$OUT/models.json"
-            echo '{"provider":"copilot","error":"COPILOT_GITHUB_TOKEN not set"}' > "$OUT/raw.json"
-            echo "status=skipped" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          HTTP_STATUS=$(curl -sf -o "$OUT/raw.json" -w "%{http_code}" \
-            -H "Authorization: Bearer $COPILOT_GITHUB_TOKEN" \
-            -H "Copilot-Integration-Id: copilot-chat" \
-            https://api.githubcopilot.com/models) || true
-          if [ "${HTTP_STATUS:-0}" = "200" ]; then
-            jq '{
-              provider: "copilot",
-              models: [
-                .data[] | {
-                  id,
-                  name: (.name // .id),
-                  vendor: (.vendor // null),
-                  version: (.version // null),
-                  capabilities: .capabilities,
-                  billing: .billing
-                }
-              ] | sort_by(.id)
-            }' "$OUT/raw.json" > "$OUT/models.json"
-            echo "status=ok" >> "$GITHUB_OUTPUT"
-          else
-            echo "{\"provider\":\"copilot\",\"error\":\"HTTP $HTTP_STATUS\",\"models\":[]}" > "$OUT/models.json"
-            echo "status=error" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload Copilot artifacts
-        if: always()
-        uses: actions/upload-artifact@v7.0.1
-        with:
-          name: copilot-models
-          path: |
-            /tmp/gh-aw/model-inventory/copilot/models.json
-            /tmp/gh-aw/model-inventory/copilot/raw.json
+            /tmp/gh-aw/agent/model-inventory/gemini/models.json
+            /tmp/gh-aw/agent/model-inventory/gemini/raw.json
           if-no-files-found: error
           retention-days: 7
 
@@ -245,7 +190,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          OUT="/tmp/gh-aw/model-inventory/copilot-billing"
+          OUT="/tmp/gh-aw/agent/model-inventory/copilot-billing"
           mkdir -p "$OUT"
           python3 - <<'PYEOF'
           import json, sys, urllib.request, html.parser
@@ -296,7 +241,7 @@ jobs:
                   html_content = resp.read().decode("utf-8", errors="replace")
           except Exception as e:
               result = {"source": URL, "error": str(e), "headers": [], "models": []}
-              with open("/tmp/gh-aw/model-inventory/copilot-billing/multipliers.json", "w") as f:
+              with open("/tmp/gh-aw/agent/model-inventory/copilot-billing/multipliers.json", "w") as f:
                   json.dump(result, f, indent=2)
               print(f"Error fetching page: {e}", file=sys.stderr)
               sys.exit(0)
@@ -312,7 +257,7 @@ jobs:
                       models.append(entry)
 
           result = {"source": URL, "headers": parser.headers, "models": models}
-          out_path = "/tmp/gh-aw/model-inventory/copilot-billing/multipliers.json"
+          out_path = "/tmp/gh-aw/agent/model-inventory/copilot-billing/multipliers.json"
           with open(out_path, "w") as f:
               json.dump(result, f, indent=2)
           print(f"Extracted {len(models)} model multiplier entries", file=sys.stderr)
@@ -324,7 +269,7 @@ jobs:
         uses: actions/upload-artifact@v7.0.1
         with:
           name: copilot-billing-multipliers
-          path: /tmp/gh-aw/model-inventory/copilot-billing/multipliers.json
+          path: /tmp/gh-aw/agent/model-inventory/copilot-billing/multipliers.json
           if-no-files-found: error
           retention-days: 7
 
@@ -332,13 +277,13 @@ steps:
   - name: Download all model artifacts
     uses: actions/download-artifact@v8.0.1
     with:
-      path: /tmp/gh-aw/model-inventory/artifacts
+      path: /tmp/gh-aw/agent/model-inventory/artifacts
 
   - name: Merge artifacts into combined inventory
     shell: bash
     run: |
-      INVENTORY="/tmp/gh-aw/model-inventory/inventory.json"
-      jq -s '.' /tmp/gh-aw/model-inventory/artifacts/*/models.json > "$INVENTORY"
+      INVENTORY="/tmp/gh-aw/agent/model-inventory/inventory.json"
+      jq -s '.' /tmp/gh-aw/agent/model-inventory/artifacts/*/models.json > "$INVENTORY"
       echo "Combined inventory written to $INVENTORY"
       cat "$INVENTORY"
 
@@ -347,23 +292,7 @@ tools:
   playwright:
     mode: cli
   bash:
-    - "cat /tmp/gh-aw/model-inventory/inventory.json"
-    - "jq . /tmp/gh-aw/model-inventory/inventory.json"
-    - "jq . /tmp/gh-aw/model-inventory/artifacts/*/models.json"
-    - "jq . /tmp/gh-aw/model-inventory/artifacts/*/raw.json"
-    - "jq '[.data[] | keys] | add | unique' /tmp/gh-aw/model-inventory/artifacts/openai-models/raw.json"
-    - "jq '[.data[] | keys] | add | unique' /tmp/gh-aw/model-inventory/artifacts/anthropic-models/raw.json"
-    - "jq '[.models[] | keys] | add | unique' /tmp/gh-aw/model-inventory/artifacts/gemini-models/raw.json"
-    - "jq '[.data[] | keys] | add | unique' /tmp/gh-aw/model-inventory/artifacts/copilot-models/raw.json"
-    - "jq '[.data[] | .capabilities | keys] | add | unique' /tmp/gh-aw/model-inventory/artifacts/copilot-models/raw.json"
-    - "jq '[.data[] | select(.billing != null)] | length' /tmp/gh-aw/model-inventory/artifacts/copilot-models/raw.json"
-    - "jq '.data[] | {id, billing}' /tmp/gh-aw/model-inventory/artifacts/copilot-models/raw.json"
-    - "cat /tmp/gh-aw/model-inventory/artifacts/copilot-billing-multipliers/multipliers.json"
-    - "jq . /tmp/gh-aw/model-inventory/artifacts/copilot-billing-multipliers/multipliers.json"
-    - "jq '.models[]' /tmp/gh-aw/model-inventory/artifacts/copilot-billing-multipliers/multipliers.json"
-    - "find /tmp/gh-aw/model-inventory -type f"
-    - "cat pkg/workflow/data/model_aliases.json"
-    - "cat pkg/cli/data/model_multipliers.json"
+    - "*"
   github:
     toolsets: [default]
 
@@ -376,9 +305,7 @@ safe-outputs:
     close-older-issues: true
 
 imports:
-  - shared/otel.md
-
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # Daily Model Inventory Checker
@@ -391,11 +318,16 @@ updating.
 
 ## Inputs
 
-The pre-job steps have already fetched model lists from each provider's API and merged them into:
+The pre-job steps have already fetched model lists from OpenAI, Anthropic, and Gemini, then merged
+them into:
 
-- Combined inventory: `/tmp/gh-aw/model-inventory/inventory.json`
-- Individual provider files: `/tmp/gh-aw/model-inventory/artifacts/<provider>-models/models.json`
-- Raw provider responses: `/tmp/gh-aw/model-inventory/artifacts/<provider>-models/raw.json`
+- Combined inventory: `/tmp/gh-aw/agent/model-inventory/inventory.json`
+- Individual provider files: `/tmp/gh-aw/agent/model-inventory/artifacts/<provider>-models/models.json`
+- Raw provider responses: `/tmp/gh-aw/agent/model-inventory/artifacts/<provider>-models/raw.json`
+- Copilot live provider metadata: `/tmp/gh-aw/agent/model-inventory/reflect.json` (generated in
+  Step 0 below; filter `.endpoints[] | select(.provider == "copilot") | .models`). If the
+  file contains an `error` field, treat Copilot data as unavailable for this run and
+  continue with the remaining providers.
 
 Each enriched `models.json` entry has the form (fields vary by provider):
 ```json
@@ -412,8 +344,11 @@ Each enriched `models.json` entry has the form (fields vary by provider):
   ]
 }
 ```
-Note: the Copilot API acts as a proxy gateway and serves models from multiple vendors (Anthropic,
-OpenAI, Google). The `vendor` field identifies the underlying provider.
+Note: Copilot model data is fetched during agent execution in Step 0 below because the AWF
+`api-proxy` hostname is only reachable from within the agent Docker network. The fetch
+enriches null models via `models_url` where possible (see `.github/aw/llms.md`). Copilot
+serves models from multiple vendors (Anthropic, OpenAI, Google), and those models may include
+`vendor` metadata.
 
 If a provider's API key was not configured, the entry will have `"error": "... not set"` and an
 empty `models` array. Skip providers with errors or empty model lists.
@@ -443,16 +378,68 @@ The alias pattern syntax is:
 
 ## Task
 
+### Step 0: Fetch Copilot Models from API Proxy
+
+Before loading the inventory, fetch Copilot model metadata from the AWF `api-proxy` `/reflect`
+endpoint from within this agent execution context and write it to:
+`/tmp/gh-aw/agent/model-inventory/reflect.json`.
+
+Run:
+
+```bash
+set -euo pipefail
+OUT="/tmp/gh-aw/agent/model-inventory/reflect.json"
+mkdir -p "$(dirname "$OUT")"
+if ! curl -fsS http://api-proxy:10000/reflect > "$OUT"; then
+  printf '%s' '{"endpoints":[],"error":"reflect endpoint unavailable"}' > "$OUT"
+fi
+# For configured endpoints where /reflect returned null models, fetch directly from
+# models_url (the api-proxy injects auth headers). Mirrors enrichReflectModels() in
+# awf_reflect.cjs — see .github/aw/llms.md for endpoint port/URL reference.
+while IFS= read -r entry; do
+  provider=$(printf '%s' "$entry" | jq -r '.provider')
+  models_url=$(printf '%s' "$entry" | jq -r '.models_url')
+  echo "Fetching models for $provider from $models_url"
+  if raw=$(curl -fsS "$models_url" 2>&1); then
+    ids=$(printf '%s' "$raw" | jq -c '[.data[].id] // empty' 2>&1) || {
+      echo "Warning: failed to parse models response for $provider: $ids"
+      ids=""
+    }
+    if [ -n "$ids" ]; then
+      jq --arg p "$provider" --argjson m "$ids" \
+        '(.endpoints[] | select(.provider == $p) | .models) |= $m' \
+        "$OUT" > "${OUT}.tmp" && mv "${OUT}.tmp" "$OUT"
+      echo "Enriched $provider with $(printf '%s' "$ids" | jq 'length') model(s)"
+    else
+      echo "Warning: no model IDs extracted for $provider"
+    fi
+  else
+    echo "Warning: failed to fetch models_url for $provider ($models_url): $raw"
+  fi
+done < <(jq -c '.endpoints[]? | select(.configured == true and .models == null and .models_url != null)' "$OUT" 2>/dev/null || true)
+echo "Copilot reflect metadata written to $OUT"
+```
+
 ### Step 1: Load and Validate the Inventory
 
-Read the combined inventory from `/tmp/gh-aw/model-inventory/inventory.json`. List the
-providers that returned data and the count of models available from each.
+Read the combined inventory from `/tmp/gh-aw/agent/model-inventory/inventory.json`. Then read
+the `/tmp/gh-aw/agent/model-inventory/reflect.json` file from Step 0 and extract the configured
+`copilot` endpoint (`.endpoints[] | select(.provider == "copilot" and .configured)`).
+
+List the providers that returned data and the count of models available from each, including
+Copilot from the reflect file.
+
+If the reflect file has an `error` field, or contains no `copilot` endpoint, note Copilot as
+unavailable and continue.
 
 ### Step 2: Explore Raw API Fields
 
-For each provider that returned data, examine the raw response from
-`/tmp/gh-aw/model-inventory/artifacts/<provider>-models/raw.json` to identify all available
-fields. Specifically look for:
+For each provider that returned data, examine the raw response to identify all available fields:
+
+- OpenAI / Anthropic / Gemini: `/tmp/gh-aw/agent/model-inventory/artifacts/<provider>-models/raw.json`
+- Copilot: `/tmp/gh-aw/agent/model-inventory/reflect.json` filtered to the `copilot` endpoint object
+
+Specifically look for:
 
 - **Context window metadata**: input/output token limits (e.g. `inputTokenLimit`, `outputTokenLimit`,
   `capabilities.limits.max_context_window_tokens`, `capabilities.limits.max_output_tokens`)
@@ -472,7 +459,7 @@ Read the current built-in multiplier table from `pkg/cli/data/model_multipliers.
 The pre-job step has also fetched the **official GitHub Copilot billing multipliers** from the
 documentation page and stored them as:
 
-- `/tmp/gh-aw/model-inventory/artifacts/copilot-billing-multipliers/multipliers.json`
+- `/tmp/gh-aw/agent/model-inventory/artifacts/copilot-billing-multipliers/multipliers.json`
 
 This file contains the authoritative ET multipliers per model extracted from
 `https://docs.github.com/en/copilot/reference/copilot-billing/model-multipliers-for-annual-plans`,
@@ -484,10 +471,11 @@ failed or returned an empty model list, fall back to the heuristics below.
 
 For each provider's enriched data, attempt to infer or validate the ET multiplier for each model:
 
-1. **Copilot API** — match model names/IDs against the official docs table first. If a match is
-   found, use the `New multiplier` as the authoritative value. Also check `billing.multiplier`
-   (or a similar field) in the raw Copilot API response as a secondary source. Compare both
-   against the matching entry in `model_multipliers.json`. List any discrepancies or missing models.
+1. **Copilot reflect data** — use the `copilot` endpoint's `models` list from
+   `/tmp/gh-aw/agent/model-inventory/reflect.json` as the live model source, then match model
+   names/IDs against the official docs table first. If a match is found,
+   use the `New multiplier` as the authoritative value. Compare against the matching entry in
+   `model_multipliers.json`, and list discrepancies or missing models.
 
 2. **Gemini API** — use `inputTokenLimit` / `outputTokenLimit` as an approximate proxy for model
    complexity (this is an inference heuristic, not a definitive billing mapping).
@@ -504,7 +492,8 @@ For each provider's enriched data, attempt to infer or validate the ET multiplie
 Produce a consolidated multiplier gap table listing:
 - Models present in the live inventory but **missing** from `model_multipliers.json` — include
   the provider name for each model (e.g. "openai", "anthropic", "gemini", "copilot")
-- Models in `model_multipliers.json` that are **no longer returned** by any API (stale)
+- Models in `model_multipliers.json` that are **not currently returned** by live APIs; keep these
+  in the payload as historical entries (do not propose automatic removals)
 - Models where the **inferred multiplier** differs from the stored one
 
 ### Step 4: Identify New or Updated Model Families
@@ -582,9 +571,11 @@ in the enriched `models.json` artifact (context limits, capabilities, billing fi
 |----------|----------|--------------------:|-------|
 | ...      | ...      | ...                 | ...   |
 
-#### Stale entries (no longer returned by any API)
+#### Historical entries not currently returned
 
 List model IDs that appear in `model_multipliers.json` but are absent from all live inventories.
+Treat these as historical records that should remain in the payload unless a human explicitly
+decides to delete them.
 
 #### Inferred vs stored discrepancies
 
@@ -608,7 +599,7 @@ List the complete sorted model IDs for each provider.
 
 ### Notes
 
-Any caveats, stale patterns removed, or aliases that are already well-covered.
+Any caveats, historical entries retained, or aliases that are already well-covered.
 ```
 
 If no updates are needed (all live models are already covered by existing aliases, all

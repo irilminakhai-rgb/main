@@ -23,11 +23,11 @@ var maxConstraintPattern = regexp.MustCompile(`^maximum: got (-?\d+(?:\.\d+)?), 
 //   - "maximum: got 120, want 60" → "must be at most 60 (got 120)"
 func translateSchemaConstraintMessage(message string) string {
 	if m := minConstraintPattern.FindStringSubmatch(message); len(m) == 3 {
-		log.Printf("Translating minimum constraint message: got=%s want=%s", m[1], m[2])
+		parserLog.Printf("Translating minimum constraint message: got=%s want=%s", m[1], m[2])
 		return fmt.Sprintf("must be at least %s (got %s)", m[2], m[1])
 	}
 	if m := maxConstraintPattern.FindStringSubmatch(message); len(m) == 3 {
-		log.Printf("Translating maximum constraint message: got=%s want=%s", m[1], m[2])
+		parserLog.Printf("Translating maximum constraint message: got=%s want=%s", m[1], m[2])
 		return fmt.Sprintf("must be at most %s (got %s)", m[2], m[1])
 	}
 	return message
@@ -35,7 +35,7 @@ func translateSchemaConstraintMessage(message string) string {
 
 // cleanJSONSchemaErrorMessage removes unhelpful prefixes from jsonschema validation errors
 func cleanJSONSchemaErrorMessage(errorMsg string) string {
-	log.Printf("Cleaning JSON schema error message (%d chars)", len(errorMsg))
+	parserLog.Printf("Cleaning JSON schema error message (%d chars)", len(errorMsg))
 	// Split the error message into lines
 	lines := strings.Split(errorMsg, "\n")
 
@@ -86,7 +86,7 @@ func cleanOneOfMessage(message string) string {
 		return message
 	}
 
-	log.Printf("Simplifying oneOf error message (%d lines)", len(strings.Split(message, "\n")))
+	parserLog.Printf("Simplifying oneOf error message (%d lines)", len(strings.Split(message, "\n")))
 	lines := strings.Split(message, "\n")
 	var meaningful []string
 
@@ -250,7 +250,7 @@ func stripAtPathPrefix(line string) string {
 // findFrontmatterBounds finds the start and end indices of frontmatter in file lines
 // Returns: startIdx (-1 if not found), endIdx (-1 if not found), frontmatterContent
 func findFrontmatterBounds(lines []string) (startIdx int, endIdx int, frontmatterContent string) {
-	log.Printf("Finding frontmatter bounds in %d lines", len(lines))
+	parserLog.Printf("Finding frontmatter bounds in %d lines", len(lines))
 	startIdx = -1
 	endIdx = -1
 
@@ -269,7 +269,7 @@ func findFrontmatterBounds(lines []string) (startIdx int, endIdx int, frontmatte
 	}
 
 	if startIdx == -1 {
-		log.Print("No frontmatter opening delimiter found")
+		parserLog.Print("No frontmatter opening delimiter found")
 		return -1, -1, ""
 	}
 
@@ -284,10 +284,10 @@ func findFrontmatterBounds(lines []string) (startIdx int, endIdx int, frontmatte
 
 	if endIdx == -1 {
 		// No closing "---" found
-		log.Print("No frontmatter closing delimiter found")
+		parserLog.Print("No frontmatter closing delimiter found")
 		return -1, -1, ""
 	}
-	log.Printf("Found frontmatter bounds: start=%d end=%d", startIdx, endIdx)
+	parserLog.Printf("Found frontmatter bounds: start=%d end=%d", startIdx, endIdx)
 
 	// Extract frontmatter content between the markers
 	frontmatterLines := lines[startIdx+1 : endIdx]
@@ -341,78 +341,89 @@ func appendKnownFieldValidValuesHint(message string, jsonPath string) (string, b
 	if !strings.Contains(strings.ToLower(message), "unknown propert") {
 		return message, false
 	}
-	log.Printf("Appending known field hint for path: %s", jsonPath)
+	parserLog.Printf("Appending known field hint for path: %s", jsonPath)
 
-	// Find the best matching known path: exact match first, then the longest matching parent.
-	hint, hintOK := knownFieldValidValues[jsonPath]
-	scopes := knownFieldScopes[jsonPath]
-	docsURL := knownFieldDocs[jsonPath]
-	if !hintOK {
-		// Select the longest matching parent path deterministically to avoid
-		// random map iteration order when multiple known paths share a common prefix.
-		bestPath := ""
-		bestLen := 0
-		for path := range knownFieldValidValues {
-			if strings.HasPrefix(jsonPath, path+"/") {
-				if l := len(path); l > bestLen {
-					bestLen = l
-					bestPath = path
-				}
-			}
-		}
-		if bestPath != "" {
-			hint = knownFieldValidValues[bestPath]
-			scopes = knownFieldScopes[bestPath]
-			docsURL = knownFieldDocs[bestPath]
-			hintOK = true
-		}
-	}
+	hint, scopes, docsURL, hintOK := knownFieldHintForPath(jsonPath)
 	if !hintOK {
 		return message, false
 	}
 
 	result := message + " (" + hint + ")"
+	result = appendKnownFieldSuggestions(result, message, scopes)
+	result = appendKnownFieldDocsURL(result, docsURL)
+	return result, true
+}
 
-	// Add "Did you mean?" suggestions when the unknown property name is close to a valid scope.
-	if len(scopes) > 0 {
-		// unknownPropertyPattern has exactly one capture group, so a successful match
-		// returns [fullMatch, captureGroup1], giving len(m) == 2.
-		if m := unknownPropertyPattern.FindStringSubmatch(message); len(m) == 2 {
-			unknownProps := strings.Split(m[1], ", ")
-			var allSuggestions []string
-			for _, prop := range unknownProps {
-				prop = strings.TrimSpace(prop)
-				if prop == "" {
-					continue
-				}
-				// maxClosestMatches is defined in schema_suggestions.go in the same package.
-				closest := FindClosestMatches(prop, scopes, maxClosestMatches)
-				allSuggestions = append(allSuggestions, closest...)
-			}
-			// Deduplicate suggestions
-			seen := make(map[string]bool)
-			var unique []string
-			for _, s := range allSuggestions {
-				if !seen[s] {
-					seen[s] = true
-					unique = append(unique, s)
-				}
-			}
-			if len(unique) == 1 {
-				result = fmt.Sprintf("%s. Did you mean '%s'?", result, unique[0])
-			} else if len(unique) > 1 {
-				result = fmt.Sprintf("%s. Did you mean: %s?", result, strings.Join(unique, ", "))
+func knownFieldHintForPath(jsonPath string) (string, []string, string, bool) {
+	if hint, ok := knownFieldValidValues[jsonPath]; ok {
+		return hint, knownFieldScopes[jsonPath], knownFieldDocs[jsonPath], true
+	}
+	bestPath := findBestKnownFieldParentPath(jsonPath)
+	if bestPath == "" {
+		return "", nil, "", false
+	}
+	return knownFieldValidValues[bestPath], knownFieldScopes[bestPath], knownFieldDocs[bestPath], true
+}
+
+func findBestKnownFieldParentPath(jsonPath string) string {
+	bestPath := ""
+	bestLen := 0
+	for path := range knownFieldValidValues {
+		if strings.HasPrefix(jsonPath, path+"/") {
+			if l := len(path); l > bestLen {
+				bestLen = l
+				bestPath = path
 			}
 		}
 	}
+	return bestPath
+}
 
-	// Append documentation link on the same line to avoid breaking bullet-list formatting
-	// when this message is embedded in "Multiple schema validation failures:" output.
-	if docsURL != "" {
-		result = fmt.Sprintf("%s See: %s", result, docsURL)
+func appendKnownFieldSuggestions(result, message string, scopes []string) string {
+	if len(scopes) == 0 {
+		return result
+	}
+	m := unknownPropertyPattern.FindStringSubmatch(message)
+	if len(m) != 2 {
+		return result
 	}
 
-	return result, true
+	unknownProps := strings.Split(m[1], ", ")
+	unique := uniqueClosestScopeSuggestions(unknownProps, scopes)
+	if len(unique) == 1 {
+		return fmt.Sprintf("%s. Did you mean '%s'?", result, unique[0])
+	}
+	if len(unique) > 1 {
+		return fmt.Sprintf("%s. Did you mean: %s?", result, strings.Join(unique, ", "))
+	}
+	return result
+}
+
+func uniqueClosestScopeSuggestions(unknownProps []string, scopes []string) []string {
+	var allSuggestions []string
+	for _, prop := range unknownProps {
+		prop = strings.TrimSpace(prop)
+		if prop == "" {
+			continue
+		}
+		allSuggestions = append(allSuggestions, FindClosestMatches(prop, scopes, maxClosestMatches)...)
+	}
+	seen := make(map[string]bool)
+	var unique []string
+	for _, s := range allSuggestions {
+		if !seen[s] {
+			seen[s] = true
+			unique = append(unique, s)
+		}
+	}
+	return unique
+}
+
+func appendKnownFieldDocsURL(result, docsURL string) string {
+	if docsURL == "" {
+		return result
+	}
+	return fmt.Sprintf("%s See: %s", result, docsURL)
 }
 
 // rewriteAdditionalPropertiesError rewrites "additional properties not allowed" errors to be more user-friendly
@@ -420,12 +431,11 @@ func rewriteAdditionalPropertiesError(message string) string {
 	// Check if this is an "additional properties not allowed" error
 	if strings.Contains(strings.ToLower(message), "additional propert") && strings.Contains(strings.ToLower(message), "not allowed") {
 		// Extract property names from the message using regex
-		re := regexp.MustCompile(`additional propert(?:y|ies) (.+?) not allowed`)
-		match := re.FindStringSubmatch(message)
+		match := additionalPropertiesPattern.FindStringSubmatch(message)
 
 		if len(match) >= 2 {
 			properties := normalizeAdditionalPropertyList(match[1])
-			log.Printf("Rewriting additional properties error: %s", properties)
+			parserLog.Printf("Rewriting additional properties error: %s", properties)
 
 			if strings.Contains(properties, ",") {
 				return "Unknown properties: " + properties

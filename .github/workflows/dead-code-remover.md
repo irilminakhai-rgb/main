@@ -1,4 +1,5 @@
 ---
+emoji: "🧹"
 description: Daily dead code assessment and removal — identifies unreachable Go functions using static analysis and creates a PR to remove a batch each day
 on:
   schedule: daily
@@ -19,7 +20,7 @@ imports:
       expires: "3d"
       labels: [chore, dead-code]
       reviewers: [copilot]
-  - shared/observability-otlp.md
+  - shared/otlp.md
 network:
   allowed:
     - defaults

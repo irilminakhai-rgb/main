@@ -212,15 +212,31 @@ func parseOptionalStringSliceField(value any, fieldName string) []string {
 	return result
 }
 
-// extractRateLimitConfig extracts the 'rate-limit' field from frontmatter
+// extractRateLimitConfig extracts the rate-limit config from frontmatter.
+// Preferred key: user-rate-limit
+// Legacy key (still accepted): rate-limit
 func (c *Compiler) extractRateLimitConfig(frontmatter map[string]any) *RateLimitConfig {
-	if rateLimitValue, exists := frontmatter["rate-limit"]; exists && rateLimitValue != nil {
+	rateLimitValue, exists := frontmatter["user-rate-limit"]
+	legacyKey := false
+	if !exists || rateLimitValue == nil {
+		rateLimitValue, exists = frontmatter["rate-limit"]
+		legacyKey = exists && rateLimitValue != nil
+	}
+
+	if exists && rateLimitValue != nil {
 		switch v := rateLimitValue.(type) {
 		case map[string]any:
 			config := &RateLimitConfig{}
 
-			// Extract max (default: 5)
-			if maxValue, ok := v["max"]; ok {
+			// Extract max-runs-per-window (default: 5)
+			maxValue, ok := v["max-runs-per-window"]
+			if !ok {
+				maxValue, ok = v["max-runs"]
+			}
+			if !ok {
+				maxValue, ok = v["max"] // legacy compatibility
+			}
+			if ok {
 				switch max := maxValue.(type) {
 				case int:
 					config.Max = max
@@ -281,11 +297,14 @@ func (c *Compiler) extractRateLimitConfig(frontmatter map[string]any) *RateLimit
 				roleLog.Print("No ignored-roles specified, using defaults: admin, maintain, write")
 			}
 
-			roleLog.Printf("Extracted rate-limit config: max=%d, window=%d, events=%v, ignored-roles=%v", config.Max, config.Window, config.Events, config.IgnoredRoles)
+			if legacyKey {
+				roleLog.Print("Extracted legacy rate-limit configuration")
+			}
+			roleLog.Printf("Extracted user-rate-limit config: max=%d, window=%d, events=%v, ignored-roles=%v", config.Max, config.Window, config.Events, config.IgnoredRoles)
 			return config
 		}
 	}
-	roleLog.Print("No rate-limit configuration specified")
+	roleLog.Print("No user-rate-limit configuration specified")
 	return nil
 }
 
@@ -547,6 +566,54 @@ func (c *Compiler) extractSkipRoles(frontmatter map[string]any) []string {
 // Returns nil if skip-bots is not configured
 func (c *Compiler) extractSkipBots(frontmatter map[string]any) []string {
 	return extractSkipField(frontmatter, "skip-bots")
+}
+
+// extractSkipAuthorAssociations extracts the 'skip-author-associations' field from the 'on:' section.
+// The field is an object keyed by event name with values as a string or string array.
+func (c *Compiler) extractSkipAuthorAssociations(frontmatter map[string]any) map[string][]string {
+	onValue, exists := frontmatter["on"]
+	if !exists || onValue == nil {
+		return nil
+	}
+
+	onMap, ok := onValue.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	rawValue, exists := onMap["skip-author-associations"]
+	if !exists || rawValue == nil {
+		return nil
+	}
+
+	rawMap, ok := rawValue.(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	result := make(map[string][]string)
+	for eventName, associationsValue := range rawMap {
+		associations := parseOptionalStringSliceField(associationsValue, "on.skip-author-associations."+eventName)
+		if len(associations) == 0 {
+			continue
+		}
+		normalizedAssociations := make([]string, 0, len(associations))
+		for _, association := range associations {
+			normalized := strings.ToUpper(strings.TrimSpace(association))
+			if normalized != "" {
+				normalizedAssociations = append(normalizedAssociations, normalized)
+			}
+		}
+		if len(normalizedAssociations) == 0 {
+			continue
+		}
+		result[eventName] = sliceutil.Deduplicate(normalizedAssociations)
+	}
+
+	if len(result) == 0 {
+		return nil
+	}
+	return result
 }
 
 // extractAllowBotAuthoredTriggerComment extracts the 'allow-bot-authored-trigger-comment' boolean

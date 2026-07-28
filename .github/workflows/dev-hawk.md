@@ -1,4 +1,5 @@
 ---
+emoji: "🦅"
 name: Dev Hawk
 description: Monitors development workflow activities and provides real-time alerts and insights on pull requests and CI status
 on:
@@ -34,7 +35,7 @@ imports:
     with:
       toolsets: [pull_requests, actions, repos]
   - shared/reporting.md
-  - shared/observability-otlp.md
+  - shared/otlp.md
 features:
   copilot-requests: true
 

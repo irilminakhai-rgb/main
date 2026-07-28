@@ -33,7 +33,7 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 )
 
-var log = logger.New("typeutil:convert")
+var typeutilLog = logger.New("typeutil:convert")
 
 // ParseIntValue strictly parses numeric types (int, int64, uint64, float64) to int,
 // returning (value, true) on success and (0, false) for any unrecognized or
@@ -55,7 +55,7 @@ func ParseIntValue(value any) (int, bool) {
 		// Check for overflow before converting uint64 to int
 		const maxInt = int(^uint(0) >> 1)
 		if v > uint64(maxInt) {
-			log.Printf("uint64 value %d exceeds max int value, returning 0", v)
+			typeutilLog.Printf("uint64 value %d exceeds max int value, returning 0", v)
 			return 0, false
 		}
 		return int(v), true
@@ -63,7 +63,7 @@ func ParseIntValue(value any) (int, bool) {
 		intVal := int(v)
 		// Warn if truncation occurs (value has fractional part)
 		if v != float64(intVal) {
-			log.Printf("Float value %.2f truncated to integer %d", v, intVal)
+			typeutilLog.Printf("Float value %.2f truncated to integer %d", v, intVal)
 		}
 		return intVal, true
 	default:
@@ -102,7 +102,7 @@ func ConvertToInt(val any) int {
 		intVal := int(v)
 		// Warn if truncation occurs (value has fractional part)
 		if v != float64(intVal) {
-			log.Printf("Float value %.2f truncated to integer %d", v, intVal)
+			typeutilLog.Printf("Float value %.2f truncated to integer %d", v, intVal)
 		}
 		return intVal
 	case string:
@@ -144,4 +144,74 @@ func ConvertToFloat(val any) float64 {
 		}
 	}
 	return 0
+}
+
+// LookupMap extracts a map[string]any value from m by key.
+func LookupMap(m map[string]any, key string) (map[string]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+
+	value, ok := m[key]
+	if !ok {
+		return nil, false
+	}
+
+	result, ok := value.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+
+	return result, true
+}
+
+// LookupString extracts a string value from m by key.
+func LookupString(m map[string]any, key string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+
+	value, ok := m[key]
+	if !ok {
+		return "", false
+	}
+
+	result, ok := value.(string)
+	if !ok {
+		return "", false
+	}
+
+	return result, true
+}
+
+// LookupStringPath extracts a nested string value from m by path.
+// It returns ("", false) if any step in the path is missing or has an invalid type.
+func LookupStringPath(m map[string]any, path ...string) (string, bool) {
+	if len(path) == 0 {
+		return "", false
+	}
+
+	current := m
+	for i, key := range path {
+		value, ok := current[key]
+		if !ok {
+			return "", false
+		}
+
+		if i == len(path)-1 {
+			result, ok := value.(string)
+			if !ok {
+				return "", false
+			}
+			return result, true
+		}
+
+		next, ok := value.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		current = next
+	}
+
+	return "", false
 }

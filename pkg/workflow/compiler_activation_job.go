@@ -63,12 +63,17 @@ func (c *Compiler) buildActivationJob(data *WorkflowData, preActivationJobCreate
 		ctx.steps = append(ctx.steps, c.generateScriptModeCleanupStep())
 	}
 
+	permissions, err := c.buildActivationPermissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Job{
 		Name:                       string(constants.ActivationJobName),
 		If:                         ctx.activationCondition,
 		HasWorkflowRunSafetyChecks: workflowRunRepoSafety != "",
 		RunsOn:                     c.formatFrameworkJobRunsOn(data),
-		Permissions:                c.buildActivationPermissions(ctx),
+		Permissions:                permissions,
 		Environment:                c.buildActivationEnvironment(ctx),
 		Steps:                      ctx.steps,
 		Outputs:                    ctx.outputs,
@@ -78,85 +83,50 @@ func (c *Compiler) buildActivationJob(data *WorkflowData, preActivationJobCreate
 
 func addActivationInteractionPermissions(
 	perms *Permissions,
-	onSection string,
-	hasReaction bool,
-	reactionIncludesIssues bool,
-	reactionIncludesPullRequests bool,
-	reactionIncludesDiscussions bool,
-	hasStatusComment bool,
-	statusCommentIncludesIssues bool,
-	statusCommentIncludesPullRequests bool,
-	statusCommentIncludesDiscussions bool,
+	options activationInteractionPermissionsOptions,
 ) {
 	if perms == nil {
 		return
 	}
 	permsMap := make(map[PermissionScope]PermissionLevel)
-	addActivationInteractionPermissionsMap(
-		permsMap,
-		onSection,
-		hasReaction,
-		reactionIncludesIssues,
-		reactionIncludesPullRequests,
-		reactionIncludesDiscussions,
-		hasStatusComment,
-		statusCommentIncludesIssues,
-		statusCommentIncludesPullRequests,
-		statusCommentIncludesDiscussions,
-	)
+	addActivationInteractionPermissionsMap(permsMap, options)
 	for scope, level := range permsMap {
 		perms.Set(scope, level)
 	}
 }
 
+type activationInteractionPermissionsOptions struct {
+	onSection                         string
+	hasReaction                       bool
+	reactionIncludesIssues            bool
+	reactionIncludesPullRequests      bool
+	reactionIncludesDiscussions       bool
+	hasStatusComment                  bool
+	statusCommentIncludesIssues       bool
+	statusCommentIncludesPullRequests bool
+	statusCommentIncludesDiscussions  bool
+}
+
 func addActivationInteractionPermissionsMap(
 	permsMap map[PermissionScope]PermissionLevel,
-	onSection string,
-	hasReaction bool,
-	reactionIncludesIssues bool,
-	reactionIncludesPullRequests bool,
-	reactionIncludesDiscussions bool,
-	hasStatusComment bool,
-	statusCommentIncludesIssues bool,
-	statusCommentIncludesPullRequests bool,
-	statusCommentIncludesDiscussions bool,
+	options activationInteractionPermissionsOptions,
 ) {
-	if !hasReaction && !hasStatusComment {
+	if !options.hasReaction && !options.hasStatusComment {
 		return
 	}
 
 	// Fallback for unit tests or synthetic WorkflowData instances that do not populate the "on" section.
 	// Real compiled workflows always have a populated trigger section.
-	if onSection == "" {
+	if options.onSection == "" {
 		compilerActivationJobLog.Print("Empty on section while computing activation permissions; using broad fallback permissions")
-		addBroadActivationInteractionPermissions(
-			permsMap,
-			hasReaction,
-			reactionIncludesIssues,
-			reactionIncludesPullRequests,
-			reactionIncludesDiscussions,
-			hasStatusComment,
-			statusCommentIncludesIssues,
-			statusCommentIncludesPullRequests,
-			statusCommentIncludesDiscussions,
-		)
+		addBroadActivationInteractionPermissions(permsMap, options)
 		return
 	}
 
-	eventSet, eventSetParsed := activationEventSet(onSection)
+	eventSet, eventSetParsed := activationEventSet(options.onSection)
 	if !eventSetParsed {
 		compilerActivationJobLog.Print("Unable to parse activation trigger events while computing permissions; using broad fallback permissions")
-		addBroadActivationInteractionPermissions(
-			permsMap,
-			hasReaction,
-			reactionIncludesIssues,
-			reactionIncludesPullRequests,
-			reactionIncludesDiscussions,
-			hasStatusComment,
-			statusCommentIncludesIssues,
-			statusCommentIncludesPullRequests,
-			statusCommentIncludesDiscussions,
-		)
+		addBroadActivationInteractionPermissions(permsMap, options)
 		return
 	}
 
@@ -167,10 +137,10 @@ func addActivationInteractionPermissionsMap(
 	hasDiscussionEvent := eventSet["discussion"]
 	hasDiscussionCommentEvent := eventSet["discussion_comment"]
 
-	if hasReaction {
+	if options.hasReaction {
 		// Reactions on issues, issue comments, and pull requests use issues endpoints.
-		needsIssuesWriteForIssueEvents := reactionIncludesIssues && (hasIssuesEvent || hasIssueCommentEvent)
-		needsIssuesWriteForPullRequestEvents := reactionIncludesPullRequests && hasPullRequestEvent
+		needsIssuesWriteForIssueEvents := options.reactionIncludesIssues && (hasIssuesEvent || hasIssueCommentEvent)
+		needsIssuesWriteForPullRequestEvents := options.reactionIncludesPullRequests && hasPullRequestEvent
 		needsIssuesWriteForReaction := needsIssuesWriteForIssueEvents || needsIssuesWriteForPullRequestEvents
 		if needsIssuesWriteForReaction {
 			permsMap[PermissionIssues] = PermissionWrite
@@ -178,23 +148,23 @@ func addActivationInteractionPermissionsMap(
 		// Reactions on pull requests and PR review comments require pull-requests: write.
 		// issue_comment events also fire for PR comments (slash_command with events:[pull_request_comment]
 		// compiles to issue_comment), so pull-requests: write is also needed when issue_comment is present.
-		if reactionIncludesPullRequests && (hasPullRequestEvent || hasPullRequestReviewCommentEvent || hasIssueCommentEvent) {
+		if options.reactionIncludesPullRequests && (hasPullRequestEvent || hasPullRequestReviewCommentEvent || hasIssueCommentEvent) {
 			permsMap[PermissionPullRequests] = PermissionWrite
 		}
 		// Reactions on discussions use GraphQL discussion APIs.
-		if reactionIncludesDiscussions && (hasDiscussionEvent || hasDiscussionCommentEvent) {
+		if options.reactionIncludesDiscussions && (hasDiscussionEvent || hasDiscussionCommentEvent) {
 			permsMap[PermissionDiscussions] = PermissionWrite
 		}
 	}
 
-	if hasStatusComment {
+	if options.hasStatusComment {
 		// Status comments for issue and pull request related events use issue comment endpoints.
-		if (statusCommentIncludesIssues && (hasIssuesEvent || hasIssueCommentEvent)) ||
-			(statusCommentIncludesPullRequests && (hasPullRequestEvent || hasPullRequestReviewCommentEvent)) {
+		if (options.statusCommentIncludesIssues && (hasIssuesEvent || hasIssueCommentEvent)) ||
+			(options.statusCommentIncludesPullRequests && (hasPullRequestEvent || hasPullRequestReviewCommentEvent)) {
 			permsMap[PermissionIssues] = PermissionWrite
 		}
 		// Status comments for discussions use discussion comment APIs and can be disabled via frontmatter.
-		if statusCommentIncludesDiscussions && (hasDiscussionEvent || hasDiscussionCommentEvent) {
+		if options.statusCommentIncludesDiscussions && (hasDiscussionEvent || hasDiscussionCommentEvent) {
 			permsMap[PermissionDiscussions] = PermissionWrite
 		}
 	}
@@ -202,28 +172,21 @@ func addActivationInteractionPermissionsMap(
 
 func addBroadActivationInteractionPermissions(
 	permsMap map[PermissionScope]PermissionLevel,
-	hasReaction bool,
-	reactionIncludesIssues bool,
-	reactionIncludesPullRequests bool,
-	reactionIncludesDiscussions bool,
-	hasStatusComment bool,
-	statusCommentIncludesIssues bool,
-	statusCommentIncludesPullRequests bool,
-	statusCommentIncludesDiscussions bool,
+	options activationInteractionPermissionsOptions,
 ) {
-	if !hasReaction && !hasStatusComment {
+	if !options.hasReaction && !options.hasStatusComment {
 		return
 	}
 
-	needsIssuesWriteForReaction := hasReaction && (reactionIncludesIssues || reactionIncludesPullRequests)
-	needsIssuesWriteForStatusComment := statusCommentIncludesIssues || statusCommentIncludesPullRequests
+	needsIssuesWriteForReaction := options.hasReaction && (options.reactionIncludesIssues || options.reactionIncludesPullRequests)
+	needsIssuesWriteForStatusComment := options.statusCommentIncludesIssues || options.statusCommentIncludesPullRequests
 	if needsIssuesWriteForReaction || needsIssuesWriteForStatusComment {
 		permsMap[PermissionIssues] = PermissionWrite
 	}
-	if hasReaction && reactionIncludesPullRequests {
+	if options.hasReaction && options.reactionIncludesPullRequests {
 		permsMap[PermissionPullRequests] = PermissionWrite
 	}
-	if (hasReaction && reactionIncludesDiscussions) || statusCommentIncludesDiscussions {
+	if (options.hasReaction && options.reactionIncludesDiscussions) || options.statusCommentIncludesDiscussions {
 		permsMap[PermissionDiscussions] = PermissionWrite
 	}
 }
@@ -313,6 +276,34 @@ func isActivationMetadataTriggerField(eventName string) bool {
 	return isMetadataField
 }
 
+// buildCentralizedCommandOnSection builds a synthetic "on" YAML section from command events.
+// Centralized slash_command workflows compile to workflow_dispatch, so their activation job
+// does not expose the original event triggers. This helper reconstructs the equivalent GitHub
+// event names to allow addActivationInteractionPermissionsMap to compute the right permissions.
+func buildCentralizedCommandOnSection(commandEvents []string) string {
+	filteredEvents := FilterCommentEvents(commandEvents)
+	// Map to actual GitHub event names and deduplicate.
+	eventSet := make(map[string]bool)
+	for _, mapping := range filteredEvents {
+		eventSet[GetActualGitHubEventName(mapping.EventName)] = true
+	}
+	if len(eventSet) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("on:\n")
+	// Derive ordering from GetAllCommentEvents to stay consistent with the rest of the codebase.
+	seen := make(map[string]bool)
+	for _, mapping := range GetAllCommentEvents() {
+		name := GetActualGitHubEventName(mapping.EventName)
+		if eventSet[name] && !seen[name] {
+			seen[name] = true
+			b.WriteString("  " + name + ":\n    types: [created]\n")
+		}
+	}
+	return b.String()
+}
+
 // generatePromptInActivationJob generates the prompt creation steps and adds them to the activation job
 // This creates the prompt.txt file that will be uploaded as an artifact and downloaded by the agent job
 // beforeActivationJobs is the list of custom job names that run before (i.e., are dependencies of) activation.
@@ -351,7 +342,7 @@ func (c *Compiler) generateResolveHostRepoStep(data *WorkflowData) string {
 	var step strings.Builder
 	step.WriteString("      - name: Resolve host repo for activation checkout\n")
 	step.WriteString("        id: resolve-host-repo\n")
-	step.WriteString(fmt.Sprintf("        uses: %s\n", getCachedActionPin("actions/github-script", data)))
+	fmt.Fprintf(&step, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
 	step.WriteString("        env:\n")
 	step.WriteString("          JOB_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}\n")
 	step.WriteString("          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}\n")
@@ -426,7 +417,7 @@ func (c *Compiler) generateCheckoutGitHubFolderForActivation(data *WorkflowData)
 			cm.GetCrossRepoTargetRepo(),
 			cm.GetCrossRepoTargetRef(),
 			activationToken,
-			getActionPin,
+			c.getActionPin,
 			extraPaths...,
 		)
 		// When no custom token is configured, GITHUB_TOKEN is scoped to the calling
@@ -446,7 +437,7 @@ func (c *Compiler) generateCheckoutGitHubFolderForActivation(data *WorkflowData)
 	// (plus actions/setup in dev mode). Root instruction files are excluded as they are not needed
 	// during activation. sparse-checkout-cone-mode: true ensures subdirectories are recursively included.
 	compilerActivationJobLog.Print("Adding .github, .agents, and engine-specific dirs to sparse checkout for activation job")
-	return cm.GenerateGitHubFolderCheckoutStep("", "", activationToken, getActionPin, extraPaths...)
+	return cm.GenerateGitHubFolderCheckoutStep("", "", activationToken, c.getActionPin, extraPaths...)
 }
 
 // addSameRepoIfConditionToSteps injects an if: condition into each step that restricts
@@ -507,7 +498,7 @@ func injectIfConditionAfterName(step, condition string) string {
 		fieldIndent = nameIndent + "  "
 	}
 
-	newLines := make([]string, 0, len(lines)+1)
+	newLines := make([]string, 0, safeAllocationCapacity(len(lines), 1))
 	newLines = append(newLines, lines[:nameLineIdx+1]...)
 	newLines = append(newLines, fieldIndent+"if: "+condition)
 	newLines = append(newLines, lines[nameLineIdx+1:]...)

@@ -1,6 +1,7 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
+const childProcess = require("child_process");
 const { randomBytes } = require("crypto");
 const fs = require("fs");
 const { buildWorkflowCallId } = require("./aw_context.cjs");
@@ -100,6 +101,19 @@ function buildAttr(key, value) {
 }
 
 /**
+ * Build an OTLP key-value attribute with an array of string values.
+ * Used for OTel attributes whose type is `string[]`, such as
+ * `gen_ai.response.finish_reasons`.
+ *
+ * @param {string} key
+ * @param {string[]} values
+ * @returns {{ key: string, value: { arrayValue: { values: Array<{ stringValue: string }> } } }}
+ */
+function buildArrayAttr(key, values) {
+  return { key, value: { arrayValue: { values: values.map(v => ({ stringValue: String(v) })) } } };
+}
+
+/**
  * Build the workflow-call identifier for the current run when enough GitHub
  * context is available.
  *
@@ -110,6 +124,17 @@ function buildAttr(key, value) {
  */
 function buildCurrentWorkflowCallId(runId, runAttempt, workflowRef = process.env.GH_AW_CURRENT_WORKFLOW_REF || process.env.GITHUB_WORKFLOW_REF || "") {
   return buildWorkflowCallId(runId, runAttempt, workflowRef);
+}
+
+/**
+ * Parse a strict boolean env var.
+ * @param {string | undefined} value
+ * @returns {boolean | undefined}
+ */
+function parseBooleanEnv(value) {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return undefined;
 }
 
 /**
@@ -136,6 +161,21 @@ function parseSetupAwContext(raw) {
  */
 function readContextString(value) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Resolve the engine identifier from aw_info.json, aw_context propagation, or env vars.
+ *
+ * Priority:
+ * 1. `awInfo.engine_id` – set by generate_aw_info.cjs on the agent job
+ * 2. `awInfo.context.engine_id` – propagated via aw_context for auxiliary / dispatched jobs
+ * 3. `process.env.GH_AW_INFO_ENGINE_ID` – workflow-injected env var fallback
+ *
+ * @param {object} awInfo
+ * @returns {string}
+ */
+function resolveEngineId(awInfo) {
+  return readContextString(awInfo.engine_id) || readContextString(awInfo.context?.engine_id) || process.env.GH_AW_INFO_ENGINE_ID || "";
 }
 
 /**
@@ -299,16 +339,42 @@ function buildOTLPResourceAttributes(serviceName, scopeVersion, resourceAttribut
  *   sha?: string,
  *   job?: string,
  *   workflowRef?: string,
+ *   actorId?: string,
+ *   runnerOs?: string,
+ *   runnerArch?: string,
+ *   runnerName?: string,
+ *   runnerEnvironment?: string,
+ *   awfVersion?: string,
+ *   awmgVersion?: string,
  *   staged: boolean,
  *   runAttempt?: string,
  * }} ctx
  * @returns {Array<{key: string, value: object}>}
  */
-function buildGitHubActionsResourceAttributes({ repository, runId, eventName = "", ref = "", refName = "", headRef = "", sha = "", job = "", workflowRef = "", staged, runAttempt = "1" }) {
+function buildGitHubActionsResourceAttributes({
+  repository,
+  runId,
+  eventName = "",
+  ref = "",
+  refName = "",
+  headRef = "",
+  sha = "",
+  job = "",
+  workflowRef = "",
+  actorId = "",
+  runnerOs = "",
+  runnerArch = "",
+  runnerName = "",
+  runnerEnvironment = "",
+  awfVersion = "",
+  awmgVersion = "",
+  staged,
+  runAttempt = "1",
+}) {
   const resourceAttributes = [buildAttr("github.repository", repository), buildAttr("github.run_id", runId), buildAttr("github.run_attempt", runAttempt)];
-  if (repository && runId && repository.includes("/")) {
-    const [owner, repo] = repository.split("/");
-    resourceAttributes.push(buildAttr("github.actions.run_url", buildWorkflowRunUrl({ runId }, { owner, repo })));
+  const runUrlAttr = buildGitHubActionsRunUrlAttribute(repository, runId);
+  if (runUrlAttr) {
+    resourceAttributes.push(runUrlAttr);
   }
   if (eventName) {
     resourceAttributes.push(buildAttr("github.event_name", eventName));
@@ -331,8 +397,44 @@ function buildGitHubActionsResourceAttributes({ repository, runId, eventName = "
   if (workflowRef) {
     resourceAttributes.push(buildAttr("github.workflow_ref", workflowRef));
   }
+  if (actorId) {
+    resourceAttributes.push(buildAttr("github.actor_id", actorId));
+  }
+  if (runnerOs) {
+    resourceAttributes.push(buildAttr("runner.os", runnerOs));
+  }
+  if (runnerArch) {
+    resourceAttributes.push(buildAttr("runner.arch", runnerArch));
+  }
+  if (runnerName) {
+    resourceAttributes.push(buildAttr("runner.name", runnerName));
+  }
+  if (runnerEnvironment) {
+    resourceAttributes.push(buildAttr("runner.environment", runnerEnvironment));
+  }
+  if (awfVersion) {
+    resourceAttributes.push(buildAttr("gh-aw.awf.version", awfVersion));
+  }
+  if (awmgVersion) {
+    resourceAttributes.push(buildAttr("gh-aw.awmg.version", awmgVersion));
+  }
   resourceAttributes.push(buildAttr("deployment.environment", staged ? "staging" : "production"));
   return resourceAttributes;
+}
+
+/**
+ * Build github.actions.run_url attribute when repository and run ID are available.
+ *
+ * @param {string} repository
+ * @param {string} runId
+ * @returns {{ key: string, value: object } | null}
+ */
+function buildGitHubActionsRunUrlAttribute(repository, runId) {
+  if (!repository || !runId || !repository.includes("/")) {
+    return null;
+  }
+  const [owner, repo] = repository.split("/");
+  return buildAttr("github.actions.run_url", buildWorkflowRunUrl({ runId }, { owner, repo }));
 }
 
 /**
@@ -481,6 +583,55 @@ function buildExperimentAttributes(assignments) {
 }
 
 // ---------------------------------------------------------------------------
+// Custom OTLP attributes (GH_AW_OTLP_ATTRIBUTES)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse the GH_AW_OTLP_ATTRIBUTES environment variable into a plain object.
+ * The variable is a JSON-encoded `Record<string, string>` injected by the
+ * gh-aw compiler from the `observability.otlp.attributes` frontmatter field.
+ * Returns null when the variable is absent, empty, or not valid JSON.
+ *
+ * @returns {Record<string, string> | null}
+ */
+function parseOTLPCustomAttributes() {
+  const raw = process.env.GH_AW_OTLP_ATTRIBUTES;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return /** @type {Record<string, string>} */ parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build additional OTLP attribute objects from the GH_AW_OTLP_ATTRIBUTES
+ * environment variable.
+ *
+ * Attribute values are used as-is (use GitHub Actions expressions like
+ * `${{ vars.MY_VALUE }}` in workflow frontmatter for dynamic values).
+ * Attributes whose value is an empty string are omitted.  When no custom
+ * attributes are configured, an empty array is returned.
+ *
+ * @returns {Array<{key: string, value: object}>}
+ */
+function buildCustomOTLPAttributes() {
+  const customDefs = parseOTLPCustomAttributes();
+  if (!customDefs) return [];
+
+  const result = [];
+  for (const [key, value] of Object.entries(customDefs)) {
+    if (typeof key !== "string" || !key || typeof value !== "string") continue;
+    if (value !== "") {
+      result.push(buildAttr(key, value));
+    }
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // HTTP transport
 // ---------------------------------------------------------------------------
 
@@ -509,6 +660,65 @@ function parseOTLPHeaders(raw) {
     if (key) result[key] = value;
   }
   return result;
+}
+
+/**
+ * Determine whether OTLP export should use a proxy-aware transport.
+ * Native Node fetch does not honor proxy environment variables by default.
+ *
+ * @param {string} endpoint
+ * @returns {boolean}
+ */
+function hasProxyConfigured(endpoint) {
+  const isHTTPS = /^https:/i.test(endpoint);
+  if (isHTTPS) {
+    return Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy);
+  }
+  return Boolean(process.env.HTTP_PROXY || process.env.http_proxy || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy);
+}
+
+/**
+ * Send OTLP through curl so standard proxy environment variables are honored.
+ *
+ * @param {string} url
+ * @param {Record<string, string>} headers
+ * @param {string} body
+ * @returns {{ ok: boolean, status: number, statusText: string }}
+ */
+function sendOTLPViaCurl(url, headers, body) {
+  /** @type {string[]} */
+  const args = ["--silent", "--show-error", "--location", "--output", "/dev/null", "--write-out", "%{http_code}", "--request", "POST", "--data-binary", "@-"];
+
+  for (const [key, value] of Object.entries(headers)) {
+    args.push("--header", `${key}: ${value}`);
+  }
+  args.push(url);
+
+  const result = childProcess.spawnSync("curl", args, {
+    encoding: "utf8",
+    input: body,
+    maxBuffer: 1024 * 1024,
+    timeout: 15_000,
+  });
+
+  if (result.error) {
+    throw result.error;
+  }
+
+  const status = Number.parseInt((result.stdout || "").trim(), 10);
+  if (Number.isInteger(status)) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: result.status === 0 ? "OK" : (result.stderr || "curl failed").trim() || "curl failed",
+    };
+  }
+
+  return {
+    ok: false,
+    status: 0,
+    statusText: (result.stderr || "curl failed").trim() || "curl failed",
+  };
 }
 
 /**
@@ -602,6 +812,46 @@ function sanitizeOTLPPayload(payload) {
   };
 }
 
+/**
+ * Sanitize persisted OTLP export failure reasons before they are mirrored into
+ * JSONL artifacts or exported on conclusion spans.
+ *
+ * @param {string} reason
+ * @returns {string}
+ */
+function sanitizeOTLPExportErrorReason(reason) {
+  return reason
+    .trim()
+    .replace(/\bhttps?:\/\/[^\s"'`<>]+/gi, REDACTED)
+    .slice(0, MAX_ATTR_VALUE_LENGTH);
+}
+
+/**
+ * @param {{ ok: boolean, status?: number, statusText?: string }} response
+ * @returns {string}
+ */
+function getOTLPExportFailureReason(response) {
+  const statusText = typeof response.statusText === "string" ? response.statusText.trim() : "";
+  if (statusText && !(response.ok === false && /^ok$/i.test(statusText))) {
+    return statusText;
+  }
+  const status = typeof response.status === "number" ? response.status : 0;
+  return Number.isInteger(status) && status > 0 ? `HTTP ${status}` : "HTTP request failed";
+}
+
+/**
+ * @param {{ status?: number }} response
+ * @param {string} reason
+ * @returns {string}
+ */
+function formatOTLPExportFailureMessage(response, reason) {
+  if (reason.startsWith("HTTP ")) {
+    return reason;
+  }
+  const status = typeof response.status === "number" ? response.status : 0;
+  return Number.isInteger(status) && status > 0 ? `HTTP ${status} ${reason}` : reason;
+}
+
 // ---------------------------------------------------------------------------
 // Multi-endpoint support
 // ---------------------------------------------------------------------------
@@ -610,6 +860,13 @@ function sanitizeOTLPPayload(payload) {
  * @typedef {Object} OTLPEndpointEntry
  * @property {string} url      - OTLP base URL (e.g. https://traces.example.com:4317)
  * @property {string} [headers] - Per-endpoint headers in "key=value,key=value" format
+ */
+
+/**
+ * @typedef {Object} OTLPExportErrorDetail
+ * @property {string} host
+ * @property {number} [status]
+ * @property {string} reason
  */
 
 /**
@@ -702,25 +959,33 @@ async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 1
   const rawHeaders = headersOverride !== undefined ? headersOverride : process.env.OTEL_EXPORTER_OTLP_HEADERS || "";
   const extraHeaders = parseOTLPHeaders(rawHeaders);
   const headers = { "Content-Type": "application/json", ...extraHeaders };
+  const sanitizedBody = JSON.stringify(sanitizeOTLPPayload(payload));
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (attempt > 0) {
       await new Promise(resolve => setTimeout(resolve, baseDelayMs * 2 ** (attempt - 1)));
     }
     try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(sanitizeOTLPPayload(payload)),
-      });
+      const response = hasProxyConfigured(endpoint)
+        ? sendOTLPViaCurl(url, headers, sanitizedBody)
+        : await fetch(url, {
+            method: "POST",
+            headers,
+            body: sanitizedBody,
+          });
       if (response.ok) {
         return;
       }
-      const msg = `HTTP ${response.status} ${response.statusText}`;
+      const reason = getOTLPExportFailureReason(response);
+      const msg = formatOTLPExportFailureMessage(response, reason);
       if (attempt < maxRetries) {
         console.warn(`OTLP export attempt ${attempt + 1}/${maxRetries + 1} failed: ${msg}, retrying…`);
       } else {
         console.warn(`OTLP export failed after ${maxRetries + 1} attempts: ${msg}`);
-        recordOTLPExportError();
+        recordOTLPExportError({
+          endpoint,
+          ...(Number.isInteger(response.status) && response.status > 0 ? { status: response.status } : {}),
+          reason,
+        });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -728,7 +993,7 @@ async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 1
         console.warn(`OTLP export attempt ${attempt + 1}/${maxRetries + 1} error: ${msg}, retrying…`);
       } else {
         console.warn(`OTLP export error after ${maxRetries + 1} attempts: ${msg}`);
-        recordOTLPExportError();
+        recordOTLPExportError({ endpoint, reason: msg });
       }
     }
   }
@@ -778,6 +1043,10 @@ function isValidSpanId(id) {
  *   and if none of those are set a new random trace ID is generated.
  *   Pass the `trace-id` output of the activation job setup step to correlate all
  *   subsequent job spans under the same trace.
+ * @property {string} [parentSpanId] - Parent span ID to use for setup-span nesting.
+ *   When omitted the value is taken from the `INPUT_PARENT_SPAN_ID` environment variable
+ *   (the `parent-span-id` action input); if that is also absent the
+ *   `otel_parent_span_id` field from `aw_info.context` is used.
  */
 
 /**
@@ -785,7 +1054,7 @@ function isValidSpanId(id) {
  * is configured) to the configured OTLP endpoint.
  *
  * This is designed to be called from `actions/setup/index.js` immediately after
- * the setup script completes.  It always returns `{ traceId, spanId }` so callers
+ * the setup script completes.  It always returns `{ traceId, spanId, parentSpanId }` so callers
  * can expose the trace ID as an action output and write both values to `$GITHUB_ENV`
  * for downstream step correlation — even when `OTEL_EXPORTER_OTLP_ENDPOINT` is not
  * set (no span is sent in that case).
@@ -796,6 +1065,7 @@ function isValidSpanId(id) {
  * - `OTEL_SERVICE_NAME`            – service name (defaults to "gh-aw")
  * - `INPUT_JOB_NAME`               – job name passed via the `job-name` action input
  * - `INPUT_TRACE_ID`               – optional trace ID passed via the `trace-id` action input
+ * - `INPUT_PARENT_SPAN_ID`         – optional parent span ID passed via the `parent-span-id` action input
  * - `GH_AW_INFO_WORKFLOW_NAME`     – workflow name injected by the gh-aw compiler
  * - `GH_AW_INFO_ENGINE_ID`         – engine ID injected by the gh-aw compiler
  * - `GITHUB_RUN_ID`                – GitHub Actions run ID
@@ -813,7 +1083,7 @@ function isValidSpanId(id) {
  *   (and specific comment) that triggered the workflow
  *
  * @param {SendJobSetupSpanOptions} [options]
- * @returns {Promise<{ traceId: string, spanId: string }>} The trace and span IDs used.
+ * @returns {Promise<{ traceId: string, spanId: string, parentSpanId: string }>} The trace/span IDs used and resolved parent span ID.
  */
 async function sendJobSetupSpan(options = {}) {
   // Resolve the trace ID before the early-return so it is always available as
@@ -823,6 +1093,7 @@ async function sendJobSetupSpan(options = {}) {
 
   // Validate options.traceId if supplied; callers may pass raw user input.
   const optionsTraceId = options.traceId && isValidTraceId(options.traceId) ? options.traceId : "";
+  const optionsParentSpanId = options.parentSpanId && isValidSpanId(options.parentSpanId) ? options.parentSpanId : "";
 
   // Normalize INPUT_TRACE_ID to lowercase before validating: OTLP requires lowercase
   // hex, but trace IDs pasted from external tools may use uppercase characters.
@@ -830,6 +1101,8 @@ async function sendJobSetupSpan(options = {}) {
   // input name hyphen instead of converting it to an underscore.
   const rawInputTraceId = (process.env.INPUT_TRACE_ID || process.env["INPUT_TRACE-ID"] || "").trim().toLowerCase();
   const inputTraceId = isValidTraceId(rawInputTraceId) ? rawInputTraceId : "";
+  const rawInputParentSpanId = (process.env.INPUT_PARENT_SPAN_ID || process.env["INPUT_PARENT-SPAN-ID"] || "").trim().toLowerCase();
+  const inputParentSpanId = isValidSpanId(rawInputParentSpanId) ? rawInputParentSpanId : "";
 
   // When this job was dispatched by a parent workflow, the parent's trace ID is
   // propagated via aw_context.otel_trace_id → aw_info.context.otel_trace_id so that
@@ -851,8 +1124,14 @@ async function sendJobSetupSpan(options = {}) {
   const itemNumber = typeof awInfo.context?.item_number === "string" ? awInfo.context.item_number : "";
   const triggerLabel = typeof awInfo.context?.trigger_label === "string" ? awInfo.context.trigger_label : "";
   const commentId = typeof awInfo.context?.comment_id === "string" ? awInfo.context.comment_id : "";
+  const frontmatterSource = (typeof awInfo.frontmatter_source === "string" ? awInfo.frontmatter_source : "") || process.env.GH_AW_INFO_FRONTMATTER_SOURCE || "";
+  const frontmatterEmoji = (typeof awInfo.frontmatter_emoji === "string" ? awInfo.frontmatter_emoji : "") || process.env.GH_AW_INFO_FRONTMATTER_EMOJI || "";
+  const awfVersion = (typeof awInfo.awf_version === "string" ? awInfo.awf_version : "") || process.env.GH_AW_INFO_AWF_VERSION || "";
+  const awmgVersion = (typeof awInfo.awmg_version === "string" ? awInfo.awmg_version : "") || process.env.GH_AW_INFO_AWMG_VERSION || "";
+  const bodyModified = typeof awInfo.body_modified === "boolean" ? awInfo.body_modified : parseBooleanEnv(process.env.GH_AW_INFO_BODY_MODIFIED);
 
   const traceId = optionsTraceId || inputTraceId || contextTraceId || generateTraceId();
+  const parentSpanId = optionsParentSpanId || inputParentSpanId || contextParentSpanId || "";
 
   // Always generate a span ID so it can be written to GITHUB_ENV as
   // GITHUB_AW_OTEL_PARENT_SPAN_ID even when OTLP is not configured, allowing downstream
@@ -867,7 +1146,7 @@ async function sendJobSetupSpan(options = {}) {
   const serviceName = process.env.OTEL_SERVICE_NAME || "gh-aw";
   const jobName = process.env.INPUT_JOB_NAME || "";
   const workflowName = process.env.GH_AW_INFO_WORKFLOW_NAME || process.env.GH_AW_SETUP_WORKFLOW_NAME || process.env.GITHUB_WORKFLOW || "";
-  const engineId = process.env.GH_AW_INFO_ENGINE_ID || "";
+  const engineId = resolveEngineId(awInfo);
   const runId = process.env.GITHUB_RUN_ID || "";
   const runAttempt = process.env.GITHUB_RUN_ATTEMPT || "1";
   const actor = process.env.GITHUB_ACTOR || "";
@@ -879,6 +1158,12 @@ async function sendJobSetupSpan(options = {}) {
   const sha = process.env.GITHUB_SHA || "";
   const job = process.env.GITHUB_JOB || "";
   const workflowRef = process.env.GH_AW_CURRENT_WORKFLOW_REF || process.env.GITHUB_WORKFLOW_REF || "";
+  const actorId = process.env.GITHUB_ACTOR_ID || "";
+  const runnerOs = process.env.RUNNER_OS || "";
+  const runnerArch = process.env.RUNNER_ARCH || "";
+  const runnerName = process.env.RUNNER_NAME || "";
+  const runnerEnvironment = process.env.RUNNER_ENVIRONMENT || "";
+  const scopeVersion = process.env.GH_AW_INFO_VERSION || process.env.GH_AW_INFO_CLI_VERSION || process.env.GITHUB_SHA || "unknown";
 
   const attributes = [
     buildAttr("gh-aw.job.name", jobName),
@@ -888,8 +1173,17 @@ async function sendJobSetupSpan(options = {}) {
     buildAttr("gh-aw.run.actor", actor),
     buildAttr("gh-aw.repository", repository),
   ];
+  const runUrlAttr = buildGitHubActionsRunUrlAttribute(repository, runId);
+  if (runUrlAttr) {
+    attributes.push(runUrlAttr);
+  }
+  if (scopeVersion !== "unknown") {
+    attributes.push(buildAttr("gh-aw.cli.version", scopeVersion));
+  }
 
   if (engineId) {
+    const genAiSystem = ENGINE_TO_SYSTEM_MAP[engineId] || engineId;
+    attributes.push(buildAttr("gen_ai.system", genAiSystem));
     attributes.push(buildAttr("gh-aw.engine.id", engineId));
   }
   if (eventName) {
@@ -912,24 +1206,48 @@ async function sendJobSetupSpan(options = {}) {
   if (itemNumber) attributes.push(buildAttr("gh-aw.trigger.item_number", itemNumber));
   if (triggerLabel) attributes.push(buildAttr("gh-aw.trigger.label", triggerLabel));
   if (commentId) attributes.push(buildAttr("gh-aw.trigger.comment_id", commentId));
+  if (frontmatterSource) attributes.push(buildAttr("gh-aw.frontmatter.source", frontmatterSource));
+  if (frontmatterEmoji) attributes.push(buildAttr("gh-aw.frontmatter.emoji", frontmatterEmoji));
+  if (typeof bodyModified === "boolean") attributes.push(buildAttr("gh-aw.frontmatter.body_modified", bodyModified));
 
   // Include experiment assignments so each span can be correlated with the
   // A/B variant selected for this run (written by pick_experiment.cjs).
   const experimentAssignments = readExperimentAssignments();
   attributes.push(...buildExperimentAttributes(experimentAssignments));
   attributes.push(...buildEpisodeAttributesFromContext(awInfo, runId, runAttempt));
+  // Append user-defined custom attributes from observability.otlp.attributes.
+  attributes.push(...buildCustomOTLPAttributes());
 
-  const resourceAttributes = buildGitHubActionsResourceAttributes({ repository, runId, eventName, ref, refName, headRef, sha, job, workflowRef, staged, runAttempt });
+  const resourceAttributes = buildGitHubActionsResourceAttributes({
+    repository,
+    runId,
+    eventName,
+    ref,
+    refName,
+    headRef,
+    sha,
+    job,
+    workflowRef,
+    actorId,
+    runnerOs,
+    runnerArch,
+    runnerName,
+    runnerEnvironment,
+    awfVersion,
+    awmgVersion,
+    staged,
+    runAttempt,
+  });
 
   const payload = buildOTLPPayload({
     traceId,
     spanId,
-    ...(contextParentSpanId ? { parentSpanId: contextParentSpanId } : {}),
+    ...(parentSpanId ? { parentSpanId } : {}),
     spanName: jobName ? `gh-aw.${jobName}.setup` : "gh-aw.job.setup",
     startMs,
     endMs,
     serviceName,
-    scopeVersion: process.env.GH_AW_INFO_VERSION || "unknown",
+    scopeVersion,
     attributes,
     resourceAttributes,
   });
@@ -939,12 +1257,12 @@ async function sendJobSetupSpan(options = {}) {
 
   const endpoints = parseOTLPEndpoints();
   if (endpoints.length === 0) {
-    return { traceId, spanId };
+    return { traceId, spanId, parentSpanId };
   }
 
   // Pass skipJSONL: true so sendOTLPToAllEndpoints/sendOTLPSpan don't double-write the mirror.
   await sendOTLPToAllEndpoints(endpoints, payload, { skipJSONL: true });
-  return { traceId, spanId };
+  return { traceId, spanId, parentSpanId };
 }
 
 // ---------------------------------------------------------------------------
@@ -979,6 +1297,12 @@ const GITHUB_RATE_LIMITS_JSONL_PATH = "/tmp/gh-aw/github_rate_limits.jsonl";
  * @type {string}
  */
 const OTLP_EXPORT_ERRORS_PATH = "/tmp/gh-aw/otlp-export-errors.count";
+
+/**
+ * Path to the persisted OTLP export failure detail log.
+ * @type {string}
+ */
+const OTLP_EXPORT_ERROR_DETAILS_PATH = "/tmp/gh-aw/otlp-export-errors.jsonl";
 
 /**
  * Path to the agent stdio log file.
@@ -1031,14 +1355,158 @@ function readOTLPExportErrorCount() {
 }
 
 /**
+ * Extract a collector host label from an OTLP endpoint URL.
+ *
+ * @param {string} endpoint
+ * @returns {string}
+ */
+function getOTLPExportErrorHost(endpoint) {
+  try {
+    const parsed = new URL(endpoint);
+    return parsed.host || endpoint;
+  } catch {
+    return endpoint.replace(/^[a-z]+:\/\//i, "").replace(/\/.*$/, "") || endpoint;
+  }
+}
+
+/**
+ * @param {unknown} status
+ * @returns {status is number}
+ */
+function isValidOTLPExportErrorStatus(status) {
+  return typeof status === "number" && Number.isInteger(status) && status > 0;
+}
+
+/**
+ * @param {unknown} entry
+ * @returns {entry is OTLPExportErrorDetail}
+ */
+function isValidOTLPExportErrorDetail(entry) {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    return false;
+  }
+  const candidate = /** @type {Record<string, unknown>} */ entry;
+  return typeof candidate["host"] === "string" && candidate["host"].trim() !== "" && typeof candidate["reason"] === "string" && candidate["reason"].trim() !== "";
+}
+
+/**
+ * @param {OTLPExportErrorDetail} detail
+ * @returns {OTLPExportErrorDetail}
+ */
+function normalizeOTLPExportErrorDetail(detail) {
+  return {
+    host: detail.host.trim(),
+    ...(isValidOTLPExportErrorStatus(detail.status) ? { status: detail.status } : {}),
+    reason: sanitizeOTLPExportErrorReason(detail.reason),
+  };
+}
+
+/**
+ * Read persisted OTLP export failure details.
+ *
+ * @returns {OTLPExportErrorDetail[]}
+ */
+function readOTLPExportErrorDetails() {
+  try {
+    const content = fs.readFileSync(OTLP_EXPORT_ERROR_DETAILS_PATH, "utf8");
+    /** @type {OTLPExportErrorDetail[]} */
+    const details = [];
+    for (const rawLine of content.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) {
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(line);
+        if (isValidOTLPExportErrorDetail(parsed)) {
+          details.push(normalizeOTLPExportErrorDetail(parsed));
+        }
+      } catch {
+        // Ignore malformed and partially written JSONL lines.
+      }
+    }
+    return details;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * @param {OTLPExportErrorDetail} detail
+ * @returns {string}
+ */
+function formatOTLPExportErrorDetail(detail) {
+  return `${detail.host}${isValidOTLPExportErrorStatus(detail.status) ? ` status=${detail.status}` : ""} reason=${detail.reason}`;
+}
+
+/**
+ * Format persisted OTLP export failure details for a conclusion span attribute.
+ *
+ * @returns {string}
+ */
+function formatOTLPExportErrorDetails() {
+  const details = readOTLPExportErrorDetails();
+  if (details.length === 0) {
+    return "";
+  }
+  const formattedDetails = details.map(formatOTLPExportErrorDetail);
+  let summary = "";
+
+  for (let i = 0; i < formattedDetails.length; i++) {
+    const entry = formattedDetails[i];
+    const candidate = summary ? `${summary} | ${entry}` : entry;
+    if (candidate.length <= MAX_ATTR_VALUE_LENGTH) {
+      summary = candidate;
+      continue;
+    }
+
+    const remaining = formattedDetails.length - i;
+    const suffix = summary && remaining > 0 ? ` | … (+${remaining} more)` : "";
+    if (summary && summary.length + suffix.length <= MAX_ATTR_VALUE_LENGTH) {
+      return summary + suffix;
+    }
+
+    if (!summary) {
+      const prefix = `${details[i].host}${isValidOTLPExportErrorStatus(details[i].status) ? ` status=${details[i].status}` : ""} reason=`;
+      const available = Math.max(0, MAX_ATTR_VALUE_LENGTH - prefix.length - 1);
+      const truncatedReason = available > 0 ? `${details[i].reason.slice(0, available)}…` : "…";
+      return `${prefix}${truncatedReason}`;
+    }
+
+    return summary;
+  }
+
+  return summary;
+}
+
+/**
  * Persist one additional OTLP export failure.
  *
+ * @param {{ endpoint?: string, status?: number, reason?: string }} [detail]
  * @returns {void}
  */
-function recordOTLPExportError() {
+function recordOTLPExportError(detail = {}) {
   try {
     fs.mkdirSync("/tmp/gh-aw", { recursive: true });
     fs.writeFileSync(OTLP_EXPORT_ERRORS_PATH, String(readOTLPExportErrorCount() + 1));
+  } catch {
+    // Export-health tracking is best-effort only.
+  }
+  if (!detail.endpoint || typeof detail.reason !== "string" || detail.reason.trim() === "") {
+    return;
+  }
+  try {
+    fs.mkdirSync("/tmp/gh-aw", { recursive: true });
+    fs.appendFileSync(
+      OTLP_EXPORT_ERROR_DETAILS_PATH,
+      JSON.stringify(
+        normalizeOTLPExportErrorDetail({
+          host: getOTLPExportErrorHost(detail.endpoint),
+          ...(isValidOTLPExportErrorStatus(detail.status) ? { status: detail.status } : {}),
+          reason: detail.reason,
+        })
+      ) + "\n"
+    );
   } catch {
     // Export-health tracking is best-effort only.
   }
@@ -1075,21 +1543,102 @@ function getErrorMessage(errorEntry) {
  * @typedef {Object} AgentRuntimeMetrics
  * @property {number | undefined} turns
  * @property {number | undefined} estimatedCostUsd
+ * @property {string | undefined} stopReason
+ * @property {string | undefined} resolvedModel
+ * @property {{input_tokens?: number, output_tokens?: number, cache_read_tokens?: number, cache_write_tokens?: number} | undefined} tokenUsage
  * @property {number} warningCount
  */
 
 /**
- * Read turns, estimated cost, and warning volume from agent-stdio.log.
+ * Normalize token usage counters from an engine result event usage block.
+ *
+ * @param {unknown} rawUsage
+ * @returns {{input_tokens?: number, output_tokens?: number, cache_read_tokens?: number, cache_write_tokens?: number} | undefined}
+ */
+function normalizeRuntimeTokenUsage(rawUsage) {
+  if (!rawUsage || typeof rawUsage !== "object" || Array.isArray(rawUsage)) {
+    return undefined;
+  }
+
+  /** @type {{input_tokens?: number, output_tokens?: number, cache_read_tokens?: number, cache_write_tokens?: number, cache_read_input_tokens?: number, cache_creation_input_tokens?: number}} */
+  const usage = rawUsage;
+  /** @type {{input_tokens?: number, output_tokens?: number, cache_read_tokens?: number, cache_write_tokens?: number}} */
+  const normalized = {};
+  if (typeof usage.input_tokens === "number" && Number.isFinite(usage.input_tokens) && usage.input_tokens >= 0) {
+    normalized.input_tokens = usage.input_tokens;
+  }
+  if (typeof usage.output_tokens === "number" && Number.isFinite(usage.output_tokens) && usage.output_tokens >= 0) {
+    normalized.output_tokens = usage.output_tokens;
+  }
+
+  const cacheReadTokens =
+    typeof usage.cache_read_tokens === "number" && Number.isFinite(usage.cache_read_tokens) && usage.cache_read_tokens >= 0
+      ? usage.cache_read_tokens
+      : typeof usage.cache_read_input_tokens === "number" && Number.isFinite(usage.cache_read_input_tokens) && usage.cache_read_input_tokens >= 0
+        ? usage.cache_read_input_tokens
+        : undefined;
+  if (typeof cacheReadTokens === "number") {
+    normalized.cache_read_tokens = cacheReadTokens;
+  }
+
+  const cacheWriteTokens =
+    typeof usage.cache_write_tokens === "number" && Number.isFinite(usage.cache_write_tokens) && usage.cache_write_tokens >= 0
+      ? usage.cache_write_tokens
+      : typeof usage.cache_creation_input_tokens === "number" && Number.isFinite(usage.cache_creation_input_tokens) && usage.cache_creation_input_tokens >= 0
+        ? usage.cache_creation_input_tokens
+        : undefined;
+  if (typeof cacheWriteTokens === "number") {
+    normalized.cache_write_tokens = cacheWriteTokens;
+  }
+
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+/**
+ * Read turns, estimated cost, token usage, and warning volume from agent-stdio.log.
  *
  * @returns {AgentRuntimeMetrics}
  */
 function readAgentRuntimeMetrics() {
   /** @type {AgentRuntimeMetrics} */
-  const metrics = { turns: undefined, estimatedCostUsd: undefined, warningCount: 0 };
+  const metrics = { turns: undefined, estimatedCostUsd: undefined, stopReason: undefined, resolvedModel: undefined, tokenUsage: undefined, warningCount: 0 };
 
   try {
     const content = fs.readFileSync(AGENT_STDIO_LOG_PATH, "utf8");
     const lines = content.split("\n");
+
+    const applyRuntimeEntry = parsed => {
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return;
+      }
+
+      // Engine logs normalize init events to either:
+      // - { type: "system", subtype: "init", ... } (Claude/Copilot-style entries)
+      // - { type: "init", ... } (some normalized parsers/custom engines)
+      if ((parsed.type === "system" && parsed.subtype === "init") || parsed.type === "init") {
+        if (typeof parsed.model === "string" && parsed.model.trim()) {
+          metrics.resolvedModel = parsed.model.trim();
+        }
+      }
+
+      if (parsed.type !== "result") {
+        return;
+      }
+
+      if (typeof parsed.num_turns === "number" && parsed.num_turns >= 0) {
+        metrics.turns = parsed.num_turns;
+      }
+      if (typeof parsed.total_cost_usd === "number" && Number.isFinite(parsed.total_cost_usd) && parsed.total_cost_usd >= 0) {
+        metrics.estimatedCostUsd = parsed.total_cost_usd;
+      }
+      if (typeof parsed.stop_reason === "string" && parsed.stop_reason) {
+        metrics.stopReason = parsed.stop_reason;
+      }
+      const tokenUsage = normalizeRuntimeTokenUsage(parsed.usage);
+      if (tokenUsage) {
+        metrics.tokenUsage = tokenUsage;
+      }
+    };
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
@@ -1101,23 +1650,29 @@ function readAgentRuntimeMetrics() {
         metrics.warningCount += 1;
       }
 
-      const jsonStart = line.indexOf("{");
+      const jsonObjectStart = line.indexOf("{");
+      const jsonArrayStart = line.indexOf("[{");
+      let jsonStart = -1;
+      if (jsonObjectStart >= 0 && jsonArrayStart >= 0) {
+        jsonStart = Math.min(jsonObjectStart, jsonArrayStart);
+      } else if (jsonObjectStart >= 0) {
+        jsonStart = jsonObjectStart;
+      } else {
+        jsonStart = jsonArrayStart;
+      }
       if (jsonStart < 0) {
         continue;
       }
 
       try {
         const parsed = JSON.parse(line.slice(jsonStart));
-        if (!parsed || parsed.type !== "result") {
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            applyRuntimeEntry(entry);
+          }
           continue;
         }
-
-        if (typeof parsed.num_turns === "number" && parsed.num_turns >= 0) {
-          metrics.turns = parsed.num_turns;
-        }
-        if (typeof parsed.total_cost_usd === "number" && Number.isFinite(parsed.total_cost_usd) && parsed.total_cost_usd >= 0) {
-          metrics.estimatedCostUsd = parsed.total_cost_usd;
-        }
+        applyRuntimeEntry(parsed);
       } catch {
         // Ignore non-JSON and truncated log lines.
       }
@@ -1196,7 +1751,7 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   const effectiveTokens = rawET ? parseInt(rawET, 10) : NaN;
 
   const serviceName = process.env.OTEL_SERVICE_NAME || "gh-aw";
-  const version = awInfo.agent_version || awInfo.version || process.env.GH_AW_INFO_VERSION || "unknown";
+  const version = awInfo.agent_version || awInfo.version || process.env.GH_AW_INFO_VERSION || awInfo.cli_version || process.env.GH_AW_INFO_CLI_VERSION || process.env.GITHUB_SHA || "unknown";
 
   // Prefer GITHUB_AW_OTEL_TRACE_ID (written to GITHUB_ENV by this job's setup step) so
   // all spans in the same job share one trace.  Fall back to aw_context.otel_trace_id
@@ -1219,13 +1774,18 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   const parentSpanId = isValidSpanId(rawParentSpanId) ? rawParentSpanId : "";
 
   const workflowName = awInfo.workflow_name || process.env.GH_AW_INFO_WORKFLOW_NAME || process.env.GITHUB_WORKFLOW || "";
-  const engineId = awInfo.engine_id || "";
+  const engineId = resolveEngineId(awInfo);
   const model = awInfo.model || "";
   const staged = awInfo.staged === true;
   const itemType = typeof awInfo.context?.item_type === "string" ? awInfo.context.item_type : "";
   const itemNumber = typeof awInfo.context?.item_number === "string" ? awInfo.context.item_number : "";
   const triggerLabel = typeof awInfo.context?.trigger_label === "string" ? awInfo.context.trigger_label : "";
   const commentId = typeof awInfo.context?.comment_id === "string" ? awInfo.context.comment_id : "";
+  const frontmatterSource = (typeof awInfo.frontmatter_source === "string" ? awInfo.frontmatter_source : "") || process.env.GH_AW_INFO_FRONTMATTER_SOURCE || "";
+  const frontmatterEmoji = (typeof awInfo.frontmatter_emoji === "string" ? awInfo.frontmatter_emoji : "") || process.env.GH_AW_INFO_FRONTMATTER_EMOJI || "";
+  const awfVersion = (typeof awInfo.awf_version === "string" ? awInfo.awf_version : "") || process.env.GH_AW_INFO_AWF_VERSION || "";
+  const awmgVersion = (typeof awInfo.awmg_version === "string" ? awInfo.awmg_version : "") || process.env.GH_AW_INFO_AWMG_VERSION || "";
+  const bodyModified = typeof awInfo.body_modified === "boolean" ? awInfo.body_modified : parseBooleanEnv(process.env.GH_AW_INFO_BODY_MODIFIED);
   const trackerId = process.env.GH_AW_TRACKER_ID || awInfo.tracker_id || "";
   const jobName = process.env.INPUT_JOB_NAME || "";
   const runId = process.env.GITHUB_RUN_ID || "";
@@ -1239,6 +1799,11 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   const sha = process.env.GITHUB_SHA || "";
   const job = process.env.GITHUB_JOB || "";
   const workflowRef = process.env.GITHUB_WORKFLOW_REF || "";
+  const actorId = process.env.GITHUB_ACTOR_ID || "";
+  const runnerOs = process.env.RUNNER_OS || "";
+  const runnerArch = process.env.RUNNER_ARCH || "";
+  const runnerName = process.env.RUNNER_NAME || "";
+  const runnerEnvironment = process.env.RUNNER_ENVIRONMENT || "";
 
   // Agent conclusion is passed to downstream jobs via GH_AW_AGENT_CONCLUSION.
   // Values: "success", "failure", "timed_out", "cancelled", "skipped".
@@ -1251,11 +1816,12 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   const runtimeMetrics = readAgentRuntimeMetrics();
 
   // Mark the span as an error when the agent job failed, timed out, or was cancelled.
-  const isAgentFailure = agentConclusion === "failure" || agentConclusion === "timed_out";
+  const isAgentTimedOut = agentConclusion === "timed_out";
+  const isAgentFailure = agentConclusion === "failure" || isAgentTimedOut;
   const isAgentCancelled = agentConclusion === "cancelled";
   const isAgentNonOK = isAgentFailure || isAgentCancelled;
   // STATUS_CODE_ERROR = 2, STATUS_CODE_OK = 1
-  const statusCode = isAgentNonOK ? 2 : 1;
+  let statusCode = isAgentNonOK ? 2 : 1;
   let statusMessage;
   if (isAgentFailure) {
     statusMessage = `agent ${agentConclusion}`;
@@ -1264,7 +1830,10 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   }
 
   // Always read agent_output.json so output metrics are available on all outcomes.
-  const agentOutput = readJSONIfExists("/tmp/gh-aw/agent_output.json") || {};
+  const rawAgentOutput = readJSONIfExists("/tmp/gh-aw/agent_output.json");
+  const agentOutput = rawAgentOutput || {};
+  // readJSONIfExists returns null when the file is absent OR unreadable (e.g. partial/corrupt write).
+  const hasNoReadableAgentOutput = rawAgentOutput === null;
   const outputErrors = Array.isArray(agentOutput.errors) ? agentOutput.errors : [];
   const outputItems = Array.isArray(agentOutput.items) ? agentOutput.items : [];
   const errorMessages = outputErrors.map(getErrorMessage).filter(Boolean).slice(0, 5);
@@ -1275,8 +1844,21 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   const rawRunStatus = agentConclusion || workflowRunConclusion;
   if (rawRunStatus === "cancelled") {
     runStatus = "cancelled";
-  } else if (rawRunStatus === "failure" || rawRunStatus === "timed_out") {
+  } else if (rawRunStatus === "timed_out") {
+    // Keep timeout distinguishable from generic failure so it can be queried separately.
+    // OTLP status.code remains ERROR (2) — timeouts are still failures in the OTLP sense.
+    runStatus = "timeout";
+  } else if (rawRunStatus === "failure") {
     runStatus = "failure";
+  }
+
+  // When GH_AW_AGENT_CONCLUSION and workflowRunConclusion are both absent (e.g. in the
+  // agent job's own post-step where needs.<job>.result is not yet visible), fall back to
+  // observable failure evidence so gh-aw.run.status and status.code are accurate.
+  if (!rawRunStatus && outputErrors.length > 0) {
+    runStatus = "failure";
+    statusCode = 2;
+    statusMessage = (errorMessages.length > 0 ? `errors detected: ${errorMessages[0]}` : "errors detected").slice(0, 256);
   }
 
   if (isAgentFailure && errorMessages.length > 0) {
@@ -1284,13 +1866,24 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   }
 
   const attributes = [buildAttr("gh-aw.workflow.name", workflowName), buildAttr("gh-aw.run.id", runId), buildAttr("gh-aw.run.attempt", runAttempt), buildAttr("gh-aw.run.actor", actor), buildAttr("gh-aw.repository", repository)];
+  const runUrlAttr = buildGitHubActionsRunUrlAttribute(repository, runId);
+  if (runUrlAttr) {
+    attributes.push(runUrlAttr);
+  }
+  if (version !== "unknown") {
+    attributes.push(buildAttr("gh-aw.cli.version", version));
+  }
   attributes.push(buildAttr("gh-aw.run.status", runStatus));
   attributes.push(buildAttr("gh-aw.error_count", outputErrors.length));
   attributes.push(buildAttr("gh-aw.warning_count", warningCount));
   attributes.push(buildAttr("gh-aw.action_minutes", Math.max(0, endMs - startMs) / 60000));
 
   if (jobName) attributes.push(buildAttr("gh-aw.job.name", jobName));
-  if (engineId) attributes.push(buildAttr("gh-aw.engine.id", engineId));
+  if (engineId) {
+    const genAiSystem = ENGINE_TO_SYSTEM_MAP[engineId] || engineId;
+    attributes.push(buildAttr("gen_ai.system", genAiSystem));
+    attributes.push(buildAttr("gh-aw.engine.id", engineId));
+  }
   if (model) attributes.push(buildAttr("gen_ai.request.model", model));
   if (trackerId) attributes.push(buildAttr("gh-aw.tracker.id", trackerId));
   if (eventName) attributes.push(buildAttr("gh-aw.event_name", eventName));
@@ -1309,6 +1902,9 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   if (itemNumber) attributes.push(buildAttr("gh-aw.trigger.item_number", itemNumber));
   if (triggerLabel) attributes.push(buildAttr("gh-aw.trigger.label", triggerLabel));
   if (commentId) attributes.push(buildAttr("gh-aw.trigger.comment_id", commentId));
+  if (frontmatterSource) attributes.push(buildAttr("gh-aw.frontmatter.source", frontmatterSource));
+  if (frontmatterEmoji) attributes.push(buildAttr("gh-aw.frontmatter.emoji", frontmatterEmoji));
+  if (typeof bodyModified === "boolean") attributes.push(buildAttr("gh-aw.frontmatter.body_modified", bodyModified));
   attributes.push(...buildEpisodeAttributesFromContext(awInfo, runId, runAttempt));
   if (!isNaN(effectiveTokens) && effectiveTokens > 0) {
     attributes.push(buildAttr("gh-aw.effective_tokens", effectiveTokens));
@@ -1318,6 +1914,20 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   }
   if (typeof runtimeMetrics.estimatedCostUsd === "number") {
     attributes.push(buildAttr("gh-aw.estimated_cost_usd", runtimeMetrics.estimatedCostUsd));
+  }
+  if (jobName === "agent") {
+    // Emit OTel GenAI semantic attributes on agent conclusion spans even when the
+    // dedicated agent sub-span is missing, so LLM activity remains discoverable.
+    attributes.push(buildAttr("gen_ai.operation.name", "chat"));
+    if (workflowName) attributes.push(buildAttr("gen_ai.workflow.name", workflowName));
+    if (runtimeMetrics.resolvedModel) attributes.push(buildAttr("gen_ai.response.model", runtimeMetrics.resolvedModel));
+    // Use the engine-reported stop_reason when available; fall back to "timeout" when
+    // the agent was killed before it could write a result entry to agent-stdio.log;
+    // use "unknown" as a sentinel for engines (e.g. copilot, codex) that do not emit
+    // a result entry at all, so that gen_ai.response.finish_reasons is always present
+    // and length-truncation is always queryable in Sentry/dashboards.
+    const effectiveStopReason = runtimeMetrics.stopReason || (isAgentTimedOut ? "timeout" : "unknown");
+    attributes.push(buildArrayAttr("gen_ai.response.finish_reasons", [effectiveStopReason]));
   }
 
   if (agentConclusion) {
@@ -1330,6 +1940,10 @@ async function sendJobConclusionSpan(spanName, options = {}) {
     attributes.push(buildAttr("gh-aw.detection.reason", detectionReason));
   }
   attributes.push(buildAttr("gh-aw.otlp.export_errors", readOTLPExportErrorCount()));
+  const otlpExportErrorDetails = formatOTLPExportErrorDetails();
+  if (otlpExportErrorDetails) {
+    attributes.push(buildAttr("gh-aw.otlp.export_error_details", otlpExportErrorDetails));
+  }
   if (errorMessages.length > 0) {
     attributes.push(buildAttr("gh-aw.error.count", outputErrors.length));
     attributes.push(buildAttr("gh-aw.error.messages", errorMessages.join(" | ")));
@@ -1369,13 +1983,64 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   const conclusionExperimentAssignments = readExperimentAssignments();
   attributes.push(...buildExperimentAttributes(conclusionExperimentAssignments));
 
-  const resourceAttributes = buildGitHubActionsResourceAttributes({ repository, runId, eventName, ref, refName, headRef, sha, job, workflowRef, staged, runAttempt });
+  // Append user-defined custom attributes from observability.otlp.attributes.
+  attributes.push(...buildCustomOTLPAttributes());
+
+  // Enrich conclusion span with outcome evaluation fleet metrics when available.
+  // Written by the outcome-collector workflow's pre-agent step.
+  const outcomeSummary = readJSONIfExists("/tmp/gh-aw/outcome-summary.json");
+  if (outcomeSummary && typeof outcomeSummary.total_outcomes === "number" && outcomeSummary.total_outcomes > 0) {
+    attributes.push(buildAttr("gh-aw.outcome.total", outcomeSummary.total_outcomes));
+    attributes.push(buildAttr("gh-aw.outcome.accepted", outcomeSummary.accepted || 0));
+    attributes.push(buildAttr("gh-aw.outcome.rejected", outcomeSummary.rejected || 0));
+    attributes.push(buildAttr("gh-aw.outcome.pending", outcomeSummary.pending || 0));
+    attributes.push(buildAttr("gh-aw.outcome.ignored", outcomeSummary.ignored || 0));
+    attributes.push(buildAttr("gh-aw.outcome.runs_checked", outcomeSummary.runs_checked || 0));
+    if (typeof outcomeSummary.acceptance_rate === "number") {
+      attributes.push(buildAttr("gh-aw.outcome.acceptance_rate", outcomeSummary.acceptance_rate));
+    }
+    if (typeof outcomeSummary.waste_rate === "number") {
+      attributes.push(buildAttr("gh-aw.outcome.waste_rate", outcomeSummary.waste_rate));
+    }
+  }
+
+  const resourceAttributes = buildGitHubActionsResourceAttributes({
+    repository,
+    runId,
+    eventName,
+    ref,
+    refName,
+    headRef,
+    sha,
+    job,
+    workflowRef,
+    actorId,
+    runnerOs,
+    runnerArch,
+    runnerName,
+    runnerEnvironment,
+    awfVersion,
+    awmgVersion,
+    staged,
+    runAttempt,
+  });
   // OpenTelemetry semantic convention for exceptions.  Each event has
   // name="exception" with "exception.type" and "exception.message" attributes,
   // making individual errors queryable and classifiable in backends like
   // Grafana Tempo, Honeycomb, and Datadog.
   const buildSpanEvents = eventTimeMs => {
+    const shouldEmitSyntheticException = hasNoReadableAgentOutput && isAgentNonOK;
     if (outputErrors.length === 0) {
+      if (shouldEmitSyntheticException) {
+        let exceptionType = "gh-aw.AgentFailed";
+        if (isAgentTimedOut) {
+          exceptionType = "gh-aw.AgentTimedOut";
+        } else if (isAgentCancelled) {
+          exceptionType = "gh-aw.AgentCancelled";
+        }
+        const exceptionMessage = (statusMessage || `agent ${agentConclusion}`).slice(0, MAX_ATTR_VALUE_LENGTH);
+        return [{ timeUnixNano: toNanoString(eventTimeMs), name: "exception", attributes: [buildAttr("exception.type", exceptionType), buildAttr("exception.message", exceptionMessage)] }];
+      }
       return [];
     }
     const errorTimeNano = toNanoString(eventTimeMs);
@@ -1399,7 +2064,20 @@ async function sendJobConclusionSpan(spanName, options = {}) {
 
   const spanEvents = buildSpanEvents(endMs);
 
-  const agentStartMs = options.startMs;
+  // Prefer the timestamp written at the very beginning of the Execute Agent CLI step
+  // (captures true step start on the host, before the AWF container launches) so the
+  // dedicated agent span excludes pre-agent overhead such as workspace audit and CLI
+  // proxy startup. Fall back to options.startMs (end of setup step) when the file is
+  // absent — e.g. on older compiled workflows or during local development.
+  const agentStartMs = (() => {
+    try {
+      const raw = fs.readFileSync("/tmp/gh-aw/agent_cli_start_ms.txt", "utf8").trim();
+      const ms = Number(raw);
+      return Number.isFinite(ms) && ms > 0 ? ms : options.startMs;
+    } catch {
+      return options.startMs;
+    }
+  })();
   let agentEndMs = null;
   try {
     agentEndMs = fs.statSync("/tmp/gh-aw/agent_output.json").mtimeMs;
@@ -1418,7 +2096,7 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   // to avoid double-counting in backends that sum gen_ai.usage.* across all spans.
   // When no agent span is emitted the attributes fall through to the conclusion span
   // so a single query is still sufficient for observability.
-  const agentUsage = readJSONIfExists("/tmp/gh-aw/agent_usage.json") || {};
+  const agentUsage = readJSONIfExists("/tmp/gh-aw/agent_usage.json") || runtimeMetrics.tokenUsage || {};
   const usageAttrs = [];
   if (typeof agentUsage.input_tokens === "number" && agentUsage.input_tokens > 0) {
     usageAttrs.push(buildAttr("gen_ai.usage.input_tokens", agentUsage.input_tokens));
@@ -1431,6 +2109,14 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   }
   if (typeof agentUsage.cache_write_tokens === "number" && agentUsage.cache_write_tokens > 0) {
     usageAttrs.push(buildAttr("gen_ai.usage.cache_creation.input_tokens", agentUsage.cache_write_tokens));
+  }
+  // Emit gen_ai.usage.total_tokens as the sum of input and output so OTel GenAI
+  // semantic-convention aggregations (e.g. sum(gen_ai.usage.total_tokens)) work
+  // without per-backend normalization. Cache tokens are excluded from the total
+  // to match the OpenTelemetry GenAI spec definition of "total tokens consumed".
+  const totalTokens = (typeof agentUsage.input_tokens === "number" ? agentUsage.input_tokens : 0) + (typeof agentUsage.output_tokens === "number" ? agentUsage.output_tokens : 0);
+  if (totalTokens > 0) {
+    usageAttrs.push(buildAttr("gen_ai.usage.total_tokens", totalTokens));
   }
 
   const endpoints = parseOTLPEndpoints();
@@ -1446,22 +2132,8 @@ async function sendJobConclusionSpan(spanName, options = {}) {
     // Token-usage attributes are included here (and only here) to prevent
     // double-counting with the conclusion span.
     const agentAttributes = [...attributes, ...usageAttrs];
-    // gen_ai.operation.name is Required by the OTel GenAI spec for inference spans.
-    // All gh-aw agent executions are chat-style LLM completions.
-    agentAttributes.push(buildAttr("gen_ai.operation.name", "chat"));
-    // gen_ai.request.model is already present in agentAttributes via the spread above
-    // (added to attributes at the top of this function); do not push again.
-    // gen_ai.system is the OTel GenAI standard attribute for the LLM system/provider.
-    // Map the gh-aw internal engine ID to the standardized value so backends can apply
-    // native GenAI dashboard detection. The original engine ID is preserved in gh-aw.engine.
-    if (engineId) {
-      const genAiSystem = ENGINE_TO_SYSTEM_MAP[engineId] || engineId;
-      agentAttributes.push(buildAttr("gen_ai.system", genAiSystem));
-      agentAttributes.push(buildAttr("gh-aw.engine", engineId));
-    }
-    // gen_ai.workflow.name identifies the agentic workflow, matching the OTel spec example
-    // use-cases (e.g. "multi_agent_rag", "customer_support_pipeline").
-    if (workflowName) agentAttributes.push(buildAttr("gen_ai.workflow.name", workflowName));
+    // gen_ai.operation.name / gen_ai.workflow.name / gen_ai.response.finish_reasons
+    // are already included via the shared attributes list above.
 
     const agentPayload = buildOTLPPayload({
       traceId,
@@ -1485,7 +2157,12 @@ async function sendJobConclusionSpan(spanName, options = {}) {
     }
   }
 
-  if (!hasDedicatedAgentSpan) {
+  // Only attach token-usage attributes to the agent job's conclusion span as a
+  // fallback (when no dedicated agent sub-span was emitted).  Non-agent jobs
+  // (conclusion, detection, safe_outputs) also have agent_usage.json on disk
+  // (downloaded via the agent artifact) but must NOT emit token data — otherwise
+  // every sum(gen_ai.usage.*) query is inflated by the number of downstream jobs.
+  if (!hasDedicatedAgentSpan && jobName === "agent") {
     attributes.push(...usageAttrs);
   }
 
@@ -1528,6 +2205,7 @@ module.exports = {
   generateSpanId,
   toNanoString,
   buildAttr,
+  buildArrayAttr,
   buildGitHubActionsResourceAttributes,
   buildOTLPSpan,
   buildOTLPBatchPayload,
@@ -1538,14 +2216,18 @@ module.exports = {
   parseOTLPEndpoints,
   sendOTLPSpan,
   sendOTLPToAllEndpoints,
+  hasProxyConfigured,
   readJSONIfExists,
   readLastRateLimitEntry,
   buildCurrentWorkflowCallId,
   buildEpisodeAttributesFromContext,
+  resolveEngineId,
   GITHUB_RATE_LIMITS_JSONL_PATH,
   sendJobSetupSpan,
   sendJobConclusionSpan,
   OTEL_JSONL_PATH,
   appendToOTLPJSONL,
   buildExperimentAttributes,
+  parseOTLPCustomAttributes,
+  buildCustomOTLPAttributes,
 };

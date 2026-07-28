@@ -1,7 +1,9 @@
 ---
+emoji: "✍️"
 description: Generates new agentic workflow markdown files based on user requests when invoked with /craft command
 on:
   slash_command:
+    strategy: centralized
     name: craft
     events: [issues]
 permissions:
@@ -10,7 +12,7 @@ permissions:
   pull-requests: read
 engine: copilot
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   edit:

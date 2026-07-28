@@ -51,9 +51,9 @@ import (
 var engineValidationLog = newValidationLogger("engine")
 var safeHarnessScriptPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 
-// validateEngineVersion warns (non-strict) or errors (strict) when the workflow
-// explicitly pins the engine CLI to "latest". Unpinned "latest" versions change
-// unpredictably and undermine supply chain security guarantees.
+// validateEngineVersion warns when the workflow explicitly pins the engine CLI
+// to "latest". Unpinned "latest" versions change unpredictably and undermine
+// supply chain security guarantees.
 func (c *Compiler) validateEngineVersion(workflowData *WorkflowData) error {
 	if workflowData.EngineConfig == nil || workflowData.EngineConfig.Version == "" {
 		// No explicit version set; the compiler uses its own pinned default.
@@ -71,9 +71,29 @@ func (c *Compiler) validateEngineVersion(workflowData *WorkflowData) error {
 		"and may introduce vulnerabilities or breaking changes. " +
 		"Pin the engine version to a specific version for reproducibility and security."
 
-	if c.strictMode {
-		return fmt.Errorf("strict mode: %s", warningMsg)
+	fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
+	c.IncrementWarningCount()
+	return nil
+}
+
+// validateGeminiDeprecation warns when the workflow uses the deprecated Gemini engine.
+// The Gemini engine is superseded by the Antigravity engine; users should migrate
+// to engine: antigravity with ANTIGRAVITY_API_KEY.
+func (c *Compiler) validateGeminiDeprecation(workflowData *WorkflowData) error {
+	if workflowData == nil || workflowData.EngineConfig == nil {
+		return nil
 	}
+	if string(constants.GeminiEngine) != workflowData.EngineConfig.ID {
+		return nil
+	}
+
+	engineValidationLog.Print("Gemini engine deprecation warning triggered")
+
+	warningMsg := "engine: gemini is deprecated. " +
+		"Migrate to engine: antigravity and configure ANTIGRAVITY_API_KEY. " +
+		"Replace GEMINI_API_KEY with ANTIGRAVITY_API_KEY in your workflow secrets.\n\n" +
+		"Example:\n  engine: antigravity\n  env:\n    ANTIGRAVITY_API_KEY: ${{ secrets.ANTIGRAVITY_API_KEY }}\n\n" +
+		"See: " + constants.DocsEnginesURL.String()
 
 	fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
 	c.IncrementWarningCount()
@@ -418,7 +438,8 @@ func (c *Compiler) validateSingleEngineSpecification(mainEngineSetting string, i
 //   - Copilot engine: Adds step unless copilot-requests feature is enabled or custom command is set
 //   - Claude engine: Adds step unless custom command is set
 //   - Codex engine: Adds step unless custom command is set
-//   - Gemini engine: Adds step unless custom command is set
+//   - Antigravity engine: Adds step unless custom command is set
+//   - Gemini engine (deprecated): Adds step unless custom command is set
 //   - Custom engine: Never adds this step (uses BaseEngine default which returns empty)
 //
 // Parameters:

@@ -1,4 +1,5 @@
 ---
+emoji: "🧹"
 name: Draft PR Cleanup
 description: Automated cleanup policy for stale draft pull requests to reduce clutter and improve triage efficiency
 on:
@@ -11,7 +12,7 @@ permissions:
 engine: copilot
 strict: true
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:

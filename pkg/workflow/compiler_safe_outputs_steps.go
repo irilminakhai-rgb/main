@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 )
@@ -53,10 +54,16 @@ func buildExtractBaseBranchStep() []string {
 func (c *Compiler) buildSharedPRCheckoutSteps(data *WorkflowData) []string {
 	consolidatedSafeOutputsStepsLog.Print("Building shared PR checkout steps")
 	var steps []string
+	fetchDepth := 1
+
+	if defaultCheckout := NewCheckoutManager(data.CheckoutConfigs).GetDefaultCheckoutOverride(); defaultCheckout != nil && defaultCheckout.fetchDepth != nil {
+		fetchDepth = *defaultCheckout.fetchDepth
+		consolidatedSafeOutputsStepsLog.Printf("Using custom checkout fetch-depth for safe_outputs: %d", fetchDepth)
+	}
 
 	// Determine which token to use for checkout
-	// Uses computeEffectivePRCheckoutToken for consistent token resolution (GitHub App or PAT chain)
-	checkoutToken, _ := computeEffectivePRCheckoutToken(data.SafeOutputs)
+	// Uses resolvePRCheckoutToken for consistent token resolution (GitHub App or PAT chain)
+	checkoutToken, _ := resolvePRCheckoutToken(data.SafeOutputs)
 	gitRemoteToken := checkoutToken
 
 	// Build combined condition: execute if either create_pull_request or push_to_pull_request_branch will run
@@ -127,9 +134,38 @@ func (c *Compiler) buildSharedPRCheckoutSteps(data *WorkflowData) []string {
 		consolidatedSafeOutputsStepsLog.Printf("Using fallback base branch expression for checkout ref")
 	}
 
-	// Step 1: Checkout repository with conditional execution
+	// Step 1a: For comment-triggered privileged events, force checkout to trusted default branch.
+	// This avoids checking out potentially untrusted refs inferred from event context.
+	commentEventCondition := BuildDisjunction(
+		false,
+		BuildEventTypeEquals("issue_comment"),
+		BuildEventTypeEquals("pull_request_review_comment"),
+	)
+	nonCommentEventCondition := BuildAnd(
+		BuildNotEquals(BuildPropertyAccess("github.event_name"), BuildStringLiteral("issue_comment")),
+		BuildNotEquals(BuildPropertyAccess("github.event_name"), BuildStringLiteral("pull_request_review_comment")),
+	)
+
+	// Only emit the trusted-default-branch path for same-repo checkouts.
+	// Cross-repo checkouts rely on explicit target-repo branch selection.
+	if targetRepoSlug == "" {
+		steps = append(steps, "      - name: Checkout repository (trusted default branch for comment events)\n")
+		steps = append(steps, fmt.Sprintf("        if: %s\n", RenderCondition(BuildAnd(condition, commentEventCondition))))
+		steps = append(steps, fmt.Sprintf("        uses: %s\n", getActionPin("actions/checkout")))
+		steps = append(steps, "        with:\n")
+		steps = append(steps, "          ref: ${{ github.event.repository.default_branch }}\n")
+		steps = append(steps, fmt.Sprintf("          token: %s\n", checkoutToken))
+		steps = append(steps, "          persist-credentials: false\n")
+		steps = append(steps, fmt.Sprintf("          fetch-depth: %d\n", fetchDepth))
+	}
+
+	// Step 1b: Checkout repository with conditional execution
 	steps = append(steps, "      - name: Checkout repository\n")
-	steps = append(steps, fmt.Sprintf("        if: %s\n", RenderCondition(condition)))
+	if targetRepoSlug == "" {
+		steps = append(steps, fmt.Sprintf("        if: %s\n", RenderCondition(BuildAnd(condition, nonCommentEventCondition))))
+	} else {
+		steps = append(steps, fmt.Sprintf("        if: %s\n", RenderCondition(condition)))
+	}
 	steps = append(steps, fmt.Sprintf("        uses: %s\n", getActionPin("actions/checkout")))
 	steps = append(steps, "        with:\n")
 
@@ -143,7 +179,7 @@ func (c *Compiler) buildSharedPRCheckoutSteps(data *WorkflowData) []string {
 	steps = append(steps, fmt.Sprintf("          ref: %s\n", checkoutRef))
 	steps = append(steps, fmt.Sprintf("          token: %s\n", checkoutToken))
 	steps = append(steps, "          persist-credentials: false\n")
-	steps = append(steps, "          fetch-depth: 1\n")
+	steps = append(steps, fmt.Sprintf("          fetch-depth: %d\n", fetchDepth))
 
 	// Step 2: Configure Git credentials with conditional execution
 	// Security: Pass GitHub token through environment variable to prevent template injection
@@ -185,6 +221,17 @@ func (c *Compiler) buildHandlerManagerStep(data *WorkflowData) ([]string, error)
 
 	var steps []string
 
+	// Add per-handler GitHub App token minting steps before the handler manager step.
+	// These run before the main handler step so the minted token expressions (e.g.
+	// ${{ steps.create-check-run-app-token.outputs.token }}) are resolved at runtime.
+	if data.SafeOutputs != nil && data.SafeOutputs.CreateCheckRun != nil && data.SafeOutputs.CreateCheckRun.GitHubApp != nil {
+		consolidatedSafeOutputsStepsLog.Print("Adding per-handler GitHub App token minting step for create-check-run")
+		permissions := NewPermissionsContentsReadChecksWrite()
+		for _, step := range c.buildGitHubAppTokenMintStep(data.SafeOutputs.CreateCheckRun.GitHubApp, permissions, "") {
+			steps = append(steps, replaceStepID(step, "safe-outputs-app-token", "create-check-run-app-token"))
+		}
+	}
+
 	// Step name and metadata
 	steps = append(steps, "      - name: Process Safe Outputs\n")
 	steps = append(steps, "        id: process_safe_outputs\n")
@@ -193,6 +240,7 @@ func (c *Compiler) buildHandlerManagerStep(data *WorkflowData) ([]string, error)
 	// Environment variables
 	steps = append(steps, "        env:\n")
 	steps = append(steps, "          GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}\n")
+	steps = append(steps, "          GH_AW_COMMENT_ID: ${{ needs.activation.outputs.comment_id }}\n")
 
 	// Add allowed domains configuration for URL sanitization in safe output handlers.
 	// Without this, sanitizeContent() in safe_output_handler_manager.cjs only allows
@@ -287,7 +335,7 @@ func (c *Compiler) buildHandlerManagerStep(data *WorkflowData) ([]string, error)
 	//
 	// Note: If multiple project configs are present, we prefer update-project > create-project-status-update > create-project
 	// This is only relevant for the environment variables - each configuration must explicitly specify its own settings
-	projectURL, projectToken := computeProjectURLAndToken(data.SafeOutputs)
+	projectURL, projectToken := resolveProjectURLAndToken(data.SafeOutputs)
 
 	if projectURL != "" {
 		steps = append(steps, fmt.Sprintf("          GH_AW_PROJECT_URL: %q\n", projectURL))
@@ -338,7 +386,7 @@ func (c *Compiler) buildHandlerManagerStep(data *WorkflowData) ([]string, error)
 	// scenarios (allowed-repos). Without this, the handler falls back to the default
 	// repo-scoped token which lacks access to other repos.
 	if usesPatchesAndCheckouts(data.SafeOutputs) {
-		gitToken, isCustom := computeEffectivePRCheckoutToken(data.SafeOutputs)
+		gitToken, isCustom := resolvePRCheckoutToken(data.SafeOutputs)
 		// Only override GITHUB_TOKEN when a custom token (app or PAT) is explicitly configured.
 		// When no custom token is set, the default repo-scoped GITHUB_TOKEN from GitHub Actions
 		// is already in the environment and overriding it with the same default is unnecessary.
@@ -378,5 +426,20 @@ func (c *Compiler) buildHandlerManagerStep(data *WorkflowData) ([]string, error)
 	steps = append(steps, "            const { main } = require('"+SetupActionDestination+"/safe_output_handler_manager.cjs');\n")
 	steps = append(steps, "            await main();\n")
 
+	// Add per-handler GitHub App token invalidation steps after the handler manager step.
+	// These always run (even on failure) to revoke the short-lived installation access tokens.
+	if data.SafeOutputs != nil && data.SafeOutputs.CreateCheckRun != nil && data.SafeOutputs.CreateCheckRun.GitHubApp != nil {
+		consolidatedSafeOutputsStepsLog.Print("Adding per-handler GitHub App token invalidation step for create-check-run")
+		for _, step := range c.buildGitHubAppTokenInvalidationStep() {
+			steps = append(steps, replaceStepID(step, "safe-outputs-app-token", "create-check-run-app-token"))
+		}
+	}
+
 	return steps, nil
+}
+
+// replaceStepID replaces all occurrences of oldID with newID in a YAML step string.
+// Used to generate per-handler token steps from the generic safe-outputs-app-token template.
+func replaceStepID(step, oldID, newID string) string {
+	return strings.ReplaceAll(step, oldID, newID)
 }

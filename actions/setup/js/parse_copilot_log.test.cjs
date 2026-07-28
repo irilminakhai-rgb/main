@@ -235,6 +235,67 @@ describe("parse_copilot_log.cjs", () => {
       expect(resultEntry?.num_turns).toBe(5);
     });
 
+    it("strips harness driver lines from rendered pretty-print output", () => {
+      const prettyLog = [
+        "[copilot-harness] 2026-05-16T08:21:00.991Z starting: command=/usr/local/bin/copilot",
+        "[copilot-harness] 2026-05-16T08:21:01.135Z attempt 1: spawning copilot",
+        "● Bash",
+        "    └ ok",
+        "Some final agent thought.",
+        "[copilot-harness] 2026-05-16T08:21:33.527Z attempt 1: process exit event exitCode=0",
+        "[copilot-harness] 2026-05-16T08:21:33.532Z done: exitCode=0 totalDuration=32s",
+      ].join("\n");
+
+      const result = parseCopilotLog(prettyLog);
+
+      expect(result.markdown).not.toContain("[copilot-harness]");
+      expect(result.markdown).not.toContain("attempt 1: spawning");
+      expect(result.markdown).toContain("Some final agent thought.");
+    });
+
+    it("suppresses the new Copilot CLI footer stats (Changes/Duration/Tokens) from agent text", () => {
+      const prettyLog = ["● Bash", "    └ ok", "The work is done.", "", "Changes   +0 -0", "Duration  31s", "Tokens    ↑ 290.1k • ↓ 1.4k • 247.4k (cached)"].join("\n");
+
+      const result = parseCopilotLog(prettyLog);
+
+      expect(result.markdown).toContain("The work is done.");
+      expect(result.markdown).not.toMatch(/^Changes\s+\+0 -0$/m);
+      expect(result.markdown).not.toMatch(/^Duration\s+31s$/m);
+      expect(result.markdown).not.toMatch(/^Tokens\s+↑/m);
+    });
+
+    it("extracts token counts from the new Copilot CLI footer (Tokens ↑X • ↓Y • Z (cached))", () => {
+      const prettyLog = ["● Bash", "    └ ok", "The work is done.", "", "Changes   +0 -0", "Duration  11s", "Tokens    ↑ 163.9k • ↓ 567 • 149.2k (cached)"].join("\n");
+
+      const result = parseCopilotLog(prettyLog);
+      const resultEntry = result.logEntries.find(e => e.type === "result");
+
+      expect(resultEntry).toBeDefined();
+      expect(resultEntry.usage).toEqual(
+        expect.objectContaining({
+          input_tokens: 163900,
+          output_tokens: 567,
+          cache_read_input_tokens: 149200,
+        })
+      );
+      // Information section should render the parsed tokens
+      expect(result.markdown).toContain("Token Usage");
+      expect(result.markdown).toContain("163,900");
+      expect(result.markdown).toContain("567");
+      expect(result.markdown).toContain("149,200");
+    });
+
+    it("handles the new footer without a cached segment", () => {
+      const prettyLog = ["● Bash", "    └ ok", "", "Tokens    ↑ 1.2k • ↓ 50"].join("\n");
+
+      const result = parseCopilotLog(prettyLog);
+      const resultEntry = result.logEntries.find(e => e.type === "result");
+
+      expect(resultEntry.usage.input_tokens).toBe(1200);
+      expect(resultEntry.usage.output_tokens).toBe(50);
+      expect(resultEntry.usage.cache_read_input_tokens).toBeUndefined();
+    });
+
     it("should parse debug log format with reasoning_text", () => {
       const debugLog = [
         "2026-02-21T00:06:13.708Z [INFO] Starting Copilot CLI: 0.0.412",
@@ -268,6 +329,35 @@ describe("parse_copilot_log.cjs", () => {
       expect(result.markdown).toContain("echo hello");
     });
 
+    it("should render reasoning_text with open circle icon and italic styling", () => {
+      const debugLog = [
+        "2026-02-21T00:06:13.708Z [INFO] Starting Copilot CLI: 0.0.412",
+        "2026-02-21T00:06:23.701Z [DEBUG] data:",
+        "2026-02-21T00:06:23.702Z [DEBUG] {",
+        '  "model": "gpt-5",',
+        '  "usage": { "prompt_tokens": 100, "completion_tokens": 50 },',
+        '  "choices": [',
+        "    {",
+        '      "message": {',
+        '        "reasoning_text": "I need to think carefully about the approach.",',
+        '        "content": "Here is my answer.",',
+        '        "tool_calls": null',
+        "      }",
+        "    }",
+        "  ]",
+        "}",
+        "2026-02-21T00:06:24.000Z [INFO] Done",
+      ].join("\n");
+
+      const result = parseCopilotLog(debugLog);
+
+      // Reasoning should appear with open circle icon
+      expect(result.markdown).toContain("◐");
+      expect(result.markdown).toContain("I need to think carefully about the approach.");
+      // Regular content should appear without open circle
+      expect(result.markdown).toContain("Here is my answer.");
+    });
+
     it("should handle model info with cost multiplier", () => {
       const structuredLog = JSON.stringify([
         { type: "system", subtype: "init", session_id: "cost-test", tools: ["Bash"], model: "gpt-4", model_info: { is_premium: true, cost_multiplier: 3 } },
@@ -286,6 +376,30 @@ describe("parse_copilot_log.cjs", () => {
       const result = parseCopilotLog(structuredLog);
 
       expect(result.markdown).not.toContain("**Premium Requests:**");
+    });
+
+    it("renders AWF token steering warnings from structured log entries", () => {
+      const structuredLog = JSON.stringify([
+        { type: "system", subtype: "init", session_id: "steering-test", tools: ["Bash"], model: "gpt-5" },
+        {
+          type: "system",
+          subtype: "event",
+          message: {
+            content: [
+              {
+                type: "text",
+                text: "[AWF TOKEN WARNING] You have used 90% of your effective token budget. Complete your current task and prepare final output.",
+              },
+            ],
+          },
+        },
+        { type: "result", num_turns: 1, usage: { input_tokens: 120, output_tokens: 40 } },
+      ]);
+
+      const result = parseCopilotLog(structuredLog);
+
+      expect(result.markdown).toContain("Firewall Steering");
+      expect(result.markdown).toContain("[AWF TOKEN WARNING] You have used 90% of your effective token budget.");
     });
   });
 

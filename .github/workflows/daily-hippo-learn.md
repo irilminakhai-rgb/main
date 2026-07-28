@@ -1,4 +1,5 @@
 ---
+emoji: "🦛"
 name: Daily Hippo Learn
 description: Runs hippo-memory's learn and sleep commands daily to extract lessons from git commits, consolidate the memory store, and suggest actionable improvements to the team
 on:
@@ -50,9 +51,7 @@ safe-outputs:
 imports:
   - shared/hippo-memory.md
   - shared/reporting.md
-  - shared/otel.md
-
-  - shared/observability-otlp.md
+  - shared/otlp.md
 features:
   copilot-requests: true
 

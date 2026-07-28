@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
 )
@@ -20,14 +22,21 @@ type frontmatterParseResult struct {
 	frontmatterForValidation map[string]any
 	markdownDir              string
 	isSharedWorkflow         bool
+	// isRedirectOnly is true when the file has a redirect field but no 'on' trigger.
+	// Such files are redirect-only placeholders that point to a workflow's new location.
+	isRedirectOnly bool
+	// redirectTarget holds the redirect destination (workflow spec or URL) for informational messages.
+	redirectTarget string
 }
 
 // parseFrontmatterSection reads the workflow file and parses its frontmatter.
 // It returns a frontmatterParseResult containing the parsed data and validation information.
 // If the workflow is detected as a shared workflow (no 'on' field), isSharedWorkflow is set to true.
+// If the workflow is detected as a redirect-only file (has redirect but no 'on' field),
+// isRedirectOnly is set to true with the redirect target in redirectTarget.
 func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterParseResult, error) {
 	orchestratorFrontmatterLog.Printf("Starting frontmatter parsing: %s", markdownPath)
-	log.Printf("Reading file: %s", markdownPath)
+	workflowLog.Printf("Reading file: %s", markdownPath)
 
 	// Clean the path to prevent path traversal issues (gosec G304)
 	// filepath.Clean removes ".." and other problematic path elements
@@ -40,12 +49,13 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 		// Intentionally not wrapping to avoid exposing internal path details
 		return nil, fmt.Errorf("failed to read file: %v", err) //nolint:errorlint // intentionally not wrapping to avoid exposing os.PathError
 	}
+	contentString := string(content)
 
-	log.Printf("File size: %d bytes", len(content))
+	workflowLog.Printf("File size: %d bytes", len(content))
 
 	// Parse frontmatter and markdown
 	orchestratorFrontmatterLog.Printf("Parsing frontmatter from file: %s", cleanPath)
-	result, err := parser.ExtractFrontmatterFromContent(string(content))
+	result, err := parser.ExtractFrontmatterFromContent(contentString)
 	if err != nil {
 		orchestratorFrontmatterLog.Printf("Frontmatter extraction failed: %v", err)
 		// Use FrontmatterStart from result if available, otherwise default to line 2 (after opening ---)
@@ -53,7 +63,7 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 		if result != nil && result.FrontmatterStart > 0 {
 			frontmatterStart = result.FrontmatterStart
 		}
-		return nil, c.createFrontmatterError(cleanPath, string(content), err, frontmatterStart)
+		return nil, c.createFrontmatterError(cleanPath, contentString, err, frontmatterStart)
 	}
 
 	if len(result.Frontmatter) == 0 {
@@ -62,7 +72,7 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 	}
 
 	// Preprocess schedule fields to convert human-friendly format to cron expressions
-	if err := c.preprocessScheduleFields(result.Frontmatter, cleanPath, string(content)); err != nil {
+	if err := c.preprocessScheduleFields(result.Frontmatter, cleanPath, contentString); err != nil {
 		orchestratorFrontmatterLog.Printf("Schedule preprocessing failed: %v", err)
 		return nil, err
 	}
@@ -79,6 +89,28 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 	// Check if "on" field is missing - if so, treat as a shared/imported workflow
 	_, hasOnField := frontmatterForValidation["on"]
 	if !hasOnField {
+		// Check if this is a redirect-only placeholder (has a redirect field but no 'on' trigger).
+		// Redirect-only files are distinct from regular shared workflows: they are placeholders
+		// that point to a workflow's new canonical location and are not intended to be imported.
+		// They occur when `gh aw add` downloads a workflow that has been moved but the redirect
+		// was not resolved to the full content during download.
+		if redirectVal, hasRedirect := frontmatterForValidation["redirect"]; hasRedirect {
+			if redirectStr, ok := redirectVal.(string); ok {
+				if redirectTarget := strings.TrimSpace(redirectStr); redirectTarget != "" {
+					detectionLog.Printf("Redirect-only workflow detected: redirect=%s", redirectTarget)
+					return &frontmatterParseResult{
+						cleanPath:                cleanPath,
+						content:                  content,
+						frontmatterResult:        result,
+						frontmatterForValidation: frontmatterForValidation,
+						markdownDir:              filepath.Dir(cleanPath),
+						isRedirectOnly:           true,
+						redirectTarget:           redirectTarget,
+					}, nil
+				}
+			}
+		}
+
 		detectionLog.Printf("No 'on' field detected - treating as shared agentic workflow")
 
 		// Validate as an included/shared workflow (uses main_workflow_schema with forbidden field checks)
@@ -116,6 +148,12 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 		return nil, err
 	}
 
+	// Validate event type names in the 'on:' section for potential typos
+	if err := ValidateEventTypes(frontmatterForValidation); err != nil {
+		orchestratorFrontmatterLog.Printf("Event type validation failed: %v", err)
+		return nil, err
+	}
+
 	// Validate glob pattern syntax in event filters (branches, tags, paths, etc.)
 	if err := ValidateGlobPatterns(frontmatterForValidation); err != nil {
 		orchestratorFrontmatterLog.Printf("Glob pattern validation failed: %v", err)
@@ -140,7 +178,16 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 		return nil, fmt.Errorf("template condition validation failed: %w", err)
 	}
 
-	log.Printf("Frontmatter: %d chars, Markdown: %d chars", len(result.Frontmatter), len(result.Markdown))
+	// Warn when experiment comparison expressions use double-quoted string literals.
+	// GitHub Actions expression syntax only supports single-quoted string literals, so
+	// the compiler converts double quotes to single quotes automatically — but authors
+	// should fix the source to use single quotes to keep it consistent with the output.
+	for _, w := range detectDoubleQuotedExperimentComparisons(result.Markdown) {
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(w))
+		c.IncrementWarningCount()
+	}
+
+	workflowLog.Printf("Frontmatter: %d chars, Markdown: %d chars", len(result.Frontmatter), len(result.Markdown))
 
 	return &frontmatterParseResult{
 		cleanPath:                cleanPath,

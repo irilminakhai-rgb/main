@@ -20,6 +20,8 @@ const (
 	CodexEngine EngineName = "codex"
 	// GeminiEngine is the Google Gemini engine identifier
 	GeminiEngine EngineName = "gemini"
+	// AntigravityEngine is the Antigravity engine identifier
+	AntigravityEngine EngineName = "antigravity"
 	// OpenCodeEngine is the OpenCode engine identifier
 	OpenCodeEngine EngineName = "opencode"
 	// CrushEngine is the Crush engine identifier
@@ -36,7 +38,7 @@ const (
 // Deprecated: Use workflow.NewEngineCatalog(workflow.NewEngineRegistry()).IDs() for a
 // catalog-derived list. This slice is maintained for backward compatibility and must
 // stay in sync with the built-in engines registered in NewEngineCatalog.
-var AgenticEngines = []string{string(ClaudeEngine), string(CodexEngine), string(CopilotEngine), string(GeminiEngine), string(OpenCodeEngine), string(CrushEngine), string(PiEngine)}
+var AgenticEngines = []string{string(ClaudeEngine), string(CodexEngine), string(CopilotEngine), string(GeminiEngine), string(AntigravityEngine), string(OpenCodeEngine), string(CrushEngine), string(PiEngine)}
 
 // EngineOption represents a selectable AI engine with its display metadata and secret configuration
 type EngineOption struct {
@@ -83,18 +85,26 @@ var EngineOptions = []EngineOption{
 	},
 	{
 		Value:       string(GeminiEngine),
-		Label:       "Gemini",
-		Description: "Google Gemini CLI coding agent",
+		Label:       "Gemini (deprecated)",
+		Description: "Google Gemini CLI coding agent (deprecated; prefer Antigravity)",
 		SecretName:  "GEMINI_API_KEY",
 		KeyURL:      "https://aistudio.google.com/app/apikey",
-		WhenNeeded:  "Gemini engine workflows",
+		WhenNeeded:  "Legacy Gemini engine workflows",
+	},
+	{
+		Value:       string(AntigravityEngine),
+		Label:       "Antigravity",
+		Description: "Antigravity CLI coding agent",
+		SecretName:  "ANTIGRAVITY_API_KEY",
+		KeyURL:      "https://aistudio.google.com/app/apikey",
+		WhenNeeded:  "Antigravity engine workflows",
 	},
 	{
 		Value:              string(OpenCodeEngine),
 		Label:              "OpenCode",
 		Description:        "OpenCode multi-provider AI coding agent (BYOK)",
 		SecretName:         "COPILOT_GITHUB_TOKEN",
-		AlternativeSecrets: []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY"},
+		AlternativeSecrets: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"},
 		KeyURL:             "https://github.com/anomalyco/opencode",
 		WhenNeeded:         "OpenCode engine workflows (default: Copilot routing)",
 	},
@@ -103,17 +113,18 @@ var EngineOptions = []EngineOption{
 		Label:              "Crush",
 		Description:        "Crush multi-provider AI coding agent (BYOK)",
 		SecretName:         "COPILOT_GITHUB_TOKEN",
-		AlternativeSecrets: []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY"},
+		AlternativeSecrets: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"},
 		KeyURL:             "https://github.com/charmbracelet/crush#installation",
 		WhenNeeded:         "Crush engine workflows (default: Copilot routing)",
 	},
 	{
-		Value:       string(PiEngine),
-		Label:       "Pi",
-		Description: "Pi AI coding agent (experimental)",
-		SecretName:  "COPILOT_GITHUB_TOKEN",
-		KeyURL:      "https://github.com/settings/personal-access-tokens/new",
-		WhenNeeded:  "Pi engine workflows",
+		Value:              string(PiEngine),
+		Label:              "Pi",
+		Description:        "Pi AI coding agent (experimental)",
+		SecretName:         "COPILOT_GITHUB_TOKEN",
+		AlternativeSecrets: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"},
+		KeyURL:             "https://github.com/settings/personal-access-tokens/new",
+		WhenNeeded:         "Pi engine workflows",
 	},
 }
 
@@ -201,6 +212,8 @@ const (
 	EnvVarModelAgentCustom = "GH_AW_MODEL_AGENT_CUSTOM"
 	// EnvVarModelAgentGemini configures the default Gemini model for agent execution
 	EnvVarModelAgentGemini = "GH_AW_MODEL_AGENT_GEMINI"
+	// EnvVarModelAgentAntigravity configures the default Antigravity model for agent execution
+	EnvVarModelAgentAntigravity = "GH_AW_MODEL_AGENT_ANTIGRAVITY"
 	// EnvVarModelAgentOpenCode configures the default OpenCode model for agent execution
 	EnvVarModelAgentOpenCode = "GH_AW_MODEL_AGENT_OPENCODE"
 	// EnvVarModelDetectionCopilot configures the default Copilot model for detection
@@ -211,6 +224,8 @@ const (
 	EnvVarModelDetectionCodex = "GH_AW_MODEL_DETECTION_CODEX"
 	// EnvVarModelDetectionGemini configures the default Gemini model for detection
 	EnvVarModelDetectionGemini = "GH_AW_MODEL_DETECTION_GEMINI"
+	// EnvVarModelDetectionAntigravity configures the default Antigravity model for detection
+	EnvVarModelDetectionAntigravity = "GH_AW_MODEL_DETECTION_ANTIGRAVITY"
 	// EnvVarModelDetectionOpenCode configures the default OpenCode model for detection
 	EnvVarModelDetectionOpenCode = "GH_AW_MODEL_DETECTION_OPENCODE"
 	// EnvVarModelAgentCrush configures the default Crush model for agent execution
@@ -252,10 +267,26 @@ const (
 	// isolated in the AWF API proxy sidecar.
 	CopilotBYOKDummyAPIKey = "dummy-byok-key-for-offline-mode"
 
+	// CopilotBYOKDummyAPIKeyEnvVar is the environment variable that holds the
+	// CopilotBYOKDummyAPIKey sentinel value in generated lock files. Using a
+	// non-*_API_KEY-shaped name for the literal value prevents secret scanners from
+	// flagging the generated artifact. COPILOT_API_KEY is then exported in the run:
+	// shell script via shell variable expansion so the value is never written
+	// inline next to a *_API_KEY key in the YAML env: block.
+	CopilotBYOKDummyAPIKeyEnvVar = "COPILOT_DUMMY_BYOK"
+
 	// CopilotBYOKDefaultModel is the explicit fallback model for Copilot BYOK mode.
 	// BYOK providers require a non-empty model, so this value is used when the
 	// corresponding GH_AW_MODEL_*_COPILOT variable is unset.
+	//
+	// Use Claude Sonnet 4.6 as the explicit default model for Copilot BYOK mode.
+	// This matches the current Copilot default model.
 	CopilotBYOKDefaultModel = "claude-sonnet-4.6"
+
+	// CodexDefaultModel is the default model for the Codex agentic engine.
+	// Used as the fallback when no explicit model is configured and the
+	// GH_AW_MODEL_AGENT_CODEX / GH_AW_MODEL_DETECTION_CODEX variable is unset.
+	CodexDefaultModel = "gpt-5.4"
 
 	// ClaudeCLIModelEnvVar is the native environment variable name supported by the Claude Code CLI
 	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
@@ -264,6 +295,10 @@ const (
 	// GeminiCLIModelEnvVar is the native environment variable name supported by the Gemini CLI
 	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
 	GeminiCLIModelEnvVar = "GEMINI_MODEL"
+
+	// AntigravityCLIModelEnvVar is the native environment variable name supported by the Antigravity CLI
+	// for selecting the model. Setting this env var is equivalent to passing --model to the CLI.
+	AntigravityCLIModelEnvVar = "ANTIGRAVITY_MODEL"
 
 	// CrushCLIModelEnvVar is the native environment variable name for Crush model selection.
 	// Crush uses provider/model format (e.g., "anthropic/claude-sonnet-4-20250514").

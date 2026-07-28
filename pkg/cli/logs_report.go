@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/timeutil"
@@ -80,6 +82,16 @@ type LogsSummary struct {
 	// lock files, which contain the word "copilot" in allowed-domains and workflow-source paths
 	// regardless of which engine the workflow actually uses.
 	EngineCounts map[string]int `json:"engine_counts,omitempty" console:"-"`
+
+	// Outcome metrics (populated when outcome evaluation is enabled)
+	OutcomeAccepted        int     `json:"outcome_accepted,omitempty" console:"-"`
+	OutcomeRejected        int     `json:"outcome_rejected,omitempty" console:"-"`
+	OutcomeIgnored         int     `json:"outcome_ignored,omitempty" console:"-"`
+	OutcomePending         int     `json:"outcome_pending,omitempty" console:"-"`
+	OutcomeAcceptanceRate  float64 `json:"outcome_acceptance_rate,omitempty" console:"-"`
+	OutcomeWasteRate       float64 `json:"outcome_waste_rate,omitempty" console:"-"`
+	OutcomeZeroTouchRate   float64 `json:"outcome_zero_touch_rate,omitempty" console:"-"`
+	OutcomeCostPerAccepted float64 `json:"outcome_cost_per_accepted,omitempty" console:"-"`
 }
 
 // RunData contains information about a single workflow run
@@ -101,10 +113,10 @@ type RunData struct {
 	AmbientContext             *AmbientContextMetrics `json:"ambient_context,omitempty" console:"-"`
 	EstimatedCost              float64                `json:"estimated_cost,omitempty" console:"header:Cost ($),format:cost,omitempty"`
 	Turns                      int                    `json:"turns,omitempty" console:"header:Turns,omitempty"`
-	ErrorCount                 int                    `json:"error_count" console:"header:Errors"`
-	WarningCount               int                    `json:"warning_count" console:"header:Warnings"`
-	MissingToolCount           int                    `json:"missing_tool_count" console:"header:Missing Tools"`
-	MissingDataCount           int                    `json:"missing_data_count" console:"header:Missing Data"`
+	ErrorCount                 int                    `json:"error_count,omitempty" console:"header:Errors"`
+	WarningCount               int                    `json:"warning_count,omitempty" console:"header:Warnings"`
+	MissingToolCount           int                    `json:"missing_tool_count,omitempty" console:"header:Missing Tools"`
+	MissingDataCount           int                    `json:"missing_data_count,omitempty" console:"header:Missing Data"`
 	SafeItemsCount             int                    `json:"safe_items_count,omitempty" console:"header:Safe Items,omitempty"`
 	ManifestEntryCount         int                    `json:"manifest_entry_count,omitempty" console:"-"`
 	TemporaryIDMapStatus       string                 `json:"temporary_id_map_status,omitempty" console:"-"`
@@ -307,6 +319,14 @@ func buildLogsData(processedRuns []ProcessedRun, outputDir string, continuation 
 			runData.RunAttempt = awInfo.RunAttempt
 			runData.TargetRepo = awInfo.TargetRepo
 			runData.EventName = awInfo.EventName
+			// Fall back to inferring the workflow path from the display name when the
+			// GitHub API returned an empty path (e.g. for scheduled agentic runs).
+			// This handles both fresh runs and old cached RunSummary entries whose
+			// run.WorkflowPath was persisted as empty before the fix in
+			// logs_run_processor.go was applied.
+			if runData.WorkflowPath == "" && awInfo.WorkflowName != "" {
+				runData.WorkflowPath = inferWorkflowPathFromDisplayName(awInfo.WorkflowName)
+			}
 		}
 		if run.Duration > 0 {
 			runData.Duration = timeutil.FormatDuration(run.Duration)
@@ -431,12 +451,51 @@ func deriveRunClassification(comparison *AuditComparisonData) string {
 	return "normal"
 }
 
-// renderLogsJSON outputs the logs data as JSON
-func renderLogsJSON(data LogsData) error {
-	reportLog.Printf("Rendering logs data as JSON: %d runs", data.Summary.TotalRuns)
+// renderLogsJSON outputs the logs data as JSON.
+// When verbose is false, audit-heavy fields are stripped for compact agentic consumption.
+func renderLogsJSON(data LogsData, verbose bool) error {
+	reportLog.Printf("Rendering logs data as JSON: %d runs, verbose=%v", data.Summary.TotalRuns, verbose)
+
+	if !verbose {
+		data = compactLogsData(data)
+	}
+
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(data)
+}
+
+// compactLogsData strips audit-heavy fields from LogsData for token-efficient agentic output.
+// Removes: comparison, behavior_fingerprint, task_domain, agentic_assessments,
+// token_usage_summary, experiments, ambient_context from each run.
+// Omits episodes when all are standalone (single-run episodes add no information).
+func compactLogsData(data LogsData) LogsData {
+	// Strip audit-heavy fields from runs
+	for i := range data.Runs {
+		data.Runs[i].Comparison = nil
+		data.Runs[i].BehaviorFingerprint = nil
+		data.Runs[i].TaskDomain = nil
+		data.Runs[i].AgenticAssessments = nil
+		data.Runs[i].TokenUsageSummary = nil
+		data.Runs[i].Experiments = nil
+		data.Runs[i].AmbientContext = nil
+		data.Runs[i].AwContext = nil
+	}
+
+	// Omit episodes when all are standalone (no multi-run episodes)
+	allStandalone := true
+	for _, ep := range data.Episodes {
+		if ep.TotalRuns > 1 {
+			allStandalone = false
+			break
+		}
+	}
+	if allStandalone {
+		data.Episodes = nil
+		data.Edges = nil
+	}
+
+	return data
 }
 
 // writeSummaryFile writes the logs data to a JSON file
@@ -456,7 +515,7 @@ func writeSummaryFile(path string, data LogsData, verbose bool) error {
 
 	// Create parent directory if it doesn't exist
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create directory for summary file: %w", err)
 	}
 
@@ -467,7 +526,7 @@ func writeSummaryFile(path string, data LogsData, verbose bool) error {
 	}
 
 	// Write to file
-	if err := os.WriteFile(path, jsonData, 0644); err != nil {
+	if err := os.WriteFile(path, jsonData, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write summary file: %w", err)
 	}
 

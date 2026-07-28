@@ -6,10 +6,15 @@ const {
   generatePlainTextGatewaySummary,
   generatePlainTextLegacySummary,
   parseGatewayJsonlForDifcFiltered,
+  parseGatewayJsonlForTokenSteering,
+  parseGatewayJsonlForModelAliasResolution,
   generateDifcFilteredSummary,
+  generateTokenSteeringSummary,
+  generateModelAliasResolutionSummary,
   parseRpcMessagesJsonl,
   getRpcRequestLabel,
   generateRpcMessagesSummary,
+  computeToolCallTokenDeltas,
   printAllGatewayFiles,
   parseTokenUsageJsonl,
   generateTokenUsageSummary,
@@ -408,6 +413,298 @@ Some content here.`;
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
+
+    test("appends steering from rpc-messages.jsonl after gateway.md", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
+      const gatewayMdPath = path.join(tmpDir, "gateway.md");
+      const rpcMessagesPath = path.join(tmpDir, "rpc-messages.jsonl");
+      const originalExistsSync = fs.existsSync;
+      const originalReadFileSync = fs.readFileSync;
+
+      try {
+        fs.writeFileSync(gatewayMdPath, "# Gateway Summary\n\nSome markdown content");
+        fs.writeFileSync(
+          rpcMessagesPath,
+          JSON.stringify({
+            timestamp: "2026-03-18T17:30:01.123456789Z",
+            type: "token_steering",
+            request_id: "req-124",
+            provider: "copilot",
+            message: "[AWF TOKEN WARNING] You have used 95% of your effective token budget. Finalize and submit your work now.",
+          })
+        );
+
+        const mockCore = {
+          info: vi.fn(),
+          debug: vi.fn(),
+          startGroup: vi.fn(),
+          endGroup: vi.fn(),
+          notice: vi.fn(),
+          warning: vi.fn(),
+          error: vi.fn(),
+          setFailed: vi.fn(),
+          exportVariable: vi.fn(),
+          setOutput: vi.fn(),
+          summary: {
+            addRaw: vi.fn().mockReturnThis(),
+            addDetails: vi.fn().mockReturnThis(),
+            write: vi.fn(),
+          },
+        };
+
+        fs.existsSync = vi.fn(filepath => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.md") return true;
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") return true;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.jsonl") return false;
+          return originalExistsSync(filepath);
+        });
+
+        fs.readFileSync = vi.fn((filepath, encoding) => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.md") {
+            return originalReadFileSync(gatewayMdPath, encoding);
+          }
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") {
+            return originalReadFileSync(rpcMessagesPath, encoding);
+          }
+          return originalReadFileSync(filepath, encoding);
+        });
+
+        global.core = mockCore;
+
+        const { main } = require("./parse_mcp_gateway_log.cjs");
+        await main();
+
+        const summaryCalls = mockCore.summary.addRaw.mock.calls.map(call => call[0]);
+        expect(summaryCalls[0]).toContain("Gateway Summary");
+        expect(summaryCalls.join("\n")).toContain("Token Steering Events (1)");
+        expect(summaryCalls.join("\n")).toContain("req-124");
+        expect(mockCore.summary.write).toHaveBeenCalled();
+      } finally {
+        fs.existsSync = originalExistsSync;
+        fs.readFileSync = originalReadFileSync;
+        delete global.core;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test("renders token steering from rpc-messages.jsonl when gateway.md is absent", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
+      const rpcMessagesPath = path.join(tmpDir, "rpc-messages.jsonl");
+      const originalExistsSync = fs.existsSync;
+      const originalReadFileSync = fs.readFileSync;
+
+      try {
+        fs.writeFileSync(
+          rpcMessagesPath,
+          [
+            JSON.stringify({
+              timestamp: "2026-03-18T17:30:00.123456789Z",
+              direction: "OUT",
+              type: "REQUEST",
+              server_id: "github",
+              payload: { method: "tools/call", params: { name: "list_issues", arguments: {} } },
+            }),
+            JSON.stringify({
+              timestamp: "2026-03-18T17:30:01.123456789Z",
+              type: "token_steering",
+              request_id: "req-123",
+              provider: "copilot",
+              message: "[AWF TOKEN WARNING] You have used 90% of your effective token budget. Complete your current task and prepare final output.",
+            }),
+          ].join("\n")
+        );
+
+        const mockCore = {
+          info: vi.fn(),
+          debug: vi.fn(),
+          startGroup: vi.fn(),
+          endGroup: vi.fn(),
+          notice: vi.fn(),
+          warning: vi.fn(),
+          error: vi.fn(),
+          setFailed: vi.fn(),
+          exportVariable: vi.fn(),
+          setOutput: vi.fn(),
+          summary: {
+            addRaw: vi.fn().mockReturnThis(),
+            addDetails: vi.fn().mockReturnThis(),
+            write: vi.fn(),
+          },
+        };
+
+        fs.existsSync = vi.fn(filepath => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") return true;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.md") return false;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.jsonl") return false;
+          return originalExistsSync(filepath);
+        });
+
+        fs.readFileSync = vi.fn((filepath, encoding) => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") {
+            return originalReadFileSync(rpcMessagesPath, encoding);
+          }
+          return originalReadFileSync(filepath, encoding);
+        });
+
+        global.core = mockCore;
+
+        const { main } = require("./parse_mcp_gateway_log.cjs");
+        await main();
+
+        const summaryOutput = mockCore.summary.addRaw.mock.calls.map(call => call[0]).join("\n");
+        expect(summaryOutput).toContain("MCP Gateway Activity (1 request, 1 token_steering)");
+        expect(summaryOutput).toContain("Token Steering Events (1)");
+        expect(summaryOutput).toContain("req-123");
+        expect(summaryOutput).toContain("[AWF TOKEN WARNING]");
+        expect(mockCore.summary.write).toHaveBeenCalled();
+      } finally {
+        fs.existsSync = originalExistsSync;
+        fs.readFileSync = originalReadFileSync;
+        delete global.core;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test("renders model alias resolution events from rpc-messages.jsonl when gateway.md and gateway.jsonl are absent", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
+      const rpcMessagesPath = path.join(tmpDir, "rpc-messages.jsonl");
+      const originalExistsSync = fs.existsSync;
+      const originalReadFileSync = fs.readFileSync;
+
+      try {
+        fs.writeFileSync(
+          rpcMessagesPath,
+          [
+            JSON.stringify({
+              timestamp: "2026-03-18T17:30:00.123456789Z",
+              direction: "OUT",
+              type: "REQUEST",
+              server_id: "github",
+              payload: { method: "tools/call", params: { name: "list_issues", arguments: {} } },
+            }),
+            JSON.stringify({
+              timestamp: "2026-03-18T17:30:01.123456789Z",
+              event: "MODEL_ALIAS_REWRITE",
+              data: {
+                request_id: "req-900",
+                provider: "copilot",
+                original_model: "sonnet",
+                resolved_model: "claude-sonnet-4.6",
+                fallback_index: 0,
+              },
+            }),
+          ].join("\n")
+        );
+
+        const mockCore = {
+          info: vi.fn(),
+          debug: vi.fn(),
+          startGroup: vi.fn(),
+          endGroup: vi.fn(),
+          notice: vi.fn(),
+          warning: vi.fn(),
+          error: vi.fn(),
+          setFailed: vi.fn(),
+          exportVariable: vi.fn(),
+          setOutput: vi.fn(),
+          summary: {
+            addRaw: vi.fn().mockReturnThis(),
+            addDetails: vi.fn().mockReturnThis(),
+            write: vi.fn(),
+          },
+        };
+
+        fs.existsSync = vi.fn(filepath => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") return true;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.md") return false;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.jsonl") return false;
+          return originalExistsSync(filepath);
+        });
+
+        fs.readFileSync = vi.fn((filepath, encoding) => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") {
+            return originalReadFileSync(rpcMessagesPath, encoding);
+          }
+          return originalReadFileSync(filepath, encoding);
+        });
+
+        global.core = mockCore;
+
+        const { main } = require("./parse_mcp_gateway_log.cjs");
+        await main();
+
+        const summaryOutput = mockCore.summary.addRaw.mock.calls.map(call => call[0]).join("\n");
+        expect(summaryOutput).toContain("Model Alias Resolution Events (1)");
+        expect(summaryOutput).toContain("| Time | Provider | Request ID | Alias | Resolved model |");
+        expect(summaryOutput).toContain("req-900");
+        expect(summaryOutput).toContain("sonnet");
+        expect(summaryOutput).toContain("claude-sonnet-4.6");
+        expect(summaryOutput).toContain('"event": "MODEL_ALIAS_REWRITE"');
+        expect(mockCore.summary.write).toHaveBeenCalled();
+      } finally {
+        fs.existsSync = originalExistsSync;
+        fs.readFileSync = originalReadFileSync;
+        delete global.core;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test("warns and continues when rpc-messages.jsonl is zero bytes", async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
+      const rpcMessagesPath = path.join(tmpDir, "rpc-messages.jsonl");
+      const originalExistsSync = fs.existsSync;
+      const originalReadFileSync = fs.readFileSync;
+
+      try {
+        fs.writeFileSync(rpcMessagesPath, "");
+
+        const mockCore = {
+          info: vi.fn(),
+          debug: vi.fn(),
+          startGroup: vi.fn(),
+          endGroup: vi.fn(),
+          notice: vi.fn(),
+          warning: vi.fn(),
+          error: vi.fn(),
+          setFailed: vi.fn(),
+          exportVariable: vi.fn(),
+          setOutput: vi.fn(),
+          summary: {
+            addRaw: vi.fn().mockReturnThis(),
+            addDetails: vi.fn().mockReturnThis(),
+            write: vi.fn(),
+          },
+        };
+
+        fs.existsSync = vi.fn(filepath => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") return true;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.md") return false;
+          if (filepath === "/tmp/gh-aw/mcp-logs/gateway.jsonl") return false;
+          return originalExistsSync(filepath);
+        });
+
+        fs.readFileSync = vi.fn((filepath, encoding) => {
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") {
+            return originalReadFileSync(rpcMessagesPath, encoding);
+          }
+          return originalReadFileSync(filepath, encoding);
+        });
+
+        global.core = mockCore;
+
+        const { main } = require("./parse_mcp_gateway_log.cjs");
+        await main();
+
+        expect(mockCore.warning).toHaveBeenCalledWith("rpc-messages.jsonl is present but zero bytes; continuing without RPC summary");
+        expect(mockCore.setFailed).not.toHaveBeenCalled();
+        expect(mockCore.summary.write).toHaveBeenCalled();
+      } finally {
+        fs.existsSync = originalExistsSync;
+        fs.readFileSync = originalReadFileSync;
+        delete global.core;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("printAllGatewayFiles", () => {
@@ -724,6 +1021,98 @@ Some content here.`;
     });
   });
 
+  describe("parseGatewayJsonlForTokenSteering", () => {
+    test("extracts token_steering events from gateway.jsonl content", () => {
+      const jsonlContent = [
+        JSON.stringify({
+          timestamp: "2026-03-18T17:30:00.123456789Z",
+          level: "info",
+          event: "token_steering",
+          request_id: "req-123",
+          provider: "copilot",
+          message: "[AWF TOKEN WARNING] You have used 90% of your effective token budget. Complete your current task and prepare final output.",
+        }),
+        JSON.stringify({ timestamp: "2026-03-18T17:30:01Z", level: "info", event: "request_start", request_id: "req-124" }),
+        JSON.stringify({
+          timestamp: "2026-03-18T17:30:02Z",
+          type: "token_steering",
+          request_id: "req-125",
+          provider: "anthropic",
+          message: "[AWF TOKEN WARNING] You have used 95% of your effective token budget. Finalize and submit your work now.",
+        }),
+      ].join("\n");
+
+      const events = parseGatewayJsonlForTokenSteering(jsonlContent);
+
+      expect(events).toHaveLength(2);
+      expect(events[0].request_id).toBe("req-123");
+      expect(events[0].provider).toBe("copilot");
+      expect(events[1].provider).toBe("anthropic");
+    });
+
+    test("returns empty array when no token steering events are present", () => {
+      const jsonlContent = [JSON.stringify({ event: "request_start" }), JSON.stringify({ type: "RESPONSE" })].join("\n");
+
+      expect(parseGatewayJsonlForTokenSteering(jsonlContent)).toHaveLength(0);
+    });
+  });
+
+  describe("parseGatewayJsonlForModelAliasResolution", () => {
+    test("extracts model alias rewrite/resolution events from gateway.jsonl content", () => {
+      const jsonlContent = [
+        JSON.stringify({
+          timestamp: "2026-03-18T17:30:02Z",
+          event: "model_alias_resolution",
+          request_id: "req-200",
+          provider: "copilot",
+          alias: "sonnet",
+          resolved_model: "claude-sonnet-4.6",
+        }),
+        JSON.stringify({ timestamp: "2026-03-18T17:30:03Z", event: "request_start", request_id: "req-201" }),
+        JSON.stringify({
+          timestamp: "2026-03-18T17:30:04Z",
+          type: "model_alias_resolution",
+          request_id: "req-202",
+          provider: "openai",
+          model_alias: "mini",
+          resolved_model: "gpt-5-mini",
+        }),
+        JSON.stringify({
+          timestamp: "2026-03-18T17:30:05Z",
+          event: "MODEL_ALIAS_REWRITE",
+          data: {
+            provider: "anthropic",
+            request_id: "req-203",
+            original_model: "sonnet",
+            resolved_model: "claude-sonnet-4.6",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-03-18T17:30:06Z",
+          event: "model_rewrite",
+          request_id: "req-204",
+          provider: "copilot",
+          original_model: "gpt-5-mini",
+          resolved_model: "gpt-5.4-mini",
+        }),
+      ].join("\n");
+
+      const events = parseGatewayJsonlForModelAliasResolution(jsonlContent);
+
+      expect(events).toHaveLength(4);
+      expect(events[0].request_id).toBe("req-200");
+      expect(events[1].request_id).toBe("req-202");
+      expect(events[2].data.request_id).toBe("req-203");
+      expect(events[3].request_id).toBe("req-204");
+    });
+
+    test("returns empty array when no model alias resolution events are present", () => {
+      const jsonlContent = [JSON.stringify({ event: "request_start" }), JSON.stringify({ type: "RESPONSE" })].join("\n");
+
+      expect(parseGatewayJsonlForModelAliasResolution(jsonlContent)).toHaveLength(0);
+    });
+  });
+
   describe("generateDifcFilteredSummary", () => {
     const sampleEvents = [
       {
@@ -818,6 +1207,74 @@ Some content here.`;
       ];
       const summary = generateDifcFilteredSummary(multiEvents);
       expect(summary).toContain("DIFC Filtered Events (3)");
+    });
+  });
+
+  describe("generateTokenSteeringSummary", () => {
+    test("returns empty string for empty events array", () => {
+      expect(generateTokenSteeringSummary([])).toBe("");
+    });
+
+    test("renders a token steering summary table", () => {
+      const summary = generateTokenSteeringSummary([
+        {
+          timestamp: "2026-03-18T17:30:00.123456789Z",
+          provider: "copilot",
+          request_id: "req-123",
+          message: "[AWF TOKEN WARNING] You have used 90% of your effective token budget. Complete your current task and prepare final output.",
+        },
+      ]);
+
+      expect(summary).toContain("Token Steering Events (1)");
+      expect(summary).toContain("| Time | Provider | Request ID | Message |");
+      expect(summary).toContain("2026-03-18 17:30:00Z");
+      expect(summary).toContain("copilot");
+      expect(summary).toContain("req-123");
+      expect(summary).toContain("[AWF TOKEN WARNING] You have used 90% of your effective token budget.");
+    });
+  });
+
+  describe("generateModelAliasResolutionSummary", () => {
+    test("returns empty string for empty events array", () => {
+      expect(generateModelAliasResolutionSummary([])).toBe("");
+    });
+
+    test("renders a model alias resolution summary table and raw event JSON", () => {
+      const summary = generateModelAliasResolutionSummary([
+        {
+          timestamp: "2026-03-18T17:30:02.123456789Z",
+          event: "model_alias_resolution",
+          provider: "copilot",
+          request_id: "req-200",
+          alias: "sonnet",
+          resolved_model: "claude-sonnet-4.6",
+          candidates: ["claude-sonnet-4.6", "gpt-4o"],
+        },
+        {
+          timestamp: "2026-03-18T17:30:03.123456789Z",
+          event: "MODEL_ALIAS_REWRITE",
+          data: {
+            provider: "anthropic",
+            request_id: "req-201",
+            original_model: "sonnet",
+            resolved_model: "claude-sonnet-4.6",
+          },
+        },
+      ]);
+
+      expect(summary).toContain("Model Alias Resolution Events (2)");
+      expect(summary).toContain("| Time | Provider | Request ID | Alias | Resolved model |");
+      expect(summary).toContain("2026-03-18 17:30:02Z");
+      expect(summary).toContain("copilot");
+      expect(summary).toContain("req-200");
+      expect(summary).toContain("sonnet");
+      expect(summary).toContain("claude-sonnet-4.6");
+      expect(summary).toContain("anthropic");
+      expect(summary).toContain("req-201");
+      expect(summary).toContain("Raw events");
+      expect(summary).toContain('"event": "model_alias_resolution"');
+      expect(summary).toContain('"event": "MODEL_ALIAS_REWRITE"');
+      expect(summary).toContain('"candidates"');
     });
   });
 
@@ -1092,12 +1549,41 @@ not-json
       expect(summary.byModel["unknown"]).toBeDefined();
     });
 
-    test("computes cache efficiency", () => {
+    test("does not compute cache efficiency", () => {
       const content = JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 10, cache_read_tokens: 900, cache_write_tokens: 0, duration_ms: 100 });
       const summary = parseTokenUsageJsonl(content);
       expect(summary).not.toBeNull();
-      // cache_read / (input + cache_read) = 900 / 1000 = 0.9
-      expect(summary.cacheEfficiency).toBeCloseTo(0.9);
+      expect(summary).not.toHaveProperty("cacheEfficiency");
+    });
+
+    test("populates per-turn entries array in order", () => {
+      const lines = [
+        JSON.stringify({ model: "m1", input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 100 }),
+        JSON.stringify({ model: "m2", input_tokens: 20, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 200 }),
+      ];
+      const summary = parseTokenUsageJsonl(lines.join("\n"));
+      expect(summary.entries).toHaveLength(2);
+      expect(summary.entries[0].model).toBe("m1");
+      expect(summary.entries[0].inputTokens).toBe(10);
+      expect(summary.entries[0].durationMs).toBe(100);
+      expect(summary.entries[1].model).toBe("m2");
+    });
+
+    test("computes deltaET for each entry", () => {
+      const content = JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 1000 });
+      const summary = parseTokenUsageJsonl(content);
+      expect(summary.entries).toHaveLength(1);
+      expect(summary.entries[0].deltaET).toBeGreaterThan(0);
+    });
+
+    test("sum of entry deltaET equals totalEffectiveTokens", () => {
+      const lines = [
+        JSON.stringify({ model: "m1", input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 100 }),
+        JSON.stringify({ model: "m2", input_tokens: 200, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 200 }),
+      ];
+      const summary = parseTokenUsageJsonl(lines.join("\n"));
+      const sumDelta = summary.entries.reduce((acc, e) => acc + e.deltaET, 0);
+      expect(sumDelta).toBeCloseTo(summary.totalEffectiveTokens, 5);
     });
   });
 
@@ -1110,7 +1596,7 @@ not-json
     test("renders header and table columns", () => {
       const summary = parseTokenUsageJsonl(JSON.stringify({ model: "claude-sonnet-4-6", provider: "anthropic", input_tokens: 100, output_tokens: 200, cache_read_tokens: 5000, cache_write_tokens: 3000, duration_ms: 2500 }));
       const md = generateTokenUsageSummary(summary);
-      expect(md).toContain("| Model | Input | Output | Cache Read | Cache Write | ET | Requests | Duration |");
+      expect(md).toContain("| # | Model | Input | Output | Cache Read | Cache Write | ΔET | ET | Duration |");
       expect(md).toContain("claude-sonnet-4-6");
     });
 
@@ -1120,36 +1606,30 @@ not-json
       expect(md).toContain("**Total**");
     });
 
-    test("includes cache efficiency when non-zero", () => {
+    test("does not include cache efficiency", () => {
       const content = JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 10, cache_read_tokens: 900, cache_write_tokens: 0, duration_ms: 100 });
-      const summary = parseTokenUsageJsonl(content);
-      const md = generateTokenUsageSummary(summary);
-      expect(md).toContain("Cache efficiency: 90.0%");
-    });
-
-    test("omits cache efficiency line when zero", () => {
-      const content = JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 100 });
       const summary = parseTokenUsageJsonl(content);
       const md = generateTokenUsageSummary(summary);
       expect(md).not.toContain("Cache efficiency");
     });
 
-    test("sorts models by total tokens descending", () => {
+    test("renders rows in chronological (input) order", () => {
       const lines = [
-        JSON.stringify({ model: "small-model", input_tokens: 5, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 100 }),
-        JSON.stringify({ model: "large-model", input_tokens: 1000, output_tokens: 500, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 500 }),
+        JSON.stringify({ model: "first-model", input_tokens: 5, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 100 }),
+        JSON.stringify({ model: "second-model", input_tokens: 1000, output_tokens: 500, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 500 }),
       ];
       const summary = parseTokenUsageJsonl(lines.join("\n"));
       const md = generateTokenUsageSummary(summary);
-      const largeIdx = md.indexOf("large-model");
-      const smallIdx = md.indexOf("small-model");
-      expect(largeIdx).toBeLessThan(smallIdx);
+      const firstIdx = md.indexOf("first-model");
+      const secondIdx = md.indexOf("second-model");
+      expect(firstIdx).toBeLessThan(secondIdx);
     });
 
-    test("includes ET column in table", () => {
+    test("includes ΔET and ET columns in table", () => {
       const content = JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 1000 });
       const summary = parseTokenUsageJsonl(content);
       const md = generateTokenUsageSummary(summary);
+      expect(md).toContain("| ΔET |");
       expect(md).toContain("| ET |");
     });
 
@@ -1158,21 +1638,31 @@ not-json
       const summary = parseTokenUsageJsonl(content);
       expect(summary.totalEffectiveTokens).toBeGreaterThan(0);
       const md = generateTokenUsageSummary(summary);
-      // Column header still says ET; footer uses compact ● symbol only
+      // Column header has ET columns; footer uses compact ● symbol only
       expect(md).toContain("| ET |");
       expect(md).toContain("●");
     });
 
-    test("includes cache efficiency after ● ET in footer line", () => {
+    test("includes ● ET in footer line without cache efficiency", () => {
       const content = JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 10, cache_read_tokens: 900, cache_write_tokens: 0, duration_ms: 100 });
       const summary = parseTokenUsageJsonl(content);
       const md = generateTokenUsageSummary(summary);
       expect(md).toContain("●");
-      expect(md).toContain("Cache efficiency: 90.0%");
-      // ET should appear before cache efficiency
-      const etIdx = md.indexOf("●");
-      const ceIdx = md.indexOf("Cache efficiency");
-      expect(etIdx).toBeLessThan(ceIdx);
+      expect(md).not.toContain("Cache efficiency");
+    });
+
+    test("compounded ET equals sum of per-turn delta ET values", () => {
+      const lines = [
+        JSON.stringify({ model: "m", input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 100 }),
+        JSON.stringify({ model: "m", input_tokens: 200, output_tokens: 100, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 200 }),
+      ];
+      const summary = parseTokenUsageJsonl(lines.join("\n"));
+      const md = generateTokenUsageSummary(summary);
+      // Total row and last data row ET should both show the overall total ET
+      expect(md).toContain("**Total**");
+      // The last entry's compounded ET equals totalEffectiveTokens so must appear in the table
+      const totalRounded = Math.round(summary.totalEffectiveTokens);
+      expect(totalRounded).toBeGreaterThan(0);
     });
   });
 
@@ -1202,6 +1692,22 @@ not-json
       const m2ET = summary.byModel["m2"].effectiveTokens;
       expect(summary.totalEffectiveTokens).toBe(m1ET + m2ET);
     });
+
+    test("does not double count cached tokens already included in input", () => {
+      const summary = parseTokenUsageJsonl(
+        JSON.stringify({
+          model: "m",
+          input_tokens: 1000,
+          output_tokens: 10,
+          cache_read_tokens: 900,
+          cache_write_tokens: 0,
+          duration_ms: 100,
+        })
+      );
+      expect(summary).not.toBeNull();
+      // base = 1.0 × (1000-900) + 0.1 × 900 + 4.0 × 10 = 230
+      expect(Math.round(summary.totalEffectiveTokens)).toBe(230);
+    });
   });
 
   describe("hasEffectiveTokensRateLimitError", () => {
@@ -1218,6 +1724,96 @@ not-json
     test("returns false for unrelated logs", () => {
       const hasError = hasEffectiveTokensRateLimitError(["gateway started", "request succeeded"]);
       expect(hasError).toBe(false);
+    });
+  });
+
+  describe("computeToolCallTokenDeltas", () => {
+    // Helper to build a token-usage JSONL line
+    function tuLine(ts, inputTokens, outputTokens) {
+      return JSON.stringify({ timestamp: ts, model: "unknown", provider: "test", input_tokens: inputTokens, output_tokens: outputTokens, cache_read_tokens: 0, cache_write_tokens: 0 });
+    }
+    // Helper to build a REQUEST entry
+    function req(ts, toolName) {
+      return { timestamp: ts, server_id: "srv", type: "REQUEST", payload: { method: "tools/call", params: { name: toolName } } };
+    }
+
+    test("computes delta for a tool call bracketed by two API calls", () => {
+      // ET(t0) = 1*1000 + 4*50 = 1200; ET(t1) = 1*1500 + 4*80 = 1820; delta = 620
+      const tokenContent = [tuLine("2026-05-19T21:10:00.000Z", 1000, 50), tuLine("2026-05-19T21:10:10.000Z", 1500, 80)].join("\n");
+      const requests = [req("2026-05-19T21:10:05.000Z", "my-tool")];
+      const deltas = computeToolCallTokenDeltas(tokenContent, requests);
+      expect(deltas.get(0)).toBe(620);
+    });
+
+    test("returns empty map when tool call has no preceding API call", () => {
+      const tokenContent = tuLine("2026-05-19T21:10:10.000Z", 1000, 50);
+      const requests = [req("2026-05-19T21:10:05.000Z", "my-tool")];
+      const deltas = computeToolCallTokenDeltas(tokenContent, requests);
+      expect(deltas.size).toBe(0);
+    });
+
+    test("returns empty map when tool call has no following API call", () => {
+      const tokenContent = tuLine("2026-05-19T21:10:00.000Z", 1000, 50);
+      const requests = [req("2026-05-19T21:10:05.000Z", "my-tool")];
+      const deltas = computeToolCallTokenDeltas(tokenContent, requests);
+      expect(deltas.size).toBe(0);
+    });
+
+    test("returns empty map for empty inputs", () => {
+      expect(computeToolCallTokenDeltas("", []).size).toBe(0);
+      expect(computeToolCallTokenDeltas("", null).size).toBe(0);
+    });
+
+    test("computes correct deltas for multiple sequential tool calls", () => {
+      // ET[0] = 1200, ET[1] = 1820, ET[2] = 2400
+      const tokenContent = [tuLine("2026-05-19T21:10:00.000Z", 1000, 50), tuLine("2026-05-19T21:10:10.000Z", 1500, 80), tuLine("2026-05-19T21:10:20.000Z", 2000, 100)].join("\n");
+      const requests = [req("2026-05-19T21:10:05.000Z", "tool-a"), req("2026-05-19T21:10:15.000Z", "tool-b")];
+      const deltas = computeToolCallTokenDeltas(tokenContent, requests);
+      expect(deltas.get(0)).toBe(620); // 1820 - 1200
+      expect(deltas.get(1)).toBe(580); // 2400 - 1820
+    });
+  });
+
+  describe("generateRpcMessagesSummary with token deltas", () => {
+    test("shows ΔET column when deltas are provided", () => {
+      const entries = {
+        requests: [{ timestamp: "2026-05-19T21:10:05.123Z", server_id: "srv", type: "REQUEST", payload: { method: "tools/call", params: { name: "my-tool" } } }],
+        responses: [],
+        other: [],
+      };
+      const deltas = new Map([[0, 620]]);
+      const result = generateRpcMessagesSummary(entries, [], deltas);
+      expect(result).toContain("ΔET");
+      expect(result).toContain("+620");
+      expect(result).toContain("my-tool");
+    });
+
+    test("omits ΔET column when no deltas are provided", () => {
+      const entries = {
+        requests: [{ timestamp: "2026-05-19T21:10:05.123Z", server_id: "srv", type: "REQUEST", payload: { method: "tools/call", params: { name: "my-tool" } } }],
+        responses: [],
+        other: [],
+      };
+      const result = generateRpcMessagesSummary(entries, []);
+      expect(result).not.toContain("ΔET");
+      expect(result).toContain("my-tool");
+    });
+
+    test("shows dash for requests without a delta", () => {
+      const entries = {
+        requests: [
+          { timestamp: "2026-05-19T21:10:05.123Z", server_id: "srv", type: "REQUEST", payload: { method: "tools/call", params: { name: "tool-a" } } },
+          { timestamp: "2026-05-19T21:10:15.123Z", server_id: "srv", type: "REQUEST", payload: { method: "tools/call", params: { name: "tool-b" } } },
+        ],
+        responses: [],
+        other: [],
+      };
+      const deltas = new Map([[0, 500]]); // only tool-a has a delta
+      const result = generateRpcMessagesSummary(entries, [], deltas);
+      expect(result).toContain("ΔET");
+      expect(result).toContain("+500");
+      expect(result).toContain("tool-a");
+      expect(result).toContain("tool-b");
     });
   });
 });

@@ -1,12 +1,13 @@
 ---
+emoji: "🔧"
 description: Workflow generator that updates issue status and assigns to Copilot coding agent for workflow design
 on:
   issues:
     types: [opened]
     lock-for-agent: true
   reaction: "eyes"
-rate-limit:
-  max: 5
+user-rate-limit:
+  max-runs-per-window: 5
   window: 60
 permissions:
   contents: read
@@ -17,7 +18,7 @@ engine:
   agent: agentic-workflows
 imports:
   - shared/github-guard-policy.md
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   github:

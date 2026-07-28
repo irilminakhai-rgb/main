@@ -22,21 +22,13 @@ Serena is a **language service protocol (LSP) MCP server** for semantic code ana
 
 ## Configuration
 
-Import the shared Serena workflow via the `imports:` field — `tools.serena` has been removed:
+Import the shared Serena workflow via the `imports:` field — `tools.serena` has been removed. For multi-language, first entry is the default fallback:
 
 ```yaml
 imports:
   - uses: shared/mcp/serena.md
     with:
-      languages: ["go"]  # Specify language(s): go, typescript, python, ruby, rust, java, cpp, csharp
-```
-
-Multi-language repositories:
-```yaml
-imports:
-  - uses: shared/mcp/serena.md
-    with:
-      languages: ["go", "typescript"]  # First language is default fallback
+      languages: ["go", "typescript"]  # go, typescript, python, ruby, rust, java, cpp, csharp
 ```
 
 ## Available Serena Tools
@@ -68,18 +60,11 @@ imports:
 
 ### 1. Activate Serena First
 
-**Always call activate_project before other Serena tools:**
-
-```javascript
-// activate_project tool
-{
-  "path": "/home/runner/work/gh-aw/gh-aw"
-}
-```
+Always call `activate_project` before other Serena tools, passing the workspace path.
 
 ### 2. Combine with Other Tools
 
-**Best practice**: Use bash for discovery, Serena for analysis
+Use `bash` for file discovery, Serena for semantic analysis, `edit` for changes.
 
 ```yaml
 imports:
@@ -94,14 +79,7 @@ tools:
     toolsets: [default]
 ```
 
-**Pattern**: 
-1. Use `bash` to list files
-2. Use Serena to analyze semantic structure
-3. Use `edit` to make changes
-
 ### 3. Use Cache for Recurring Analysis
-
-Track analysis state across runs:
 
 ```yaml
 imports:
@@ -110,46 +88,6 @@ imports:
       languages: ["go"]
 cache-memory: true  # Store analysis history
 ```
-
-Load cache → Analyze new/changed files → Save results → Avoid redundant work
-
-## Common Patterns
-
-### Pattern 1: Find All Function Usages
-
-```
-1. Use find_symbol to locate function definition
-2. Use find_referencing_code_snippets to find call sites
-3. Analyze patterns
-```
-
-### Pattern 2: Code Quality Analysis
-
-```
-1. Use get_symbols_overview on multiple files
-2. Use find_symbol for similar function names
-3. Use search_for_pattern for duplicate logic
-4. Identify consolidation opportunities
-```
-
-### Pattern 3: Daily Code Analysis
-
-```
-1. Load previous state from cache-memory
-2. Select files using round-robin or priority
-3. Use Serena for semantic analysis
-4. Save findings to cache
-5. Generate improvement tasks
-```
-
-## Production Examples
-
-Workflows successfully using Serena:
-
-- **go-fan** (97.6% success) - Go module usage analysis with round-robin
-- **sergo** (94.4% success) - Daily code quality with 50/50 cached/new strategies
-- **semantic-function-refactor** - Function clustering and outlier detection
-- **daily-compiler-quality** - Rotating file analysis with cache tracking
 
 ## Common Pitfalls
 
@@ -160,23 +98,4 @@ Workflows successfully using Serena:
 
 ## Supported Languages
 
-Primary languages with full LSP features:
-- `go` (gopls)
-- `typescript` (TypeScript/JavaScript)
-- `python` (jedi/pyright)
-- `ruby` (solargraph)
-- `rust` (rust-analyzer)
-- `java`, `cpp`, `csharp`
-
-See `.serena/project.yml` for complete list (25+ languages).
-
-## Decision Tree
-
-```
-Task requires code semantics/structure?
-├─ NO → Use bash/edit/view
-└─ YES
-    ├─ Simple text search/replace? → Use grep/bash
-    ├─ Config/data files? → Use edit
-    └─ Symbol/structure/semantic patterns? → Use Serena ✅
-```
+Full LSP: `go` (gopls), `typescript`, `python` (jedi/pyright), `ruby` (solargraph), `rust` (rust-analyzer), `java`, `cpp`, `csharp`. See `.serena/project.yml` for full list (25+).

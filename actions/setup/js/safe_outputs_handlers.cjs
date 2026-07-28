@@ -20,6 +20,81 @@ const { findRepoCheckout } = require("./find_repo_checkout.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 const { getOrGenerateTemporaryId } = require("./temporary_id.cjs");
 const { parseAllowedExtensionsEnv } = require("./allowed_extensions_helpers.cjs");
+const { sanitizeTitle, applyTitlePrefix } = require("./sanitize_title.cjs");
+const { parseDeduplicateByTitle, normalizeTitleForDedup, findDuplicateByTitle } = require("./issue_title_dedup.cjs");
+const { validateCreatePullRequestIntent, validatePushToPullRequestBranchIntent, validateCreateIssueIntent, validateAddCommentIntent } = require("./intent_probe.cjs");
+const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
+
+/**
+ * @param {string} error
+ * @returns {{content: Array<{type: "text", text: string}>, isError: true}}
+ */
+function buildIntentErrorResponse(error) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          result: "error",
+          error,
+        }),
+      },
+    ],
+    isError: true,
+  };
+}
+
+/**
+ * Returns true if `args` contains at least one meaningful field for update_pull_request:
+ * a string `title`, a string `body`, or `update_branch === true`.
+ * Mirrors the downstream requiresOneOf:title,body,update_branch validation in
+ * safe_output_type_validator.cjs (which also excludes field === false from the count).
+ * @param {Record<string, any> | null | undefined} args
+ * @returns {boolean}
+ */
+function hasUpdatePullRequestFields(args) {
+  const safeArgs = args || {};
+  return typeof safeArgs.title === "string" || typeof safeArgs.body === "string" || safeArgs.update_branch === true;
+}
+
+/**
+ * Parse branch pattern configuration from array or comma-separated string.
+ * @param {string[]|string|undefined} value
+ * @returns {string[]}
+ */
+function parseAllowedBranchPatterns(value) {
+  if (Array.isArray(value)) {
+    return value.map(item => String(item).trim()).filter(Boolean);
+  }
+  if (typeof value === "string") {
+    return value
+      .split(",")
+      .map(item => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * @param {string} branch
+ * @param {string[]} allowedPatterns
+ * @returns {boolean}
+ */
+function isAllowedBranch(branch, allowedPatterns) {
+  for (const pattern of allowedPatterns) {
+    if (branch === pattern) {
+      return true;
+    }
+    if (pattern === "*") {
+      // Add this fast-path
+      return true;
+    }
+    if (pattern.includes("*") && globPatternToRegex(pattern, { pathMode: true, caseSensitive: true }).test(branch)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Create handlers for safe output tools
@@ -29,18 +104,16 @@ const { parseAllowedExtensionsEnv } = require("./allowed_extensions_helpers.cjs"
  * @returns {Object} An object containing all handler functions
  */
 function createHandlers(server, appendSafeOutput, config = {}) {
-  /**
-   * Default handler for safe output tools
-   * @param {string} type - The tool type
-   * @returns {Function} Handler function
-   */
-  const defaultHandler = type => args => {
-    const entry = { ...(args || {}), type };
+  const TOKEN_THRESHOLD = 16000;
 
-    // Check if any field in the entry has content exceeding 16000 tokens
+  /**
+   * Detect and offload large string fields to files.
+   * @param {Record<string, any>} entry
+   * @returns {Object | null} MCP response if large content was handled, else null
+   */
+  const maybeHandleLargeContent = entry => {
     let largeContent = null;
     let largeFieldName = null;
-    const TOKEN_THRESHOLD = 16000;
 
     for (const [key, value] of Object.entries(entry)) {
       if (typeof value === "string") {
@@ -54,26 +127,34 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       }
     }
 
-    if (largeContent && largeFieldName) {
-      // Write large content to file
-      const fileInfo = writeLargeContentToFile(largeContent);
-
-      // Replace large field with file reference
-      entry[largeFieldName] = `[Content too large, saved to file: ${fileInfo.filename}]`;
-
-      // Append modified entry to safe outputs
-      appendSafeOutput(entry);
-
-      // Return file info to the agent
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(fileInfo),
-          },
-        ],
-      };
+    if (!largeContent || !largeFieldName) {
+      return null;
     }
+
+    const fileInfo = writeLargeContentToFile(largeContent);
+    entry[largeFieldName] = `[Content too large, saved to file: ${fileInfo.filename}]`;
+    appendSafeOutput(entry);
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(fileInfo),
+        },
+      ],
+    };
+  };
+
+  /**
+   * Default handler for safe output tools
+   * Spec cross-reference: Safe Output Outcome Evaluation §2/§4/§5/§6/§7/§8/§9/§10/§11/§12/§13/§14/§15/§16/§18/§19/§20/§21/§22/§23/§24/§25/§26/§27/§28/§29.
+   * @param {string} type - The tool type
+   * @returns {Function} Handler function
+   */
+  const defaultHandler = type => args => {
+    const entry = { ...(args || {}), type };
+    const largeContentResponse = maybeHandleLargeContent(entry);
+    if (largeContentResponse) return largeContentResponse;
 
     // Normal case - no large content
     appendSafeOutput(entry);
@@ -87,8 +168,20 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     };
   };
 
+  const createIssueConfig = config.create_issue || {};
+  let deduplicateByTitle = { enabled: false, maxDistance: 0 };
+  try {
+    deduplicateByTitle = parseDeduplicateByTitle(createIssueConfig.deduplicate_by_title);
+  } catch (error) {
+    throw new Error(`${ERR_VALIDATION}: ${getErrorMessage(error)}`);
+  }
+  const createIssueTitlePrefix = createIssueConfig.title_prefix ?? "";
+  /** @type {Map<string, Array<{title: string, normalizedTitle: string}>>} */
+  const seenIssueTitlesByRepo = new Map();
+
   /**
    * Handler for upload_asset tool
+   * Spec cross-reference: not part of the numbered outcome types in Safe Output Outcome Evaluation v1.0.0.
    */
   const uploadAssetHandler = args => {
     const branchName = process.env.GH_AW_ASSETS_BRANCH;
@@ -206,7 +299,9 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
   /**
    * Handler for create_pull_request tool
+   * Spec cross-reference: Safe Output Outcome Evaluation §1 (`create_pull_request`).
    * Resolves the current branch if branch is not provided or is the base branch
+   * Validates exploratory probe payloads against the resolved effective branch
    * Generates git patch for the changes (unless allow-empty is true)
    * Supports multi-repo scenarios via the optional 'repo' parameter
    */
@@ -242,23 +337,12 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     }
     const { repoParts } = repoResult;
 
-    // Get base branch for the resolved target repository.
-    // Prefer explicit safe-output config value when provided, otherwise fall back
-    // to dynamic resolution from trigger context/default branch.
-    const baseBranch = prConfig.base_branch || (await getBaseBranch(repoParts));
-
-    // Store the resolved base branch in the entry so the apply-time checkout step
-    // can use it directly instead of inferring from event context.
-    // This makes the safe output "self-describing" and fixes checkout for events
-    // like issue_comment on PRs targeting non-default branches.
-    entry.base_branch = baseBranch;
-
     // Determine the working directory for git operations
-    // If repo is specified, find where it's checked out
+    // If repo is specified or configured, find where it's checked out
     let repoCwd = null;
     let repoSlug = null;
 
-    if (entry.repo && entry.repo.trim()) {
+    if ((entry.repo && entry.repo.trim()) || prConfig["target-repo"]) {
       // Use the validated/qualified repo slug from repoResult to avoid divergence
       // between the raw user input and the normalized/qualified repo name
       repoSlug = repoResult.repo;
@@ -289,6 +373,24 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       server.debug(`Found repo checkout at: ${repoCwd}`);
     }
 
+    // Get base branch for the resolved target repository.
+    // Prefer explicit safe-output config value when provided, otherwise fall back
+    // to dynamic resolution from trigger context/default branch. For side-repo
+    // checkouts, prefer repository default-branch resolution from local
+    // origin/HEAD metadata before payload/API fallback.
+    const baseBranch =
+      prConfig.base_branch ||
+      (await getBaseBranch(repoParts, {
+        preferLocalDefaultBranchMetadata: Boolean(repoCwd),
+        cwd: repoCwd || undefined,
+      }));
+
+    // Store the resolved base branch in the entry so the apply-time checkout step
+    // can use it directly instead of inferring from event context.
+    // This makes the safe output "self-describing" and fixes checkout for events
+    // like issue_comment on PRs targeting non-default branches.
+    entry.base_branch = baseBranch;
+
     // If branch is not provided, is empty, or equals the base branch, use the current branch from git
     // This handles cases where the agent incorrectly passes the base branch instead of the working branch
     if (!entry.branch || entry.branch.trim() === "" || entry.branch === baseBranch) {
@@ -301,6 +403,47 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       }
 
       entry.branch = detectedBranch;
+    }
+
+    // Reject if branch still equals base_branch after detection.
+    // This means the base branch was incorrectly resolved (e.g., resolved to the
+    // feature branch itself due to a confused event context). Writing a safe output
+    // in this state would cause a cryptic git exit-1 in the safe_outputs job when
+    // it tries to fetch a non-existent remote ref.
+    if (entry.branch === entry.base_branch) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              result: "error",
+              error: `Branch '${entry.branch}' equals base_branch '${entry.base_branch}'. Cannot create a pull request from a branch into itself. Ensure 'branch' is your feature branch and that the base branch resolves to the target (e.g., 'main' or 'master').`,
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const allowedBranches = parseAllowedBranchPatterns(prConfig.allowed_branches);
+    if (allowedBranches.length > 0 && !isAllowedBranch(entry.branch, allowedBranches)) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              result: "error",
+              error: `Branch '${entry.branch}' does not match allowed-branches. Allowed patterns: ${allowedBranches.join(", ")}`,
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const intentValidationError = validateCreatePullRequestIntent(entry);
+    if (intentValidationError) {
+      return buildIntentErrorResponse(intentValidationError);
     }
 
     // Check if allow-empty is enabled in configuration
@@ -485,6 +628,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
   /**
    * Handler for push_to_pull_request_branch tool
+   * Spec cross-reference: Safe Output Outcome Evaluation §17 (`push_to_pull_request_branch`).
    * Resolves the current branch if branch is not provided or is the base branch
    * Generates git patch for the changes
    *
@@ -518,15 +662,6 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     }
     const { repoParts } = repoResult;
 
-    // Get base branch for the resolved target repository
-    const baseBranch = await getBaseBranch(repoParts);
-
-    // Store the resolved base branch in the entry so the apply-time checkout step
-    // can use it directly instead of inferring from event context.
-    // This makes the safe output "self-describing" and fixes checkout for events
-    // like issue_comment on PRs targeting non-default branches.
-    entry.base_branch = baseBranch;
-
     // Determine the working directory for git operations.
     // Look up the checkout path when the target repo is explicitly provided by the agent
     // or explicitly configured via target-repo in the workflow config — this ensures patch
@@ -555,6 +690,20 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       server.debug(`Selected checkout folder for ${itemRepo}: ${repoCwd}`);
     }
 
+    // Get base branch for the resolved target repository.
+    // For side-repo checkouts, prefer repository default-branch resolution from
+    // local origin/HEAD metadata before payload/API fallback.
+    const baseBranch = await getBaseBranch(repoParts, {
+      preferLocalDefaultBranchMetadata: Boolean(repoCwd),
+      cwd: repoCwd || undefined,
+    });
+
+    // Store the resolved base branch in the entry so the apply-time checkout step
+    // can use it directly instead of inferring from event context.
+    // This makes the safe output "self-describing" and fixes checkout for events
+    // like issue_comment on PRs targeting non-default branches.
+    entry.base_branch = baseBranch;
+
     // If branch is not provided, is empty, or equals the base branch, use the current branch from git
     // This handles cases where the agent incorrectly passes the base branch instead of the working branch
     if (!entry.branch || entry.branch.trim() === "" || entry.branch === baseBranch) {
@@ -567,6 +716,31 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       }
 
       entry.branch = detectedBranch;
+    }
+
+    // Reject if branch still equals base_branch after detection.
+    // This means the base branch was incorrectly resolved (e.g., resolved to the
+    // feature branch itself due to a confused event context). Writing a safe output
+    // in this state would cause a cryptic git exit-1 in the safe_outputs job when
+    // it tries to fetch a non-existent remote ref.
+    if (entry.branch === entry.base_branch) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              result: "error",
+              error: `Branch '${entry.branch}' equals base_branch '${entry.base_branch}'. Cannot push to a pull request branch that targets itself. Ensure 'branch' is your feature branch and that the base branch resolves to the target (e.g., 'main' or 'master').`,
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+
+    const intentValidationError = validatePushToPullRequestBranchIntent(entry);
+    if (intentValidationError) {
+      return buildIntentErrorResponse(intentValidationError);
     }
 
     // Determine transport format: "bundle" (default) uses git bundle (preserves merge topology),
@@ -756,6 +930,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
   /**
    * Handler for push_repo_memory tool
+   * Spec cross-reference: not part of the numbered outcome types in Safe Output Outcome Evaluation v1.0.0.
    * Validates that memory files in the configured memory directory are within size limits.
    * Returns an error if any file or the total size exceeds the configured limits,
    * with guidance to reduce memory size before the workflow completes.
@@ -936,7 +1111,89 @@ function createHandlers(server, appendSafeOutput, config = {}) {
   };
 
   /**
+   * Handler for create_issue tool
+   * Applies title-based within-run deduplication for immediate feedback.
+   */
+  const createIssueHandler = args => {
+    const entry = { ...(args || {}), type: "create_issue" };
+    const intentValidationError = validateCreateIssueIntent(entry);
+    if (intentValidationError) {
+      return buildIntentErrorResponse(intentValidationError);
+    }
+
+    const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(createIssueConfig);
+    const repoResult = resolveAndValidateRepo(entry, defaultTargetRepo, allowedRepos, "issue");
+    if (!repoResult.success) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              result: "error",
+              error: repoResult.error,
+            }),
+          },
+        ],
+        isError: true,
+      };
+    }
+    const resolvedRepo = repoResult.repo;
+
+    let resolvedTitle = entry.title?.trim() || "";
+    if (!resolvedTitle) {
+      resolvedTitle = entry.body?.trim() || "Agent Output";
+    }
+    resolvedTitle = applyTitlePrefix(sanitizeTitle(resolvedTitle, createIssueTitlePrefix), createIssueTitlePrefix);
+
+    if (deduplicateByTitle.enabled) {
+      const normalizedTitle = normalizeTitleForDedup(resolvedTitle);
+      const seenTitles = seenIssueTitlesByRepo.get(resolvedRepo) || [];
+      const duplicate = findDuplicateByTitle(normalizedTitle, seenTitles, deduplicateByTitle.maxDistance);
+      if (duplicate) {
+        const droppedEntry = {
+          ...entry,
+          _dropped_duplicate_by_title: true,
+          _dedup_source: "mcp-within-run",
+          _duplicate_title: duplicate.title,
+          _duplicate_distance: duplicate.distance,
+        };
+        const largeContentResponse = maybeHandleLargeContent(droppedEntry);
+        if (!largeContentResponse) {
+          appendSafeOutput(droppedEntry);
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                result: "duplicate_dropped",
+                reason: `Duplicate create_issue title matched "${duplicate.title}" (distance=${duplicate.distance})`,
+              }),
+            },
+          ],
+        };
+      }
+      seenTitles.push({ title: resolvedTitle, normalizedTitle });
+      seenIssueTitlesByRepo.set(resolvedRepo, seenTitles);
+    }
+
+    const largeContentResponse = maybeHandleLargeContent(entry);
+    if (largeContentResponse) return largeContentResponse;
+
+    appendSafeOutput(entry);
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ result: "success" }),
+        },
+      ],
+    };
+  };
+
+  /**
    * Handler for create_project tool
+   * Spec cross-reference: not part of the numbered outcome types in Safe Output Outcome Evaluation v1.0.0.
    * Auto-generates a temporary ID if not provided and returns it to the agent
    */
   const createProjectHandler = args => {
@@ -973,6 +1230,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
   /**
    * Handler for add_comment tool
+   * Spec cross-reference: Safe Output Outcome Evaluation §3 (`add_comment`).
    * Per Safe Outputs Specification MCE1: Enforces constraints during tool invocation
    * to provide immediate feedback to the LLM before recording to NDJSON
    * Also auto-generates a temporary_id if not provided and returns it to the agent
@@ -995,6 +1253,10 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
     // Build the entry with a temporary_id
     const entry = { ...(args || {}), type: "add_comment" };
+    const intentValidationError = validateAddCommentIntent(entry);
+    if (intentValidationError) {
+      return buildIntentErrorResponse(intentValidationError);
+    }
 
     // Use helper to validate or generate temporary_id
     const tempIdResult = getOrGenerateTemporaryId(entry, "add_comment");
@@ -1026,6 +1288,79 @@ function createHandlers(server, appendSafeOutput, config = {}) {
   };
 
   /**
+   * Session-scoped counter for buffered inline review comments.
+   * Incremented by createPullRequestReviewCommentHandler, read by submitPullRequestReviewHandler
+   * to guard against empty review submissions at the MCP server phase.
+   */
+  let inlineReviewCommentCount = 0;
+
+  /**
+   * Handler for create_pull_request_review_comment tool (MCP server phase).
+   * Increments the session-scoped inline comment counter so that the subsequent
+   * submitPullRequestReviewHandler can detect an otherwise-empty review.
+   * Per Safe Outputs Specification MCE1: enforces constraints during tool invocation
+   * to provide immediate feedback to the LLM before recording to NDJSON.
+   */
+  const createPullRequestReviewCommentHandler = args => {
+    const result = defaultHandler("create_pull_request_review_comment")(args);
+    // Increment only after the default handler returns successfully; if it throws
+    // (e.g. due to large-content rejection or an append write error) the counter
+    // must not advance so the empty-review guard remains accurate.
+    inlineReviewCommentCount++;
+    return result;
+  };
+
+  /**
+   * Handler for submit_pull_request_review tool (MCP server phase).
+   * Validates the review before writing it to the NDJSON output so that the agent
+   * receives an immediate MCP error rather than a silent 422 at finalization time.
+   *
+   * Checks performed:
+   *  1. REQUEST_CHANGES requires a non-empty body (GitHub API requirement).
+   *  2. If the review body is empty AND no inline comments were buffered during this
+   *     session, the review would be contentless and GitHub would return 422 — reject
+   *     early (mirrors Sub-pattern A guard in pr_review_buffer.cjs).
+   *
+   * Per Safe Outputs Specification MCE1: enforces constraints during tool invocation
+   * to provide immediate feedback to the LLM before recording to NDJSON.
+   */
+  const submitPullRequestReviewHandler = args => {
+    const body = (args && typeof args.body === "string" ? args.body : "").trim();
+    const event = args && args.event ? String(args.event).toUpperCase() : "COMMENT";
+
+    const VALID_REVIEW_EVENTS = ["APPROVE", "REQUEST_CHANGES", "COMMENT"];
+    if (!VALID_REVIEW_EVENTS.includes(event)) {
+      throw {
+        code: -32602,
+        message: `${ERR_VALIDATION}: submit_pull_request_review: invalid event '${args.event}'. Must be one of: ${VALID_REVIEW_EVENTS.join(", ")}`,
+      };
+    }
+
+    if (event === "REQUEST_CHANGES" && !body) {
+      throw {
+        code: -32602,
+        message: `${ERR_VALIDATION}: submit_pull_request_review: 'body' is required when event is REQUEST_CHANGES`,
+      };
+    }
+
+    if (!body && inlineReviewCommentCount === 0) {
+      throw {
+        code: -32602,
+        message:
+          `${ERR_VALIDATION}: submit_pull_request_review: review body is empty and no ` +
+          `create_pull_request_review_comment calls were made — GitHub would return 422 for a contentless review. ` +
+          `Provide a non-empty 'body' or call create_pull_request_review_comment before submitting.`,
+      };
+    }
+
+    // Reset the counter after a successful review submission so that subsequent
+    // reviews in the same MCP session start with a clean slate.
+    inlineReviewCommentCount = 0;
+
+    return defaultHandler("submit_pull_request_review")(args);
+  };
+
+  /**
    * Recursively copy all regular files from srcDir into destDir, preserving the relative
    * path structure under srcDir. Non-regular entries (sockets, devices, pipes, symlinks)
    * are skipped silently.
@@ -1050,6 +1385,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
   /**
    * Handler for upload_artifact tool.
+   * Spec cross-reference: not part of the numbered outcome types in Safe Output Outcome Evaluation v1.0.0.
    *
    * When the agent calls upload_artifact with an absolute path (e.g.,
    * /tmp/gh-aw/python/charts/loc_by_language.png), the file lives only inside the
@@ -1127,6 +1463,25 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     };
   };
 
+  /**
+   * Handler for update_pull_request tool
+   * Spec cross-reference: Safe Output Outcome Evaluation §update_pull_request.
+   * Per Safe Outputs Specification MCE1: Enforces constraints during tool invocation
+   * to provide immediate feedback to the LLM before recording to NDJSON.
+   * Uses hasUpdatePullRequestFields to validate that at least one of 'title', 'body',
+   * or 'update_branch' is provided before recording to NDJSON.
+   */
+  const updatePullRequestHandler = args => {
+    if (!hasUpdatePullRequestFields(args)) {
+      throw {
+        code: -32602,
+        message: `${ERR_VALIDATION}: update_pull_request requires at least one of: 'title', 'body', 'update_branch' fields`,
+      };
+    }
+
+    return defaultHandler("update_pull_request")(args || {});
+  };
+
   return {
     defaultHandler,
     uploadAssetHandler,
@@ -1134,9 +1489,17 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     createPullRequestHandler,
     pushToPullRequestBranchHandler,
     pushRepoMemoryHandler,
+    createIssueHandler,
     createProjectHandler,
     addCommentHandler,
+    createPullRequestReviewCommentHandler,
+    submitPullRequestReviewHandler,
+    updatePullRequestHandler,
   };
 }
 
-module.exports = { createHandlers };
+module.exports = {
+  buildIntentErrorResponse,
+  createHandlers,
+  hasUpdatePullRequestFields,
+};

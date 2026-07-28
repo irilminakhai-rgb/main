@@ -21,7 +21,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
@@ -171,13 +174,13 @@ func flattenArtifactTree(sourceDir, artifactDir, outputDir, label string, verbos
 
 		if info.IsDir() {
 			// Create directory in destination with world-readable permissions (0755)
-			if err := os.MkdirAll(destPath, 0755); err != nil {
+			if err := os.MkdirAll(destPath, constants.DirPermPublic); err != nil {
 				return fmt.Errorf("failed to create directory %s: %w", destPath, err)
 			}
 			logsDownloadLog.Printf("Created directory: %s", destPath)
 		} else {
 			// Ensure parent directory exists with world-readable permissions (0755)
-			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(destPath), constants.DirPermPublic); err != nil {
 				return fmt.Errorf("failed to create parent directory for %s: %w", destPath, err)
 			}
 
@@ -307,11 +310,14 @@ func downloadWorkflowRunLogs(ctx context.Context, runID int64, outputDir string,
 	output, err := workflow.RunGHContext(ctx, "Downloading workflow logs...", args...)
 	if err != nil {
 		// Check for authentication errors
-		if strings.Contains(err.Error(), "exit status 4") {
+		if isPermissionError(err) {
 			return errors.New("GitHub CLI authentication required. Run 'gh auth login' first")
 		}
-		// If logs are not found or run has no logs, this is not a critical error
-		if strings.Contains(string(output), "not found") || strings.Contains(err.Error(), "410") {
+		// If logs are not found or run has no logs, this is not a critical error.
+		// Check both the Go error (via errorutil.IsNotFoundError) and the raw CLI output,
+		// as the gh CLI may write "not found" to stdout without reflecting it in the error.
+		// Also treat HTTP 410 Gone as non-critical (logs may be expired).
+		if errorutil.IsNotFoundError(err) || errorutil.IsNotFoundError(errors.New(string(output))) || errorutil.IsGoneError(err) {
 			if verbose {
 				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("No logs found for run %d (may be expired or unavailable)", runID)))
 			}
@@ -321,13 +327,13 @@ func downloadWorkflowRunLogs(ctx context.Context, runID int64, outputDir string,
 	}
 
 	// Write the downloaded zip content to temporary file
-	if err := os.WriteFile(tmpZip, output, 0644); err != nil {
+	if err := os.WriteFile(tmpZip, output, constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write logs zip file: %w", err)
 	}
 
 	// Create a subdirectory for workflow logs to keep the run directory organized
 	workflowLogsDir := filepath.Join(outputDir, "workflow-logs")
-	if err := os.MkdirAll(workflowLogsDir, 0755); err != nil {
+	if err := os.MkdirAll(workflowLogsDir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create workflow-logs directory: %w", err)
 	}
 
@@ -386,7 +392,7 @@ func extractZipFile(f *zip.File, destDir string, verbose bool) (extractErr error
 
 	// Create directory if it's a directory entry
 	if f.FileInfo().IsDir() {
-		return os.MkdirAll(filePath, 0755)
+		return os.MkdirAll(filePath, constants.DirPermPublic)
 	}
 
 	// Decompression bomb protection - limit individual file size to 1GB
@@ -397,7 +403,7 @@ func extractZipFile(f *zip.File, destDir string, verbose bool) (extractErr error
 	}
 
 	// Create parent directory if needed
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(filePath), constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
@@ -677,7 +683,7 @@ func downloadRunArtifacts(ctx context.Context, runID int64, outputDir string, ve
 		}
 	}
 
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
+	if err := os.MkdirAll(outputDir, constants.DirPermPublic); err != nil {
 		return fmt.Errorf("failed to create run output directory: %w", err)
 	}
 	if verbose {
@@ -797,7 +803,7 @@ func downloadRunArtifacts(ctx context.Context, runID int64, outputDir string, ve
 				return ErrNoArtifacts
 			}
 			// Check for authentication errors
-			if strings.Contains(err.Error(), "exit status 4") {
+			if isPermissionError(err) {
 				return errors.New("GitHub CLI authentication required. Run 'gh auth login' first")
 			}
 			// Check if the error is due to non-zip artifacts (e.g., .dockerbuild files).

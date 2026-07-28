@@ -1,8 +1,10 @@
 ---
+emoji: "🔀"
 name: Mergefest
 description: Automatically merges the main branch into pull request branches when invoked with /mergefest command
 on:
   slash_command:
+    strategy: centralized
     name: mergefest
     events: [pull_request_comment]
 permissions:
@@ -11,7 +13,7 @@ permissions:
   actions: read
 engine: copilot
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   bash:
@@ -51,7 +53,7 @@ steps:
       git config user.email "github-actions[bot]@users.noreply.github.com"
       
       # Create .gitignore to exclude workflow YAML files
-      cat > /tmp/merge-gitignore << 'EOF'
+      cat > /tmp/gh-aw/agent/merge-gitignore << 'EOF'
       # Exclude all .yml files in .github/workflows/
       .github/workflows/*.yml
       EOF

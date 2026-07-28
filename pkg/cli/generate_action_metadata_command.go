@@ -9,11 +9,25 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var generateActionMetadataLog = logger.New("cli:generate_action_metadata")
+
+// jsdocDescriptionPattern matches a JSDoc block comment description line
+var jsdocDescriptionPattern = regexp.MustCompile(`/\*\*\s*\n\s*\*\s*([^\n]+)`)
+
+// coreGetInputPattern matches core.getInput('name') or core.getInput("name") calls
+var coreGetInputPattern = regexp.MustCompile(`core\.getInput\(['"]([^'"]+)['"]\)`)
+
+// coreSetOutputPattern matches core.setOutput('name', ...) or core.setOutput("name", ...) calls
+var coreSetOutputPattern = regexp.MustCompile(`core\.setOutput\(['"]([^'"]+)['"]`)
+
+// requireCJSPattern matches require('./filename.cjs') or require("./filename.cjs") calls
+var requireCJSPattern = regexp.MustCompile(`require\(['"]\.\/([^'"]+\.cjs)['"]\)`)
 
 // ActionMetadata represents metadata extracted from a JavaScript file
 type ActionMetadata struct {
@@ -84,13 +98,13 @@ func GenerateActionMetadataCommand() error {
 
 		// Create action directory
 		actionDir := filepath.Join(actionsDir, metadata.ActionName)
-		if err := os.MkdirAll(actionDir, 0755); err != nil {
+		if err := os.MkdirAll(actionDir, constants.DirPermPublic); err != nil {
 			return fmt.Errorf("failed to create directory %s: %w", actionDir, err)
 		}
 
 		// Create src directory
 		srcDir := filepath.Join(actionDir, "src")
-		if err := os.MkdirAll(srcDir, 0755); err != nil {
+		if err := os.MkdirAll(srcDir, constants.DirPermPublic); err != nil {
 			return fmt.Errorf("failed to create directory %s: %w", srcDir, err)
 		}
 
@@ -110,7 +124,7 @@ func GenerateActionMetadataCommand() error {
 
 		// Copy source file with owner-only read/write permissions (0600) for security best practices
 		srcPath := filepath.Join(srcDir, "index.js")
-		if err := os.WriteFile(srcPath, []byte(content), 0600); err != nil {
+		if err := os.WriteFile(srcPath, []byte(content), constants.FilePermSensitive); err != nil {
 			return fmt.Errorf("failed to write source file: %w", err)
 		}
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("  ✓ Copied source to src/index.js"))
@@ -177,8 +191,7 @@ func extractActionMetadata(filename, content string) (*ActionMetadata, error) {
 // extractDescription extracts description from JSDoc comment
 func extractDescription(content string) string {
 	// Look for JSDoc block comment at the start of main() or file
-	jsdocRegex := regexp.MustCompile(`/\*\*\s*\n\s*\*\s*([^\n]+)`)
-	matches := jsdocRegex.FindStringSubmatch(content)
+	matches := jsdocDescriptionPattern.FindStringSubmatch(content)
 	if len(matches) > 1 {
 		return strings.TrimSpace(matches[1])
 	}
@@ -203,8 +216,7 @@ func extractInputs(content string) []ActionInput {
 	seen := make(map[string]bool)
 
 	// Match core.getInput('name') or core.getInput("name")
-	inputRegex := regexp.MustCompile(`core\.getInput\(['"]([^'"]+)['"]\)`)
-	matches := inputRegex.FindAllStringSubmatch(content, -1)
+	matches := coreGetInputPattern.FindAllStringSubmatch(content, -1)
 
 	for _, match := range matches {
 		if len(match) > 1 {
@@ -235,8 +247,7 @@ func extractOutputs(content string) []ActionOutput {
 	seen := make(map[string]bool)
 
 	// Match core.setOutput('name', ...) or core.setOutput("name", ...)
-	outputRegex := regexp.MustCompile(`core\.setOutput\(['"]([^'"]+)['"]`)
-	matches := outputRegex.FindAllStringSubmatch(content, -1)
+	matches := coreSetOutputPattern.FindAllStringSubmatch(content, -1)
 
 	for _, match := range matches {
 		if len(match) > 1 {
@@ -265,8 +276,7 @@ func extractDependencies(content string) []string {
 	seen := make(map[string]bool)
 
 	// Match require('./filename.cjs') or require("./filename.cjs")
-	requireRegex := regexp.MustCompile(`require\(['"]\.\/([^'"]+\.cjs)['"]\)`)
-	matches := requireRegex.FindAllStringSubmatch(content, -1)
+	matches := requireCJSPattern.FindAllStringSubmatch(content, -1)
 
 	for _, match := range matches {
 		if len(match) > 1 {
@@ -329,7 +339,7 @@ func generateActionYml(actionDir string, metadata *ActionMetadata) error {
 
 	// Write to file with owner-only read/write permissions (0600) for security best practices
 	ymlPath := filepath.Join(actionDir, "action.yml")
-	if err := os.WriteFile(ymlPath, []byte(content.String()), 0600); err != nil {
+	if err := os.WriteFile(ymlPath, []byte(content.String()), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write action.yml: %w", err)
 	}
 
@@ -416,7 +426,7 @@ func generateReadme(actionDir string, metadata *ActionMetadata) error {
 
 	// Write to file with owner-only read/write permissions (0600) for security best practices
 	readmePath := filepath.Join(actionDir, "README.md")
-	if err := os.WriteFile(readmePath, []byte(content.String()), 0600); err != nil {
+	if err := os.WriteFile(readmePath, []byte(content.String()), constants.FilePermSensitive); err != nil {
 		return fmt.Errorf("failed to write README.md: %w", err)
 	}
 

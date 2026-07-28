@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/semverutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -573,7 +574,7 @@ func TestCopilotEngineComputeToolArguments(t *testing.T) {
 					CLIProxy: true,
 				},
 			},
-			expected: []string{"--allow-tool", "mcpscripts", "--allow-tool", "shell(mcpscripts:*)", "--allow-tool", "shell(python3 *)"},
+			expected: []string{"--allow-tool", "mcpscripts", "--allow-tool", "shell(mcpscripts:*)", "--allow-tool", "shell(python3)"},
 		},
 		{
 			name: "cli-proxy with restricted bash allows all mounted mcp clis",
@@ -628,6 +629,24 @@ func TestCopilotEngineComputeToolArguments(t *testing.T) {
 				"--allow-tool", "shell(playwright:*)",
 				"--allow-tool", "shell(safeoutputs:*)",
 			},
+		},
+		{
+			name: "github gh-proxy with restricted bash allows gh cli",
+			tools: map[string]any{
+				"bash": []any{"echo"},
+				"github": map[string]any{
+					"mode": "gh-proxy",
+				},
+			},
+			workflowData: &WorkflowData{
+				Tools: map[string]any{
+					"bash": []any{"echo"},
+					"github": map[string]any{
+						"mode": "gh-proxy",
+					},
+				},
+			},
+			expected: []string{"--allow-tool", "github", "--allow-tool", "shell(echo)", "--allow-tool", "shell(gh:*)"},
 		},
 		// Playwright CLI mode tests - playwright-cli must be auto-allowed when bash is restricted.
 		{
@@ -747,6 +766,41 @@ func TestCopilotEngineComputeToolArguments(t *testing.T) {
 				},
 			},
 			// All three sanitize to "jq" → deduplication yields exactly one shell(jq)
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
+		// Wildcard normalization tests - "cmd *" is normalized to canonical "cmd" form
+		{
+			name: "bash tool with trailing space-star is normalized to canonical prefix",
+			tools: map[string]any{
+				"bash": []any{"jq *"},
+			},
+			expected: []string{"--allow-tool", "shell(jq)"},
+		},
+		{
+			name: "bash tool with trailing space-star on multi-word command is normalized",
+			tools: map[string]any{
+				"bash": []any{"gh issue list *"},
+			},
+			expected: []string{"--allow-tool", "shell(gh issue list)"},
+		},
+		{
+			name: "community-attribution-style wildcard entries are normalized to canonical forms",
+			tools: map[string]any{
+				"bash": []any{"jq *", "sed *", "awk *", "cat *"},
+			},
+			expected: []string{
+				"--allow-tool", "shell(awk)",
+				"--allow-tool", "shell(cat)",
+				"--allow-tool", "shell(jq)",
+				"--allow-tool", "shell(sed)",
+			},
+		},
+		{
+			name: "wildcard and non-wildcard forms of same command are deduplicated",
+			tools: map[string]any{
+				"bash": []any{"jq *", "jq"},
+			},
+			// Both normalize to shell(jq); deduplication yields exactly one entry.
 			expected: []string{"--allow-tool", "shell(jq)"},
 		},
 	}
@@ -1795,10 +1849,26 @@ func TestCopilotEngineSetsDummyAPIKey(t *testing.T) {
 		}
 
 		stepContent := strings.Join([]string(steps[0]), "\n")
-		expected := "COPILOT_API_KEY: " + constants.CopilotBYOKDummyAPIKey
-		if !strings.Contains(stepContent, expected) {
-			t.Errorf("Expected COPILOT_API_KEY to be set when AWF sandbox is enabled, got:\n%s", stepContent)
+
+		// COPILOT_DUMMY_BYOK holds the literal sentinel in the env: block (not *_API_KEY shaped).
+		expectedDummyVar := constants.CopilotBYOKDummyAPIKeyEnvVar + ": " + constants.CopilotBYOKDummyAPIKey
+		if !strings.Contains(stepContent, expectedDummyVar) {
+			t.Errorf("Expected %s to be set in env: block when AWF sandbox is enabled, got:\n%s", constants.CopilotBYOKDummyAPIKeyEnvVar, stepContent)
 		}
+
+		// COPILOT_API_KEY must be exported via shell expansion in the run: script,
+		// NOT as a literal in the env: block (GitHub Actions env: values are not shell-expanded).
+		expectedExport := `export COPILOT_API_KEY="$` + constants.CopilotBYOKDummyAPIKeyEnvVar + `"`
+		if !strings.Contains(stepContent, expectedExport) {
+			t.Errorf("Expected run: script to contain %q for correct shell expansion, got:\n%s", expectedExport, stepContent)
+		}
+
+		// Sanity-check: COPILOT_API_KEY must NOT appear in the env: block as a key.
+		// That would put a token-shaped literal next to an *_API_KEY key.
+		if strings.Contains(stepContent, "          COPILOT_API_KEY:") {
+			t.Errorf("COPILOT_API_KEY must not appear as an env: key; got:\n%s", stepContent)
+		}
+
 		if !strings.Contains(stepContent, "AWF_REFLECT_ENABLED: 1") {
 			t.Errorf("Expected AWF_REFLECT_ENABLED to be set when AWF sandbox is enabled, got:\n%s", stepContent)
 		}
@@ -1821,6 +1891,9 @@ func TestCopilotEngineSetsDummyAPIKey(t *testing.T) {
 		stepContent := strings.Join([]string(steps[0]), "\n")
 		if strings.Contains(stepContent, "COPILOT_API_KEY") {
 			t.Errorf("Expected COPILOT_API_KEY to be absent when sandbox.agent: false, got:\n%s", stepContent)
+		}
+		if strings.Contains(stepContent, constants.CopilotBYOKDummyAPIKeyEnvVar) {
+			t.Errorf("Expected %s to be absent when sandbox.agent: false, got:\n%s", constants.CopilotBYOKDummyAPIKeyEnvVar, stepContent)
 		}
 		if strings.Contains(stepContent, "AWF_REFLECT_ENABLED") {
 			t.Errorf("Expected AWF_REFLECT_ENABLED to be absent when sandbox.agent: false, got:\n%s", stepContent)
@@ -2047,20 +2120,25 @@ func TestBuildEngineCommandScriptSetup(t *testing.T) {
 }
 
 func TestCopilotSupportsNoAskUser(t *testing.T) {
+	defaultSupported := semverutil.Compare(
+		string(constants.DefaultCopilotVersion),
+		string(constants.CopilotNoAskUserMinVersion),
+	) >= 0
+
 	tests := []struct {
 		name         string
 		engineConfig *EngineConfig
 		expected     bool
 	}{
 		{
-			name:         "nil config uses default (supported)",
+			name:         "nil config uses default version gate",
 			engineConfig: nil,
-			expected:     true,
+			expected:     defaultSupported,
 		},
 		{
-			name:         "empty version uses default (supported)",
+			name:         "empty version uses default version gate",
 			engineConfig: &EngineConfig{},
-			expected:     true,
+			expected:     defaultSupported,
 		},
 		{
 			name:         "latest is always supported",

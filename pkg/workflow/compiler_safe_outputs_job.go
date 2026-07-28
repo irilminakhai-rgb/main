@@ -57,7 +57,17 @@ func (c *Compiler) buildConsolidatedSafeOutputsJob(data *WorkflowData, mainJobNa
 	steps := append(setupSteps, handlerSteps...)
 
 	// Phase 3: App-token insertion, finalization, job condition/deps, and job construction
-	return c.buildSafeOutputsJobFromParts(data, mainJobName, markdownPath, agentArtifactPrefix, steps, outputs, safeOutputStepNames, permissions, threatDetectionEnabled)
+	return c.buildSafeOutputsJobFromParts(buildSafeOutputsJobFromPartsOptions{
+		data:                   data,
+		mainJobName:            mainJobName,
+		markdownPath:           markdownPath,
+		agentArtifactPrefix:    agentArtifactPrefix,
+		steps:                  steps,
+		outputs:                outputs,
+		safeOutputStepNames:    safeOutputStepNames,
+		permissions:            permissions,
+		threatDetectionEnabled: threatDetectionEnabled,
+	})
 }
 
 // buildSafeOutputsSetupAndDownloadSteps builds the initial steps for the consolidated safe
@@ -78,7 +88,8 @@ func (c *Compiler) buildSafeOutputsSetupAndDownloadSteps(data *WorkflowData, age
 
 		// Safe outputs job depends on agent job; reuse the agent's trace ID so all jobs share one OTLP trace
 		safeOutputsTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		steps = append(steps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, enableArtifactClient, safeOutputsTraceID)...)
+		safeOutputsParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
+		steps = append(steps, c.generateSetupStep(data, setupActionRef, SetupActionDestination, enableArtifactClient, safeOutputsTraceID, safeOutputsParentSpanID)...)
 	}
 
 	// Mask OTLP telemetry headers immediately after setup so authentication tokens cannot
@@ -86,10 +97,14 @@ func (c *Compiler) buildSafeOutputsSetupAndDownloadSteps(data *WorkflowData, age
 	if isOTLPHeadersPresent(data) {
 		steps = append(steps, generateOTLPHeadersMaskStep())
 	}
+	// Mask custom OTLP attribute values so user-supplied values cannot leak into runner logs.
+	if isOTLPAttributesPresent(data) {
+		steps = append(steps, generateOTLPAttributesMaskStep())
+	}
 
 	// Add artifact download steps after setup.
 	// In workflow_call context, use the per-invocation prefix to avoid artifact name clashes.
-	steps = append(steps, buildAgentOutputDownloadSteps(agentArtifactPrefix)...)
+	steps = append(steps, buildAgentOutputDownloadSteps(agentArtifactPrefix, c.getActionPin)...)
 
 	// Add patch artifact download if create-pull-request or push-to-pull-request-branch is enabled
 	// Both of these safe outputs require the patch file to apply changes
@@ -101,7 +116,7 @@ func (c *Compiler) buildSafeOutputsSetupAndDownloadSteps(data *WorkflowData, age
 			DownloadPath: "/tmp/gh-aw/",
 			SetupEnvStep: false, // No environment variable needed, the script checks the file directly
 			StepName:     "Download patch artifact",
-		})
+		}, c.getActionPin)
 		steps = append(steps, patchDownloadSteps...)
 
 		// Extract the base branch from the agent output so the checkout step can use it
@@ -201,6 +216,7 @@ func (c *Compiler) buildSafeOutputsHandlerOutputsAndActionSteps(data *WorkflowDa
 		data.SafeOutputs.CallWorkflow != nil ||
 		data.SafeOutputs.CreateCodeScanningAlerts != nil ||
 		data.SafeOutputs.AutofixCodeScanningAlert != nil ||
+		data.SafeOutputs.CreateCheckRun != nil ||
 		data.SafeOutputs.MissingTool != nil ||
 		data.SafeOutputs.MissingData != nil ||
 		data.SafeOutputs.AssignToAgent != nil || // assign_to_agent is now handled by the handler manager
@@ -231,7 +247,7 @@ func (c *Compiler) buildSafeOutputsHandlerOutputsAndActionSteps(data *WorkflowDa
 		steps = append(steps,
 			"      - name: Download upload-artifact staging\n",
 			"        continue-on-error: true\n",
-			fmt.Sprintf("        uses: %s\n", getActionPin("actions/download-artifact")),
+			fmt.Sprintf("        uses: %s\n", c.getActionPin("actions/download-artifact")),
 			"        with:\n",
 			fmt.Sprintf("          name: %s\n", stagingArtifactName),
 			fmt.Sprintf("          path: %s\n", artifactStagingDirExpr),
@@ -291,26 +307,6 @@ func (c *Compiler) buildSafeOutputsHandlerOutputsAndActionSteps(data *WorkflowDa
 			}
 		}
 
-		// If create-issue is configured with assignees: copilot, run a follow-up step to
-		// assign the Copilot coding agent. The handler manager exports the list via
-		// steps.process_safe_outputs.outputs.issues_to_assign_copilot.
-		if data.SafeOutputs.CreateIssues != nil && hasCopilotAssignee(data.SafeOutputs.CreateIssues.Assignees) {
-			consolidatedSafeOutputsJobLog.Print("Adding copilot assignment step for created issues")
-			steps = append(steps, "      - name: Assign Copilot to created issues\n")
-			steps = append(steps, "        id: assign_copilot_to_created_issues\n")
-			steps = append(steps, "        if: steps.process_safe_outputs.outputs.issues_to_assign_copilot != ''\n")
-			steps = append(steps, "        continue-on-error: true\n")
-			steps = append(steps, fmt.Sprintf("        uses: %s\n", getCachedActionPin("actions/github-script", data)))
-			steps = append(steps, "        env:\n")
-			steps = append(steps, "          GH_AW_ISSUES_TO_ASSIGN_COPILOT: ${{ steps.process_safe_outputs.outputs.issues_to_assign_copilot }}\n")
-			steps = append(steps, "        with:\n")
-			c.addSafeOutputAgentGitHubTokenForConfig(&steps, data, data.SafeOutputs.CreateIssues.GitHubToken)
-			steps = append(steps, "          script: |\n")
-			steps = append(steps, generateGitHubScriptWithRequire("assign_copilot_to_created_issues.cjs"))
-
-			outputs["assign_copilot_failure_count"] = "${{ steps.assign_copilot_to_created_issues.outputs.assign_copilot_failure_count }}"
-			outputs["assign_copilot_errors"] = "${{ steps.assign_copilot_to_created_issues.outputs.assign_copilot_errors }}"
-		}
 	}
 
 	// 2. SARIF output — expose sarif_file from the handler so the dedicated
@@ -328,7 +324,7 @@ func (c *Compiler) buildSafeOutputsHandlerOutputsAndActionSteps(data *WorkflowDa
 
 		// Upload the SARIF file as an artifact so the upload_code_scanning_sarif job
 		// (which runs in a separate, fresh workspace) can download and process it.
-		steps = append(steps, buildSarifArtifactUploadStep(agentArtifactPrefix)...)
+		steps = append(steps, buildSarifArtifactUploadStep(agentArtifactPrefix, c.getActionPin)...)
 	}
 
 	// 3. Custom action steps — compiler-generated steps for each configured safe-output action.
@@ -398,15 +394,30 @@ func (c *Compiler) buildSafeOutputsHandlerOutputsAndActionSteps(data *WorkflowDa
 // buildSafeOutputsJobFromParts finalizes the step list (app-token insertion, token invalidation,
 // items-manifest upload, dev-mode restore, script-mode cleanup), builds the job condition and
 // dependency list, and assembles the Job struct for the safe_outputs job.
+type buildSafeOutputsJobFromPartsOptions struct {
+	data                   *WorkflowData
+	mainJobName            string
+	markdownPath           string
+	agentArtifactPrefix    string
+	steps                  []string
+	outputs                map[string]string
+	safeOutputStepNames    []string
+	permissions            *Permissions
+	threatDetectionEnabled bool
+}
+
 func (c *Compiler) buildSafeOutputsJobFromParts(
-	data *WorkflowData,
-	mainJobName, markdownPath, agentArtifactPrefix string,
-	steps []string,
-	outputs map[string]string,
-	safeOutputStepNames []string,
-	permissions *Permissions,
-	threatDetectionEnabled bool,
+	opts buildSafeOutputsJobFromPartsOptions,
 ) (*Job, []string, error) {
+	data := opts.data
+	mainJobName := opts.mainJobName
+	markdownPath := opts.markdownPath
+	agentArtifactPrefix := opts.agentArtifactPrefix
+	steps := opts.steps
+	outputs := opts.outputs
+	safeOutputStepNames := opts.safeOutputStepNames
+	permissions := opts.permissions
+	threatDetectionEnabled := opts.threatDetectionEnabled
 	// Add GitHub App token minting step at the beginning if app is configured
 	if data.SafeOutputs.GitHubApp != nil {
 		// Track whether the app token minting succeeded so the conclusion job can surface
@@ -430,11 +441,12 @@ func (c *Compiler) buildSafeOutputsJobFromParts(
 			insertIndex += len(c.generateCheckoutActionsFolder(data))
 			// Use the same traceID as the real call so the line count matches exactly
 			countTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-			insertIndex += len(c.generateSetupStep(data, setupActionRef, SetupActionDestination, data.SafeOutputs != nil && data.SafeOutputs.UploadArtifact != nil, countTraceID))
+			countParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
+			insertIndex += len(c.generateSetupStep(data, setupActionRef, SetupActionDestination, data.SafeOutputs != nil && data.SafeOutputs.UploadArtifact != nil, countTraceID, countParentSpanID))
 		}
 
 		// Add artifact download steps count
-		insertIndex += len(buildAgentOutputDownloadSteps(agentArtifactPrefix))
+		insertIndex += len(buildAgentOutputDownloadSteps(agentArtifactPrefix, c.getActionPin))
 
 		// Add upload-artifact staging download step count.
 		// The step has 6 YAML string entries: name, continue-on-error, uses, with:, name: <artifact>, path: <dir>
@@ -450,7 +462,7 @@ func (c *Compiler) buildSafeOutputsJobFromParts(
 				DownloadPath: "/tmp/gh-aw/",
 				SetupEnvStep: false,
 				StepName:     "Download patch artifact",
-			})
+			}, c.getActionPin)
 			insertIndex += len(patchDownloadSteps)
 		}
 
@@ -476,7 +488,7 @@ func (c *Compiler) buildSafeOutputsJobFromParts(
 	// In staged mode, no items are actually created in GitHub so there is nothing to record.
 	isStaged := c.trialMode || data.SafeOutputs.Staged
 	if !isStaged {
-		steps = append(steps, buildSafeOutputItemsManifestUploadStep(agentArtifactPrefix)...)
+		steps = append(steps, buildSafeOutputItemsManifestUploadStep(agentArtifactPrefix, c.getActionPin)...)
 	}
 
 	// Append OTLP conclusion span step (no-op when endpoint is not configured).
@@ -616,12 +628,20 @@ func (c *Compiler) buildJobLevelSafeOutputEnvVars(data *WorkflowData, workflowID
 	// Add workflow metadata that's common to all steps
 	envVars["GH_AW_WORKFLOW_NAME"] = fmt.Sprintf("%q", data.Name)
 
+	if data.FrontmatterEmoji != "" {
+		envVars["GH_AW_WORKFLOW_EMOJI"] = fmt.Sprintf("%q", data.FrontmatterEmoji)
+	}
+
 	if data.Source != "" {
 		envVars["GH_AW_WORKFLOW_SOURCE"] = fmt.Sprintf("%q", data.Source)
 		sourceURL := buildSourceURL(data.Source)
 		if sourceURL != "" {
 			envVars["GH_AW_WORKFLOW_SOURCE_URL"] = fmt.Sprintf("%q", sourceURL)
 		}
+	} else if localURL := buildLocalWorkflowSourceURL(c.markdownPath); localURL != "" {
+		// For local workflows (no external source), point to the markdown file in the repo
+		// so that failure issue links resolve to the workflow source rather than "#".
+		envVars["GH_AW_WORKFLOW_SOURCE_URL"] = fmt.Sprintf("%q", localURL)
 	}
 
 	if data.TrackerID != "" {
@@ -699,31 +719,6 @@ func resolveSafeOutputsEnvironment(data *WorkflowData) string {
 	return data.Environment
 }
 
-// buildDetectionSuccessCondition builds the condition to check if detection passed.
-// Detection runs in a separate detection job that only succeeds (result == 'success') when
-// the analysis worked, the output was parsed, and no threats were found. When threats are
-// detected the detection job exits with a non-zero code, giving it a 'failure' result.
-func buildDetectionSuccessCondition() ConditionNode {
-	return BuildEquals(
-		BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.DetectionJobName)),
-		BuildStringLiteral("success"),
-	)
-}
-
-// buildDetectionPassedCondition builds the condition to check if the detection job either
-// succeeded (no threats found) or was skipped (agent produced no outputs or patch — nothing
-// to detect against). Use this for downstream jobs that must run in both cases, such as
-// update_cache_memory and push_repo_memory.
-func buildDetectionPassedCondition() ConditionNode {
-	return BuildOr(
-		buildDetectionSuccessCondition(),
-		BuildEquals(
-			BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.DetectionJobName)),
-			BuildStringLiteral("skipped"),
-		),
-	)
-}
-
 // buildSafeOutputItemsManifestUploadStep builds the step that uploads the safe output
 // items manifest and temporary ID map as a separate artifact. The step always runs
 // (if: always()) so the files are available to the audit command even if some safe
@@ -732,11 +727,12 @@ func buildDetectionPassedCondition() ConditionNode {
 // "agent" artifact) to avoid a 409 Conflict when both the agent job and safe_outputs job
 // try to upload an artifact with the same name in the same workflow run.
 // prefix is prepended to the artifact name; use empty string for non-workflow_call workflows.
-func buildSafeOutputItemsManifestUploadStep(prefix string) []string {
+// pinAction resolves the upload-artifact action reference; pass c.getActionPin from Compiler methods.
+func buildSafeOutputItemsManifestUploadStep(prefix string, pinAction func(string) string) []string {
 	return []string{
 		"      - name: Upload Safe Outputs Items\n",
 		"        if: always()\n",
-		fmt.Sprintf("        uses: %s\n", getActionPin("actions/upload-artifact")),
+		fmt.Sprintf("        uses: %s\n", pinAction("actions/upload-artifact")),
 		"        with:\n",
 		fmt.Sprintf("          name: %s%s\n", prefix, constants.SafeOutputItemsArtifactName),
 		"          path: |\n",
@@ -757,11 +753,12 @@ func buildSafeOutputItemsManifestUploadStep(prefix string) []string {
 // The step is conditional on the sarif_file output being non-empty (i.e. the handler
 // actually produced findings), so it is skipped on clean runs.
 // prefix is prepended to the artifact name for workflow_call contexts.
-func buildSarifArtifactUploadStep(prefix string) []string {
+// pinAction resolves the upload-artifact action reference; pass c.getActionPin from Compiler methods.
+func buildSarifArtifactUploadStep(prefix string, pinAction func(string) string) []string {
 	return []string{
 		"      - name: Upload SARIF artifact\n",
 		"        if: steps.process_safe_outputs.outputs.sarif_file != ''\n",
-		fmt.Sprintf("        uses: %s\n", getActionPin("actions/upload-artifact")),
+		fmt.Sprintf("        uses: %s\n", pinAction("actions/upload-artifact")),
 		"        with:\n",
 		fmt.Sprintf("          name: %s%s\n", prefix, constants.SarifArtifactName),
 		"          path: ${{ steps.process_safe_outputs.outputs.sarif_file }}\n",

@@ -23,16 +23,28 @@
 package workflow
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/semverutil"
 )
 
 var awfHelpersLog = logger.New("workflow:awf_helpers")
+
+const (
+	awfArcDindPrefixArgsVarName = "GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS"
+	awfConfigRuntimePathExpr    = "${RUNNER_TEMP}/gh-aw/awf-config.json"
+	// Bash regex used in [[ ... =~ ... ]] to detect TCP Docker hosts (ARC/DinD).
+	// Any tcp:// DOCKER_HOST indicates the Docker daemon runs on a separate filesystem,
+	// requiring --docker-host-path-prefix so AWF bind-mounts resolve against the daemon.
+	// This covers localhost, pod IPs, K8s service names (e.g., tcp://dind:2375), and
+	// any other TCP Docker daemon configuration.
+	awfArcDindDockerHostRegex    = `^tcp://`
+	awfArcDindHostPathPrefixFlag = "--docker-host-path-prefix /tmp/gh-aw"
+)
 
 // AWFCommandConfig contains configuration for building AWF commands.
 // This struct centralizes all the parameters needed to construct an AWF-wrapped command.
@@ -68,6 +80,66 @@ type AWFCommandConfig struct {
 	ExcludeEnvVarNames []string
 }
 
+func shouldUseWorkflowCallNetworkAllowedInput(data *WorkflowData) bool {
+	return data != nil &&
+		data.NetworkPermissions != nil &&
+		data.NetworkPermissions.AllowedInput &&
+		hasWorkflowCallTrigger(data.On)
+}
+
+func buildWorkflowCallNetworkAllowedUpdateScript() (string, error) {
+	ecosystemMap := make(map[string][]string, safeAllocationCapacity(len(ecosystemDomains), len(compoundEcosystems)))
+	for ecosystem := range ecosystemDomains {
+		ecosystemMap[ecosystem] = getEcosystemDomains(ecosystem)
+	}
+	for ecosystem := range compoundEcosystems {
+		ecosystemMap[ecosystem] = getEcosystemDomains(ecosystem)
+	}
+
+	ecosystemJSON, err := json.Marshal(ecosystemMap)
+	if err != nil {
+		return "", fmt.Errorf("marshal network allowed ecosystem map: %w", err)
+	}
+
+	return fmt.Sprintf(`python - <<'PY'
+import json
+import os
+from pathlib import Path
+
+runner_temp = os.environ.get("RUNNER_TEMP")
+if not runner_temp:
+    raise SystemExit("RUNNER_TEMP is not set")
+
+config_path = Path(runner_temp) / "gh-aw" / "awf-config.json"
+try:
+    config = json.loads(config_path.read_text())
+except FileNotFoundError as exc:
+    raise SystemExit(f"Missing AWF config file at {config_path}") from exc
+except json.JSONDecodeError as exc:
+    raise SystemExit(f"Invalid AWF config JSON at {config_path}: {exc}") from exc
+except OSError as exc:
+    raise SystemExit(f"Failed to read AWF config file at {config_path}: {exc}") from exc
+
+network_allowed = os.environ.get(%q, "")
+tokens = [token.strip() for token in network_allowed.split(",") if token.strip()]
+
+if tokens:
+    ecosystem_map = json.loads(r'''%s''')
+    allow_domains = config.setdefault("network", {}).setdefault("allowDomains", [])
+    seen = set(allow_domains)
+    for token in tokens:
+        for domain in ecosystem_map.get(token, [token]):
+            if domain not in seen:
+                allow_domains.append(domain)
+                seen.add(domain)
+
+try:
+    config_path.write_text(json.dumps(config, separators=(",", ":"), ensure_ascii=False) + "\n")
+except OSError as exc:
+    raise SystemExit(f"Failed to write AWF config file at {config_path}: {exc}") from exc
+PY`, string(WorkflowCallNetworkAllowedEnvVar), string(ecosystemJSON)), nil
+}
+
 // BuildAWFCommand builds a complete AWF command with all arguments.
 // This consolidates the AWF command building logic that was duplicated across
 // Copilot, Claude, and Codex engines.
@@ -88,6 +160,24 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 	// and --mount "${RUNNER_TEMP}/...") are appended raw below so that shell variable
 	// expansion is not suppressed by single-quoting.
 	awfArgs := BuildAWFArgs(config)
+	firewallConfig := getFirewallConfig(config.WorkflowData)
+
+	// Auto-detect ARC/DinD split daemon topology at runtime and emit
+	// --docker-host-path-prefix when supported by the selected AWF version.
+	// This avoids requiring workflow-authored sandbox.agent.args for standard ARC DinD setups.
+	arcDindPrefixProbe := ""
+	arcDindPrefixArgsRef := ""
+	if awfSupportsDockerHostPathPrefix(firewallConfig) {
+		arcDindPrefixProbe = fmt.Sprintf(`%s=""
+if [[ "${DOCKER_HOST:-}" =~ %s ]]; then
+  %s="%s"
+fi`,
+			awfArcDindPrefixArgsVarName,
+			awfArcDindDockerHostRegex,
+			awfArcDindPrefixArgsVarName,
+			awfArcDindHostPathPrefixFlag)
+		arcDindPrefixArgsRef = fmt.Sprintf("${%s}", awfArcDindPrefixArgsVarName)
+	}
 
 	// Build the expandable args string for args that need shell variable expansion.
 	// These MUST be appended as raw (unescaped) strings because single-quoting would
@@ -119,12 +209,21 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 		// startup) and also copy it to /tmp/gh-aw/awf-config.json so the unified agent artifact
 		// upload can include it alongside the other /tmp/gh-aw/ files.
 		configFileSetup = fmt.Sprintf(
-			"printf '%%s\\n' %s > \"${RUNNER_TEMP}/gh-aw/awf-config.json\" && cp \"${RUNNER_TEMP}/gh-aw/awf-config.json\" %s",
+			"printf '%%s\\n' %s > %q",
 			shellEscapeArg(awfConfigJSON),
-			constants.AWFConfigFilePath,
+			awfConfigRuntimePathExpr,
 		)
+		if shouldUseWorkflowCallNetworkAllowedInput(config.WorkflowData) {
+			updateScript, updateErr := buildWorkflowCallNetworkAllowedUpdateScript()
+			if updateErr != nil {
+				awfHelpersLog.Printf("Warning: failed to build workflow_call network_allowed updater: %v", updateErr)
+			} else {
+				configFileSetup += "\n" + updateScript
+			}
+		}
+		configFileSetup += fmt.Sprintf("\ncp %q %s", awfConfigRuntimePathExpr, constants.AWFConfigFilePath)
 		// Add --config as the first expandable arg so it appears before --container-workdir.
-		expandableArgs = `--config "${RUNNER_TEMP}/gh-aw/awf-config.json" ` + expandableArgs
+		expandableArgs = fmt.Sprintf("--config %q ", awfConfigRuntimePathExpr) + expandableArgs
 		awfHelpersLog.Print("Using AWF config file (--config flag)")
 	}
 
@@ -157,6 +256,12 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 	// runner host until the secret-redaction step runs.
 	preCreateLog := fmt.Sprintf("(umask 177 && touch %s)", shellEscapeArg(config.LogFile))
 
+	// Capture the epoch-millisecond timestamp at the very start of the Execute Agent CLI
+	// step on the host, before the AWF container launches.  sendJobConclusionSpan reads
+	// this file to set the dedicated gh-aw.<job>.agent span start time, which excludes
+	// pre-agent overhead such as workspace audit and CLI proxy startup.
+	writeAgentCLIStartMs := "printf '%s' \"$(date +%s%3N)\" > " + shellEscapeArg(AgentCLIStartMsPath)
+
 	// Build the complete command with proper formatting.
 	// configFileSetup (if non-empty) writes the AWF config JSON immediately before the
 	// AWF invocation so the file is present when AWF parses --config.
@@ -166,14 +271,19 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 %s
 %s
 %s
+%s
+%s
 # shellcheck disable=SC1003
-%s %s %s \
+%s %s %s %s \
   -- %s 2>&1 | tee -a %s`,
+			writeAgentCLIStartMs,
 			config.PathSetup,
 			preCreateLog,
 			configFileSetup,
+			arcDindPrefixProbe,
 			awfCommand,
 			expandableArgs,
+			arcDindPrefixArgsRef,
 			shellJoinArgs(awfArgs),
 			shellWrappedCommand,
 			shellEscapeArg(config.LogFile))
@@ -182,13 +292,18 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 		command = fmt.Sprintf(`set -o pipefail
 %s
 %s
+%s
+%s
 # shellcheck disable=SC1003
-%s %s %s \
+%s %s %s %s \
   -- %s 2>&1 | tee -a %s`,
+			writeAgentCLIStartMs,
 			config.PathSetup,
 			preCreateLog,
+			arcDindPrefixProbe,
 			awfCommand,
 			expandableArgs,
+			arcDindPrefixArgsRef,
 			shellJoinArgs(awfArgs),
 			shellWrappedCommand,
 			shellEscapeArg(config.LogFile))
@@ -196,25 +311,35 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 		command = fmt.Sprintf(`set -o pipefail
 %s
 %s
+%s
+%s
 # shellcheck disable=SC1003
-%s %s %s \
+%s %s %s %s \
   -- %s 2>&1 | tee -a %s`,
+			writeAgentCLIStartMs,
 			preCreateLog,
 			configFileSetup,
+			arcDindPrefixProbe,
 			awfCommand,
 			expandableArgs,
+			arcDindPrefixArgsRef,
 			shellJoinArgs(awfArgs),
 			shellWrappedCommand,
 			shellEscapeArg(config.LogFile))
 	} else {
 		command = fmt.Sprintf(`set -o pipefail
 %s
+%s
+%s
 # shellcheck disable=SC1003
-%s %s %s \
+%s %s %s %s \
   -- %s 2>&1 | tee -a %s`,
+			writeAgentCLIStartMs,
 			preCreateLog,
+			arcDindPrefixProbe,
 			awfCommand,
 			expandableArgs,
+			arcDindPrefixArgsRef,
 			shellJoinArgs(awfArgs),
 			shellWrappedCommand,
 			shellEscapeArg(config.LogFile))
@@ -438,7 +563,7 @@ func buildAWFImageTagWithDigests(imageTag string, workflowData *WorkflowData) st
 
 	parts := []string{imageTag}
 	for _, spec := range specs {
-		digest := resolveContainerDigest(spec.image, workflowData)
+		digest := lookupContainerDigest(spec.image, workflowData)
 		if digest == "" {
 			continue
 		}
@@ -451,9 +576,9 @@ func buildAWFImageTagWithDigests(imageTag string, workflowData *WorkflowData) st
 	return strings.Join(parts, ",")
 }
 
-// resolveContainerDigest resolves a container image digest from cache first, then
+// lookupContainerDigest resolves a container image digest from cache first, then
 // falls back to embedded container pins.
-func resolveContainerDigest(image string, workflowData *WorkflowData) string {
+func lookupContainerDigest(image string, workflowData *WorkflowData) string {
 	var cache *ActionCache
 	if workflowData != nil {
 		cache = workflowData.ActionCache
@@ -594,93 +719,44 @@ func addCliProxyGHTokenToEnv(env map[string]string, workflowData *WorkflowData) 
 	}
 }
 
-// awfSupportsExcludeEnv returns true when the effective AWF version supports --exclude-env.
-//
-// The --exclude-env flag was introduced in AWF v0.25.3. Any workflow that pins an explicit
-// version older than v0.25.3 must not emit --exclude-env or the run will fail at startup.
-//
-// Special cases:
-//   - No version override (firewallConfig is nil or has no Version): use DefaultFirewallVersion
-//     which is always ≥ AWFExcludeEnvMinVersion → returns true.
-//   - "latest": always returns true (latest is always a new release).
-//   - Any semver string ≥ AWFExcludeEnvMinVersion: returns true.
-//   - Any semver string < AWFExcludeEnvMinVersion: returns false.
-//   - Non-semver string (e.g. a branch name): returns false (conservative).
+// awfSupportsExcludeEnv returns true when the effective AWF version supports --exclude-env
+// (introduced in AWF v0.25.3).
 func awfSupportsExcludeEnv(firewallConfig *FirewallConfig) bool {
+	return awfVersionAtLeast(firewallConfig, constants.AWFExcludeEnvMinVersion)
+}
+
+// awfVersionAtLeast returns true when the effective AWF version is at or above minVersion.
+//
+// If firewallConfig has no version set, DefaultFirewallVersion is used. "latest" always
+// returns true. Non-semver strings (e.g. branch names) return false (conservative).
+func awfVersionAtLeast(firewallConfig *FirewallConfig, minVersion constants.Version) bool {
 	var versionStr string
 	if firewallConfig != nil && firewallConfig.Version != "" {
 		versionStr = firewallConfig.Version
-	} else {
-		// No override → use the default, which is always ≥ the minimum.
-		return true
 	}
-
-	// "latest" means the newest release — always supports the flag.
-	if strings.EqualFold(versionStr, "latest") {
-		return true
-	}
-
-	// Normalise the v-prefix for semverutil.Compare.
-	minVersion := string(constants.AWFExcludeEnvMinVersion)
-	return semverutil.Compare(versionStr, minVersion) >= 0
+	return versionAtLeast(versionStr, string(constants.DefaultFirewallVersion), string(minVersion))
 }
 
 // awfSupportsCliProxy returns true when the effective AWF version supports --difc-proxy-host
-// and --difc-proxy-ca-cert.
-//
-// These flags were introduced in AWF v0.26.0 (replacing the earlier --enable-cli-proxy).
-// Any workflow that pins an explicit version older than v0.26.0 must not emit CLI proxy
-// flags or the run will fail at startup.
-//
-// Special cases:
-//   - No version override (firewallConfig is nil or has no Version): use DefaultFirewallVersion
-//     and compare against AWFCliProxyMinVersion.
-//   - "latest": always returns true (latest is always a new release).
-//   - Any semver string ≥ AWFCliProxyMinVersion: returns true.
-//   - Any semver string < AWFCliProxyMinVersion: returns false.
-//   - Non-semver string (e.g. a branch name): returns false (conservative).
+// and --difc-proxy-ca-cert (introduced in AWF v0.26.0).
 func awfSupportsCliProxy(firewallConfig *FirewallConfig) bool {
-	var versionStr string
-	if firewallConfig != nil && firewallConfig.Version != "" {
-		versionStr = firewallConfig.Version
-	} else {
-		// No override → use the default version for comparison.
-		versionStr = string(constants.DefaultFirewallVersion)
-	}
-
-	// "latest" means the newest release — always supports the flag.
-	if strings.EqualFold(versionStr, "latest") {
-		return true
-	}
-
-	// Normalise the v-prefix for semverutil.Compare.
-	minVersion := string(constants.AWFCliProxyMinVersion)
-	return semverutil.Compare(versionStr, minVersion) >= 0
+	return awfVersionAtLeast(firewallConfig, constants.AWFCliProxyMinVersion)
 }
 
 // awfSupportsAllowHostPorts returns true when the effective AWF version supports
 // --allow-host-ports.
-//
-// Special cases:
-//   - No version override (firewallConfig is nil or has no Version): use DefaultFirewallVersion
-//     and compare against AWFAllowHostPortsMinVersion (currently this returns true because
-//     DefaultFirewallVersion is at or above the minimum supported version).
-//   - "latest": always returns true (latest is always a new release).
-//   - Any semver string ≥ AWFAllowHostPortsMinVersion: returns true.
-//   - Any semver string < AWFAllowHostPortsMinVersion: returns false.
-//   - Non-semver string (e.g. a branch name): returns false (conservative).
 func awfSupportsAllowHostPorts(firewallConfig *FirewallConfig) bool {
-	var versionStr string
-	if firewallConfig != nil && firewallConfig.Version != "" {
-		versionStr = firewallConfig.Version
-	} else {
-		versionStr = string(constants.DefaultFirewallVersion)
-	}
+	return awfVersionAtLeast(firewallConfig, constants.AWFAllowHostPortsMinVersion)
+}
 
-	if strings.EqualFold(versionStr, "latest") {
-		return true
-	}
+// awfSupportsDockerHostPathPrefix returns true when the effective AWF version supports
+// --docker-host-path-prefix.
+func awfSupportsDockerHostPathPrefix(firewallConfig *FirewallConfig) bool {
+	return awfVersionAtLeast(firewallConfig, constants.AWFDockerHostPathPrefixMinVersion)
+}
 
-	minVersion := string(constants.AWFAllowHostPortsMinVersion)
-	return semverutil.Compare(versionStr, minVersion) >= 0
+// awfSupportsTokenSteering returns true when the effective AWF version supports
+// apiProxy.enableTokenSteering.
+func awfSupportsTokenSteering(firewallConfig *FirewallConfig) bool {
+	return awfVersionAtLeast(firewallConfig, constants.AWFTokenSteeringMinVersion)
 }

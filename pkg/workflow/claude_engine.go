@@ -88,8 +88,9 @@ func (e *ClaudeEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHub
 		version,
 		"Install Claude Code CLI",
 		"claude",
-		true, // Include Node.js setup
-		true, // Claude Code requires post-install scripts for native binaries
+		true,  // Include Node.js setup
+		true,  // Claude Code requires post-install scripts for native binaries
+		false, // Agentic engine installs should not apply npm release-age cooldown
 	)
 	return BuildNpmEngineInstallStepsWithAWF(npmSteps, workflowData)
 }
@@ -143,10 +144,12 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		claudeArgs = append(claudeArgs, "--max-turns", workflowData.EngineConfig.MaxTurns)
 	}
 
-	// Add MCP configuration only if there are MCP servers
+	// Add MCP configuration only if there are MCP servers.
+	// Keep this argument outside shellJoinArgs so ${RUNNER_TEMP} expands at runtime.
+	mcpConfigArg := ""
 	if HasMCPServers(workflowData) {
 		claudeLog.Print("Adding MCP configuration")
-		claudeArgs = append(claudeArgs, "--mcp-config", "${{ runner.temp }}/gh-aw/mcp-config/mcp-servers.json")
+		mcpConfigArg = ` --mcp-config "${RUNNER_TEMP}/gh-aw/mcp-config/mcp-servers.json"`
 	}
 
 	// Add allowed tools configuration
@@ -156,7 +159,7 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 	// - MCP tool prefixes: mcp__github__issue_read
 	// - Path-specific tools: Read(/tmp/gh-aw/cache-memory/*)
 	// The --tools flag only supports basic tool names (e.g., "Bash,Edit,Read") without patterns.
-	allowedTools := e.computeAllowedClaudeToolsString(toolsWithMountedCLIs, workflowData.SafeOutputs, workflowData.CacheMemoryConfig, workflowData.MCPScripts)
+	allowedTools := e.computeAllowedClaudeToolsString(toolsWithMountedCLIs, workflowData.SafeOutputs, workflowData.CacheMemoryConfig, workflowData.MCPScripts, workflowData.SandboxConfig)
 	if allowedTools != "" {
 		claudeArgs = append(claudeArgs, "--allowed-tools", allowedTools)
 	}
@@ -171,22 +174,20 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 
 	// Add permission mode for non-interactive execution.
 	//
-	// We use "acceptEdits" by default so that Claude Code honours --allowed-tools as
-	// the effective MCP tool boundary.  In "bypassPermissions" mode the allowlist is
-	// silently ignored — every tool exposed by the MCP gateway is reachable regardless
-	// of the workflow's declared tool configuration.
-	//
-	// Exception: when the workflow grants unrestricted bash access (bash: "*"), the
-	// agent can reach any tool via the shell regardless, so --allowed-tools provides
-	// no meaningful security boundary.  In that case we switch back to
-	// "bypassPermissions" which auto-approves all permission requests and produces a
-	// smoother headless execution experience.
+	// Default to "acceptEdits" so Claude Code honours --allowed-tools as the effective
+	// MCP tool boundary. Workflows that explicitly set tools.edit=false default to
+	// "auto" because they don't rely on acceptEdits write auto-approval behavior.
 	permissionMode := "acceptEdits"
-	if hasBashWildcardInTools(workflowData.Tools) {
-		claudeLog.Print("Unrestricted bash detected: using bypassPermissions mode")
-		permissionMode = "bypassPermissions"
+	if isEditToolExplicitlyDisabled(workflowData.Tools) {
+		claudeLog.Print("tools.edit=false detected: using auto permission mode")
+		permissionMode = "auto"
+	}
+	if workflowData.EngineConfig != nil && workflowData.EngineConfig.PermissionMode != "" {
+		permissionMode = workflowData.EngineConfig.PermissionMode
+		claudeLog.Printf("Using engine.permission-mode override: %s", permissionMode)
 	}
 	claudeArgs = append(claudeArgs, "--permission-mode", permissionMode)
+	permissionModeValueIndex := len(claudeArgs) - 1
 
 	// Add output format for structured output
 	// Use "stream-json" to output JSONL format (newline-delimited JSON objects)
@@ -200,9 +201,17 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		claudeArgs = append(claudeArgs, "--bare")
 	}
 
-	// Add custom args from engine configuration before the prompt
+	// Add custom args from engine configuration before the prompt.
+	// Strip any user-supplied --permission-mode flags so exactly one flag is emitted.
 	if workflowData.EngineConfig != nil && len(workflowData.EngineConfig.Args) > 0 {
-		claudeArgs = append(claudeArgs, workflowData.EngineConfig.Args...)
+		// stripClaudePermissionModeArgs returns an empty permission-mode string when no
+		// override flag is present.
+		engineArgs, permissionModeFromArgs := stripClaudePermissionModeArgs(workflowData.EngineConfig.Args)
+		if permissionModeFromArgs != "" && workflowData.EngineConfig.PermissionMode == "" {
+			claudeLog.Printf("Using legacy engine.args permission mode override: %s", permissionModeFromArgs)
+			claudeArgs[permissionModeValueIndex] = permissionModeFromArgs
+		}
+		claudeArgs = append(claudeArgs, engineArgs...)
 	}
 
 	// The prompt is always read from prompt.txt, which is assembled by the compiler in the
@@ -235,7 +244,7 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		// as the last positional arg on the initial run.  On --continue retries it omits the
 		// prompt so Claude Code resumes from its on-disk session state.
 		execPrefix := fmt.Sprintf(`%s %s/%s %s`, nodeRuntimeResolutionCommand, SetupActionDestinationShell, harnessScriptName, commandName)
-		claudeCommand = fmt.Sprintf("%s %s --prompt-file /tmp/gh-aw/aw-prompts/prompt.txt", execPrefix, shellJoinArgs(claudeArgs))
+		claudeCommand = fmt.Sprintf("%s %s%s --prompt-file /tmp/gh-aw/aw-prompts/prompt.txt", execPrefix, shellJoinArgs(claudeArgs), mcpConfigArg)
 	} else {
 		// Without harness: use shell expansion for the prompt (no retry logic).
 		//
@@ -243,7 +252,7 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		// shell variable references ("$(cat ...)") that must NOT be escaped —
 		// single-quoting them would prevent shell expansion at runtime.
 		promptCommand := `"$(cat /tmp/gh-aw/aw-prompts/prompt.txt)"`
-		claudeCommand = fmt.Sprintf("%s %s", shellJoinArgs(append([]string{commandName}, claudeArgs...)), promptCommand)
+		claudeCommand = fmt.Sprintf("%s%s %s", shellJoinArgs(append([]string{commandName}, claudeArgs...)), mcpConfigArg, promptCommand)
 	}
 
 	// When model is not configured, use the GH_AW_MODEL_AGENT_CLAUDE fallback env var
@@ -310,10 +319,11 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		// The combined output (debug logs + JSON) will be in the log file for parsing
 		// PATH is already set correctly by actions/setup-* steps which prepend to PATH
 		command = fmt.Sprintf(`set -o pipefail
+          printf '%%s' "$(date +%%s%%3N)" > %s
           touch %s
           (umask 177 && touch %s)
           # Execute Claude Code CLI with prompt from file
-          %s 2>&1 | tee -a %s`, AgentStepSummaryPath, logFile, claudeCommand, logFile)
+          %s 2>&1 | tee -a %s`, AgentCLIStartMsPath, AgentStepSummaryPath, logFile, claudeCommand, logFile)
 	}
 
 	// Build environment variables map
@@ -339,6 +349,7 @@ func (e *ClaudeEngine) GetExecutionSteps(workflowData *WorkflowData, logFile str
 		"GITHUB_STEP_SUMMARY": AgentStepSummaryPath,
 		"GITHUB_WORKSPACE":    "${{ github.workspace }}",
 	}
+	injectWorkflowCallNetworkAllowedEnv(env, workflowData)
 	// Indicate the phase: "agent" for the main run, "detection" for threat detection
 	// Include the compiler version so agents can identify which gh-aw version generated the workflow
 	if workflowData.IsDetectionRun {
@@ -502,4 +513,44 @@ func (e *ClaudeEngine) GetHarnessScriptName() string {
 // GetSquidLogsSteps returns the steps for uploading and parsing Squid logs (after secret redaction)
 func (e *ClaudeEngine) GetSquidLogsSteps(workflowData *WorkflowData) []GitHubActionStep {
 	return defaultGetSquidLogsSteps(workflowData, claudeLog)
+}
+
+func isEditToolExplicitlyDisabled(tools map[string]any) bool {
+	if tools == nil {
+		return false
+	}
+
+	editConfig, hasEdit := tools["edit"]
+	if !hasEdit {
+		return false
+	}
+
+	enabled, isBool := editConfig.(bool)
+	return isBool && !enabled
+}
+
+// stripClaudePermissionModeArgs removes all --permission-mode flags from args
+// (both "--permission-mode <value>" and "--permission-mode=<value>" forms).
+// It returns the filtered argument list and the last permission-mode value found.
+// The returned permission-mode value is an empty string when no such flag exists.
+func stripClaudePermissionModeArgs(args []string) ([]string, string) {
+	filtered := make([]string, 0, len(args))
+	permissionMode := ""
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--permission-mode":
+			if i+1 < len(args) {
+				permissionMode = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(arg, "--permission-mode="):
+			permissionMode = strings.TrimPrefix(arg, "--permission-mode=")
+		default:
+			filtered = append(filtered, arg)
+		}
+	}
+
+	return filtered, permissionMode
 }

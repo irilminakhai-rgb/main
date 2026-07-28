@@ -58,6 +58,21 @@ func TestIsPermissionError(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "Not logged into any GitHub hosts error",
+			err:      errors.New("not logged into any GitHub hosts"),
+			expected: true,
+		},
+		{
+			name:     "GitHub Actions workflow auth error",
+			err:      errors.New("To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable"),
+			expected: true,
+		},
+		{
+			name:     "gh auth login message",
+			err:      errors.New("run gh auth login to authenticate"),
+			expected: true,
+		},
+		{
 			name:     "Other error",
 			err:      errors.New("some other error"),
 			expected: false,
@@ -67,6 +82,44 @@ func TestIsPermissionError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := isPermissionError(tt.err)
+			if result != tt.expected {
+				t.Errorf("Expected %v, got %v", tt.expected, result)
+			}
+		})
+	}
+}
+
+func TestIsPermissionErrorStr(t *testing.T) {
+	tests := []struct {
+		name     string
+		s        string
+		expected bool
+	}{
+		{
+			name:     "Combined message with exit status 4",
+			s:        "exit status 4 not logged into any GitHub hosts",
+			expected: true,
+		},
+		{
+			name:     "Output only contains gh auth login",
+			s:        "Run gh auth login to proceed",
+			expected: true,
+		},
+		{
+			name:     "Empty string",
+			s:        "",
+			expected: false,
+		},
+		{
+			name:     "Unrelated combined message",
+			s:        "exit status 1 unknown field",
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isPermissionErrorStr(tt.s)
 			if result != tt.expected {
 				t.Errorf("Expected %v, got %v", tt.expected, result)
 			}
@@ -521,22 +574,9 @@ func TestAuditUsesRunSummaryCache(t *testing.T) {
 	// WorkflowPath is empty in the cached summary, so renderAuditReport will not attempt any
 	// GitHub API calls for baseline comparison either.
 	ctx := t.Context()
-	if err := AuditWorkflowRun(
-		ctx,
-		runID,
-		"", // owner — empty: no explicit repo context, relies on gh CLI defaults
-		"", // repo
-		"", // hostname — empty: uses github.com
-		tempDir,
-		false, // verbose
-		false, // parse
-		false, // jsonOutput
-		0,     // jobID — 0: full-run audit (not job-specific)
-		0,     // stepNumber
-		nil,   // artifactSets
-		"",    // experimentFilter — no filter
-		"",    // variantFilter — no filter
-	); err != nil {
+	if err := AuditWorkflowRun(ctx, runID, AuditOptions{
+		OutputDir: tempDir,
+	}); err != nil {
 		t.Fatalf("AuditWorkflowRun failed — cache path not taken (fetchWorkflowRunMetadata was probably called): %v", err)
 	}
 
@@ -599,7 +639,9 @@ func TestRenderAuditReportUsesProvidedMetrics(t *testing.T) {
 	// renderAuditReport should complete without error even without GitHub API access.
 	// No GitHub calls are made because WorkflowPath is empty, causing findPreviousSuccessfulWorkflowRuns
 	// to return early with an error before any network requests are issued.
-	err := renderAuditReport(context.Background(), processedRun, metrics, nil, runOutputDir, "", "", "", false, false, false)
+	err := renderAuditReport(context.Background(), processedRun, metrics, nil, AuditOptions{
+		OutputDir: runOutputDir,
+	})
 	if err != nil {
 		t.Errorf("renderAuditReport returned unexpected error: %v", err)
 	}

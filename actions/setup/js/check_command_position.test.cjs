@@ -76,7 +76,19 @@ const mockCore = {
           (mockContext.payload = {}),
           await eval(`(async () => { ${checkCommandPositionScript}; await main(); })()`),
           expect(mockCore.setOutput).toHaveBeenCalledWith("command_position_ok", "true"),
-          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("does not require command position check")));
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("without aw_context.command_name")));
+      }),
+      it("should resolve command from workflow_dispatch aw_context", async () => {
+        process.env.GH_AW_COMMANDS = JSON.stringify(["test-bot"]);
+        mockContext.eventName = "workflow_dispatch";
+        mockContext.payload = {
+          inputs: {
+            aw_context: JSON.stringify({ command_name: "test-bot" }),
+          },
+        };
+        await eval(`(async () => { ${checkCommandPositionScript}; await main(); })()`);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("command_position_ok", "true");
+        expect(mockCore.setOutput).toHaveBeenCalledWith("matched_command", "test-bot");
       }),
       it("should handle pull_request event with command at start", async () => {
         ((process.env.GH_AW_COMMANDS = JSON.stringify(["review-bot"])),
@@ -157,5 +169,29 @@ const mockCore = {
         await eval(`(async () => { ${checkCommandPositionScript}; await main(); })()`);
         expect(mockCore.setOutput).toHaveBeenCalledWith("command_position_ok", "true");
         expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("does not require command position check"));
+      }),
+      it("should pass pull_request ready_for_review for pull_request_reviewer workflows", async () => {
+        process.env.GH_AW_COMMANDS = JSON.stringify(["review"]);
+        mockContext.eventName = "pull_request";
+        mockContext.payload = { action: "ready_for_review", pull_request: { body: "PR body without slash command" } };
+        await eval(`(async () => { ${checkCommandPositionScript}; await main(); })()`);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("command_position_ok", "true");
+        expect(mockCore.setOutput).toHaveBeenCalledWith("matched_command", "");
+      }),
+      it("should pass pull_request review_requested for pull_request_reviewer workflows", async () => {
+        process.env.GH_AW_COMMANDS = JSON.stringify(["review"]);
+        mockContext.eventName = "pull_request";
+        mockContext.payload = { action: "review_requested", pull_request: { body: "PR body without slash command" } };
+        await eval(`(async () => { ${checkCommandPositionScript}; await main(); })()`);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("command_position_ok", "true");
+        expect(mockCore.setOutput).toHaveBeenCalledWith("matched_command", "");
+      }),
+      it("should pass pull_request_review submitted for pull_request_reviewer workflows", async () => {
+        process.env.GH_AW_COMMANDS = JSON.stringify(["review"]);
+        mockContext.eventName = "pull_request_review";
+        mockContext.payload = { action: "submitted", review: { body: "Looks good to me" } };
+        await eval(`(async () => { ${checkCommandPositionScript}; await main(); })()`);
+        expect(mockCore.setOutput).toHaveBeenCalledWith("command_position_ok", "true");
+        expect(mockCore.setOutput).toHaveBeenCalledWith("matched_command", "");
       }));
   }));

@@ -1,4 +1,5 @@
 ---
+emoji: "🤖"
 timeout-minutes: 5
 on:
   roles: all
@@ -11,10 +12,14 @@ on:
   pull_request:
     types: [opened]
     forks: "*"
+  skip-author-associations:
+    issue_comment: [owner, member, collaborator]
+    pull_request: [owner, member, collaborator]
+    issues: [owner, member, collaborator]
   skip-roles: [admin, maintainer, write, triage]
   skip-bots: [github-actions, copilot, dependabot, renovate, github-copilot-enterprise, copilot-swe-agent]
-rate-limit:
-  max: 5
+user-rate-limit:
+  max-runs-per-window: 5
   window: 60
 concurrency:
   group: "gh-aw-${{ github.workflow }}-${{ github.event.issue.number || github.event.pull_request.number }}"
@@ -25,7 +30,7 @@ network:
     - defaults
     - github
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
   cache-memory:
@@ -204,5 +209,11 @@ If no spam was detected, you may still update the log to remove stale entries, b
 - New contributors may have less polished writing - this doesn't necessarily indicate AI generation
 - Provide clear reasoning for each detection in your analysis
 - Only take action if you have high confidence in the detection
+
+## Report Formatting
+
+- Use h3 (###) or lower for all headers in your analysis output to maintain proper document hierarchy.
+- Wrap long sections in `<details><summary>Section Name</summary>` tags to improve readability and reduce scrolling.
+- Structure: Brief summary (always visible) → Key findings (always visible) → Detailed analysis (in `<details>`) → Actions taken (always visible)
 
 {{#runtime-import shared/noop-reminder.md}}

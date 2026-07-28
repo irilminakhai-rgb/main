@@ -1,4 +1,5 @@
 ---
+emoji: "📦"
 description: Generates a comprehensive summary of GitHub Actions artifacts usage across all workflows in the repository
 on:
   workflow_dispatch:
@@ -31,7 +32,7 @@ strict: true
 imports:
   - shared/reporting.md
   - shared/safe-output-app.md
-  - shared/observability-otlp.md
+  - shared/otlp.md
 features:
   copilot-requests: true
 

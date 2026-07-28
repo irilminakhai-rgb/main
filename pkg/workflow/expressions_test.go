@@ -145,7 +145,7 @@ func TestBuildConditionTree(t *testing.T) {
 }
 
 func TestBuildReactionConditionForTargetsExcludesPullRequests(t *testing.T) {
-	result := BuildReactionConditionForTargets(true, false, true)
+	result := BuildReactionConditionForTargets(true, false, true, false)
 	rendered := result.Render()
 
 	if strings.Contains(rendered, "github.event_name == 'pull_request'") {
@@ -162,36 +162,93 @@ func TestBuildReactionConditionForTargetsExcludesPullRequests(t *testing.T) {
 	}
 }
 
-func TestBuildReactionConditionForTargetsIncludesPullRequestReview(t *testing.T) {
-	result := BuildReactionConditionForTargets(true, true, true)
+func TestBuildReactionConditionExcludesPullRequestReview(t *testing.T) {
+	result := BuildReactionConditionForTargets(true, true, true, false)
 	rendered := result.Render()
 
-	// Assert the combined sub-expression for pull_request_review with its fork guard,
-	// rather than just the guard string alone (which could already be present via pull_request).
-	const pullRequestReviewWithForkGuard = "github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.id == github.repository_id"
-	if !strings.Contains(rendered, pullRequestReviewWithForkGuard) {
-		t.Errorf("Expected pull_request_review with fork guard to be included when pull request reactions are enabled, got: %s", rendered)
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
+		t.Errorf("Expected pull_request_review to be excluded from reaction condition, got: %s", rendered)
 	}
-}
-
-func TestBuildStatusCommentConditionIncludesPullRequestReview(t *testing.T) {
-	result := BuildStatusCommentCondition(true, true, true)
-	rendered := result.Render()
-
-	// Assert the combined sub-expression for pull_request_review with its fork guard,
-	// rather than just the guard string alone (which could already be present via pull_request).
-	const pullRequestReviewWithForkGuard = "github.event_name == 'pull_request_review' && github.event.pull_request.head.repo.id == github.repository_id"
-	if !strings.Contains(rendered, pullRequestReviewWithForkGuard) {
-		t.Errorf("Expected pull_request_review with fork guard to be included in status comment condition, got: %s", rendered)
+	if !strings.Contains(rendered, "github.event_name == 'issues'") {
+		t.Errorf("Expected issues event to remain in reaction condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id") {
+		t.Errorf("Expected pull_request with fork guard to remain in reaction condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'discussion'") {
+		t.Errorf("Expected discussion event to remain in reaction condition, got: %s", rendered)
 	}
 }
 
 func TestBuildStatusCommentConditionExcludesPullRequestReview(t *testing.T) {
-	result := BuildStatusCommentCondition(true, false, true)
+	result := BuildStatusCommentCondition(true, true, true, false)
+	rendered := result.Render()
+
+	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
+		t.Errorf("Expected pull_request_review to be excluded from status comment condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'issues'") {
+		t.Errorf("Expected issues event to remain in status comment condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id") {
+		t.Errorf("Expected pull_request with fork guard to remain in status comment condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "github.event_name == 'discussion'") {
+		t.Errorf("Expected discussion event to remain in status comment condition, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionExcludesPullRequestReviewWhenPullRequestsDisabled(t *testing.T) {
+	result := BuildStatusCommentCondition(true, false, true, false)
 	rendered := result.Render()
 
 	if strings.Contains(rendered, "github.event_name == 'pull_request_review'") {
 		t.Errorf("Expected pull_request_review event to be excluded when includePullRequests is false, got: %s", rendered)
+	}
+}
+
+func TestBuildReactionConditionForTargetsIncludesWorkflowDispatchForCentralized(t *testing.T) {
+	result := BuildReactionConditionForTargets(true, false, true, true)
+	rendered := result.Render()
+
+	if !strings.Contains(rendered, "github.event_name == 'workflow_dispatch'") {
+		t.Errorf("Expected workflow_dispatch branch for centralized reaction condition, got: %s", rendered)
+	}
+	if !strings.Contains(rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'issue_comment'") {
+		t.Errorf("Expected aw_context source event condition for issue_comment, got: %s", rendered)
+	}
+	if strings.Contains(rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'pull_request'") {
+		t.Errorf("Did not expect pull_request aw_context condition when includePullRequests is false, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionIncludesWorkflowDispatchForCentralized(t *testing.T) {
+	result := BuildStatusCommentCondition(true, true, true, true)
+	rendered := result.Render()
+
+	if !strings.Contains(rendered, "github.event_name == 'workflow_dispatch'") {
+		t.Errorf("Expected workflow_dispatch branch for centralized status-comment condition, got: %s", rendered)
+	}
+	if strings.Contains(rendered, "fromJSON(github.event.inputs.aw_context || '{}').event_type == 'pull_request_review'") {
+		t.Errorf("Expected aw_context pull_request_review source event condition to be excluded, got: %s", rendered)
+	}
+}
+
+func TestBuildReactionConditionForTargetsNoTargetsReturnsFalse(t *testing.T) {
+	result := BuildReactionConditionForTargets(false, false, false, false)
+	rendered := RenderCondition(result)
+
+	if rendered != "false" {
+		t.Errorf("Expected false condition when all reaction targets are disabled, got: %s", rendered)
+	}
+}
+
+func TestBuildStatusCommentConditionNoTargetsReturnsFalseWithDispatch(t *testing.T) {
+	result := BuildStatusCommentCondition(false, false, false, true)
+	rendered := RenderCondition(result)
+
+	if rendered != "false" {
+		t.Errorf("Expected false condition when all status-comment targets are disabled, got: %s", rendered)
 	}
 }
 

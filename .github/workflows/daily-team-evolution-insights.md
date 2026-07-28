@@ -1,4 +1,5 @@
 ---
+emoji: "📊"
 description: Daily analysis of repository changes to extract insights about team evolution and working patterns
 on:
   schedule: daily
@@ -30,7 +31,7 @@ imports:
       title-prefix: "[daily-team-evolution] "
       expires: 1d
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 # Daily Team Evolution Insights
 

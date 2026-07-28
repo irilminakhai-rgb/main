@@ -86,6 +86,14 @@ const MODEL_NOT_SUPPORTED_PATTERN = /The requested model is not supported/;
 // case the driver falls back to a fresh run (without --continue) to re-do env-var auth.
 // On a fresh run the token is genuinely absent — retrying will not help.
 const NO_AUTH_INFO_PATTERN = /No authentication information found/;
+// Pattern to detect authentication failures returned by Copilot API.
+// After a first-attempt auth failure, retrying is futile because the entrypoint unsets
+// COPILOT_GITHUB_TOKEN between attempts.
+const AUTHENTICATION_FAILED_PATTERN = /Authentication failed(?:\s*\(Request ID:[^)]+\))?/i;
+// Pattern: Copilot CLI inference access denied
+const INFERENCE_ACCESS_ERROR_PATTERN = /Access denied by policy settings|invalid access to inference/;
+// Pattern: Agentic engine process killed by signal (timeout)
+const AGENTIC_ENGINE_TIMEOUT_PATTERN = /signal=SIG(?:TERM|KILL|INT)/;
 
 // Pattern to detect null-type tool_call error that poisons conversation history.
 // Matches the Copilot API 400 error:
@@ -94,6 +102,8 @@ const NO_AUTH_INFO_PATTERN = /No authentication information found/;
 // re-injects the same broken history, producing the same 400 on every subsequent attempt.
 // A fresh restart is required to discard the poisoned history.
 const NULL_TYPE_TOOL_CALL_PATTERN = /tool_calls\[.*?\]\.type.*null/;
+const PERMISSION_DENIED_PATTERN = /\b(?:permission denied|permissions denied|EACCES|EPERM)\b/gi;
+const NUMEROUS_PERMISSION_DENIED_THRESHOLD = 3;
 
 /**
  * @typedef {(path: import("node:fs").PathOrFileDescriptor, data: string | Uint8Array, options?: import("node:fs").WriteFileOptions) => void} AppendFileSyncLike
@@ -152,6 +162,49 @@ function isNoAuthInfoError(output) {
 }
 
 /**
+ * Determines if the collected output contains an authentication failed error.
+ * @param {string} output - Collected stdout+stderr from the process
+ * @returns {boolean}
+ */
+function isAuthenticationFailedError(output) {
+  return AUTHENTICATION_FAILED_PATTERN.test(output);
+}
+
+/**
+ * Detect known Copilot error patterns for workflow outputs.
+ * @param {string} output
+ * @returns {{ inferenceAccessError: boolean, mcpPolicyError: boolean, agenticEngineTimeout: boolean, modelNotSupportedError: boolean }}
+ */
+function detectCopilotErrors(output) {
+  return {
+    inferenceAccessError: INFERENCE_ACCESS_ERROR_PATTERN.test(output),
+    mcpPolicyError: isMCPPolicyError(output),
+    agenticEngineTimeout: AGENTIC_ENGINE_TIMEOUT_PATTERN.test(output),
+    modelNotSupportedError: isModelNotSupportedError(output),
+  };
+}
+
+/**
+ * Write Copilot detection outputs to $GITHUB_OUTPUT.
+ * @param {{ inferenceAccessError: boolean, mcpPolicyError: boolean, agenticEngineTimeout: boolean, modelNotSupportedError: boolean }} results
+ */
+function writeCopilotOutputs(results) {
+  const outputFile = process.env.GITHUB_OUTPUT;
+  if (!outputFile) {
+    log("GITHUB_OUTPUT not set — skipping copilot error outputs");
+    return;
+  }
+
+  const lines = [
+    `inference_access_error=${results.inferenceAccessError}`,
+    `mcp_policy_error=${results.mcpPolicyError}`,
+    `agentic_engine_timeout=${results.agenticEngineTimeout}`,
+    `model_not_supported_error=${results.modelNotSupportedError}`,
+  ];
+  fs.appendFileSync(outputFile, lines.join("\n") + "\n");
+}
+
+/**
  * Determines if the collected output contains a null-type tool_call error.
  * This error occurs when the model emits a malformed tool call with type: null.
  * The Copilot API rejects it with a 400, and retrying with --continue will re-inject
@@ -161,6 +214,55 @@ function isNoAuthInfoError(output) {
  */
 function isNullTypeToolCallError(output) {
   return NULL_TYPE_TOOL_CALL_PATTERN.test(output);
+}
+
+/**
+ * Count permission-denied indicators in process output.
+ * @param {string} output
+ * @returns {number}
+ */
+function countPermissionDeniedIssues(output) {
+  if (!output) return 0;
+  const matches = output.match(PERMISSION_DENIED_PATTERN);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Detect whether output contains numerous permission-denied issues.
+ * @param {string} output
+ * @returns {boolean}
+ */
+function hasNumerousPermissionDeniedIssues(output) {
+  return countPermissionDeniedIssues(output) >= NUMEROUS_PERMISSION_DENIED_THRESHOLD;
+}
+
+/**
+ * Extract the commands that were denied from process output.
+ * Scans for lines using the Copilot CLI pipe marker (│) that appear
+ * within three lines before each "permission denied" occurrence.
+ * Returns a deduplicated array of command strings (may be empty if
+ * the output format does not contain extractable commands).
+ * @param {string} output
+ * @returns {string[]}
+ */
+function extractDeniedCommands(output) {
+  if (!output) return [];
+  const lines = output.split("\n");
+  const deniedCommands = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (/\bpermission denied\b/i.test(lines[i])) {
+      // Look back up to 3 lines for a command displayed with the
+      // Copilot CLI box-drawing pipe marker (│ U+2502) or plain pipe (|).
+      for (let j = i - 1; j >= Math.max(0, i - 3); j--) {
+        const cmdMatch = lines[j].match(/^\s*[\u2502|]\s+(.+)\s*$/);
+        if (cmdMatch && cmdMatch[1].trim()) {
+          deniedCommands.add(cmdMatch[1].trim());
+          break;
+        }
+      }
+    }
+  }
+  return [...deniedCommands];
 }
 
 /**
@@ -177,6 +279,21 @@ function buildInfrastructureIncompletePayload(details) {
 }
 
 /**
+ * Build a structured missing_tool payload for repeated permission-denied failures.
+ * @param {string[]} [deniedCommands] - Commands that were denied (may be empty)
+ * @returns {string}
+ */
+function buildMissingToolPermissionIssuePayload(deniedCommands) {
+  return JSON.stringify({
+    type: "missing_tool",
+    tool: "tool/permission",
+    reason: "missing tool/permission issue: numerous permission denied errors detected",
+    alternatives: "Verify token scopes, repository permissions, and MCP/tool access configuration.",
+    denied_commands: deniedCommands && deniedCommands.length > 0 ? deniedCommands : [],
+  });
+}
+
+/**
  * Append one safe-output entry line.
  * @param {AppendFileSyncLike} appendFileSync
  * @param {string} safeOutputsPath
@@ -184,6 +301,35 @@ function buildInfrastructureIncompletePayload(details) {
  */
 function appendSafeOutputLine(appendFileSync, safeOutputsPath, payload) {
   appendFileSync(safeOutputsPath, payload + "\n", { encoding: "utf8" });
+}
+
+/**
+ * Emit a structured missing_tool signal for repeated permission-denied failures.
+ * @param {{
+ *   safeOutputsPath?: string,
+ *   appendFileSync?: AppendFileSyncLike,
+ *   logger?: (message: string) => void,
+ *   deniedCommands?: string[]
+ * }=} options
+ */
+function emitMissingToolPermissionIssue(options) {
+  const safeOutputsPath = options && typeof options.safeOutputsPath === "string" ? options.safeOutputsPath : process.env.GH_AW_SAFE_OUTPUTS || "";
+  const appendFileSync = options && options.appendFileSync ? options.appendFileSync : fs.appendFileSync;
+  const logger = options && options.logger ? options.logger : log;
+  const deniedCommands = options && options.deniedCommands ? options.deniedCommands : [];
+
+  if (!safeOutputsPath) {
+    logger("missing_tool skipped: GH_AW_SAFE_OUTPUTS is not set");
+    return;
+  }
+  try {
+    const payload = buildMissingToolPermissionIssuePayload(deniedCommands);
+    appendSafeOutputLine(appendFileSync, safeOutputsPath, payload);
+    logger(`missing_tool emitted for permission issues: ${safeOutputsPath}`);
+  } catch (error) {
+    const err = /** @type {Error} */ error;
+    logger(`missing_tool emission failed: ${err.message}`);
+  }
 }
 
 /**
@@ -328,6 +474,12 @@ async function main() {
   // This prevents a broken --continue recovery from resurrecting --continue on the next attempt.
   let continueDisabledPermanently = false;
   const driverStartTime = Date.now();
+  const detectedCopilotErrors = {
+    inferenceAccessError: false,
+    mcpPolicyError: false,
+    agenticEngineTimeout: false,
+    modelNotSupportedError: false,
+  };
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     // Add --continue flag on retries so the copilot session continues from where it left off
@@ -345,6 +497,11 @@ async function main() {
     const safeArgs = currentArgs.map((arg, i) => (currentArgs[i - 1] === "--prompt" || currentArgs[i - 1] === "-p" ? "<redacted>" : arg));
     const result = await runProcess({ command, args: currentArgs, attempt, log, logArgs: safeArgs });
     lastExitCode = result.exitCode;
+    const attemptDetections = detectCopilotErrors(result.output);
+    detectedCopilotErrors.inferenceAccessError ||= attemptDetections.inferenceAccessError;
+    detectedCopilotErrors.mcpPolicyError ||= attemptDetections.mcpPolicyError;
+    detectedCopilotErrors.agenticEngineTimeout ||= attemptDetections.agenticEngineTimeout;
+    detectedCopilotErrors.modelNotSupportedError ||= attemptDetections.modelNotSupportedError;
 
     // Success — record exit code and stop retrying
     if (result.exitCode === 0) {
@@ -367,7 +524,10 @@ async function main() {
     const isMCPPolicy = isMCPPolicyError(result.output);
     const isModelNotSupported = isModelNotSupportedError(result.output);
     const isAuthErr = isNoAuthInfoError(result.output);
+    const isAuthenticationFailed = isAuthenticationFailedError(result.output);
     const isNullTypeToolCall = isNullTypeToolCallError(result.output);
+    const permissionDeniedCount = countPermissionDeniedIssues(result.output);
+    const hasNumerousPermissionDenied = hasNumerousPermissionDeniedIssues(result.output);
     log(
       `attempt ${attempt + 1} failed:` +
         ` exitCode=${result.exitCode}` +
@@ -376,9 +536,24 @@ async function main() {
         ` isModelNotSupportedError=${isModelNotSupported}` +
         ` isNullTypeToolCallError=${isNullTypeToolCall}` +
         ` isAuthError=${isAuthErr}` +
+        ` isAuthenticationFailedError=${isAuthenticationFailed}` +
+        ` permissionDeniedCount=${permissionDeniedCount}` +
+        ` hasNumerousPermissionDenied=${hasNumerousPermissionDenied}` +
         ` hasOutput=${result.hasOutput}` +
         ` retriesRemaining=${MAX_RETRIES - attempt}`
     );
+
+    if (attempt === 0 && isAuthenticationFailed) {
+      log(`attempt ${attempt + 1}: authentication failed — not retrying (first-attempt auth failure is non-retryable)`);
+      break;
+    }
+
+    if (hasNumerousPermissionDenied) {
+      const deniedCommands = extractDeniedCommands(result.output);
+      emitMissingToolPermissionIssue({ deniedCommands });
+      log(`attempt ${attempt + 1}: detected numerous permission-denied issues — not retrying (classified as missing tool/permission issue)`);
+      break;
+    }
 
     // MCP policy errors are persistent — retrying will not help.
     if (isMCPPolicy) {
@@ -481,10 +656,20 @@ if (typeof module !== "undefined" && module.exports) {
     buildPromptFileFallbackInstruction,
     buildInfrastructureIncompletePayload,
     emitInfrastructureIncomplete,
+    emitMissingToolPermissionIssue,
     enrichReflectModels,
     extractModelIds,
+    extractDeniedCommands,
     fetchAWFReflect,
     fetchModelsFromUrl,
+    countPermissionDeniedIssues,
+    detectCopilotErrors,
+    hasNumerousPermissionDeniedIssues,
+    INFERENCE_ACCESS_ERROR_PATTERN,
+    AGENTIC_ENGINE_TIMEOUT_PATTERN,
+    buildMissingToolPermissionIssuePayload,
+    isAuthenticationFailedError,
+    writeCopilotOutputs,
     resolvePromptFileArgs,
   };
 }

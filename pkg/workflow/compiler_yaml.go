@@ -268,6 +268,8 @@ func (c *Compiler) generateWorkflowBody(yaml *strings.Builder, data *WorkflowDat
 	// can receive caller metadata (repo, run_id, actor, etc.) from dispatch_workflow.
 	// String-based injection preserves existing YAML comments and formatting.
 	onSection = injectAwContextIntoOnYAML(onSection)
+	onSection = injectNetworkAllowedIntoOnYAML(onSection, data.NetworkPermissions)
+	onSection = UnquoteYAMLTopLevelKey(onSection, "on")
 	yaml.WriteString(onSection)
 	yaml.WriteString("\n\n")
 
@@ -461,7 +463,7 @@ func (c *Compiler) generatePrompt(yaml *strings.Builder, data *WorkflowData, pre
 			compilerYamlLog.Printf("Substituting %d import input values", len(data.ImportInputs))
 			cleaned = SubstituteImportInputs(cleaned, data.ImportInputs)
 		}
-		chunks, exprMaps := processMarkdownBody(cleaned)
+		chunks, exprMaps := extractPromptChunksFromMarkdown(cleaned)
 		userPromptChunks = append(userPromptChunks, chunks...)
 		expressionMappings = exprMaps
 		compilerYamlLog.Printf("Inlined imported markdown with inputs in %d chunks", len(chunks))
@@ -488,7 +490,7 @@ func (c *Compiler) generatePrompt(yaml *strings.Builder, data *WorkflowData, pre
 				if extractErr != nil {
 					importedBody = string(rawContent)
 				}
-				chunks, exprMaps := processMarkdownBody(importedBody)
+				chunks, exprMaps := extractPromptChunksFromMarkdown(importedBody)
 				userPromptChunks = append(userPromptChunks, chunks...)
 				expressionMappings = append(expressionMappings, exprMaps...)
 				compilerYamlLog.Printf("Inlined import without inputs: %s", importPath)
@@ -803,7 +805,7 @@ func (c *Compiler) generateCreateAwInfo(yaml *strings.Builder, data *WorkflowDat
 		fmt.Fprintf(yaml, "          GH_AW_INFO_MODEL: \"%s\"\n", data.EngineConfig.Model)
 	} else {
 		// Use the engine's default model as fallback when neither explicit model nor
-		// model variable is configured, so the run details show "auto" rather than "(none)".
+		// model variable is configured, so the run details show "agent" rather than "(none)".
 		defaultModel := getDefaultAgentModel(engineID)
 		if defaultModel != "" {
 			fmt.Fprintf(yaml, "          GH_AW_INFO_MODEL: ${{ vars.%s || '%s' }}\n", modelEnvVar, defaultModel)
@@ -826,6 +828,15 @@ func (c *Compiler) generateCreateAwInfo(yaml *strings.Builder, data *WorkflowDat
 	fmt.Fprintf(yaml, "          GH_AW_INFO_AWF_VERSION: \"%s\"\n", firewallVersion)
 	fmt.Fprintf(yaml, "          GH_AW_INFO_AWMG_VERSION: \"%s\"\n", mcpGatewayVersion)
 	fmt.Fprintf(yaml, "          GH_AW_INFO_FIREWALL_TYPE: \"%s\"\n", firewallType)
+	if data.Source != "" {
+		fmt.Fprintf(yaml, "          GH_AW_INFO_FRONTMATTER_SOURCE: %q\n", data.Source)
+		// Body-modified defaults to false at compile time; update flows may override this
+		// signal when source/body drift is detected before execution.
+		yaml.WriteString("          GH_AW_INFO_BODY_MODIFIED: \"false\"\n")
+	}
+	if data.FrontmatterEmoji != "" {
+		fmt.Fprintf(yaml, "          GH_AW_INFO_FRONTMATTER_EMOJI: %q\n", data.FrontmatterEmoji)
+	}
 	// Always include strict mode flag for lockdown validation.
 	// validateLockdownRequirements uses this to enforce strict: true for public repositories.
 	// Use effectiveStrictMode to infer strictness from the source (frontmatter), not just the CLI flag.
@@ -918,10 +929,11 @@ func (c *Compiler) generateOutputCollectionStep(yaml *strings.Builder, data *Wor
 	yaml.WriteString("          GITHUB_SERVER_URL: ${{ github.server_url }}\n")
 	yaml.WriteString("          GITHUB_API_URL: ${{ github.api_url }}\n")
 
-	// Add command name for command trigger prevention in safe outputs
+	// Add command names for command trigger prevention in safe outputs
 	if len(data.Command) > 0 {
-		// Pass first command for backward compatibility
-		fmt.Fprintf(yaml, "          GH_AW_COMMAND: %s\n", data.Command[0])
+		if commandsJSON, err := json.Marshal(data.Command); err == nil {
+			fmt.Fprintf(yaml, "          GH_AW_COMMANDS: %q\n", string(commandsJSON))
+		}
 	}
 
 	yaml.WriteString("        with:\n")
@@ -939,7 +951,7 @@ func (c *Compiler) generateOutputCollectionStep(yaml *strings.Builder, data *Wor
 // processMarkdownBody applies the standard post-processing pipeline to a markdown body:
 // XML comment removal, expression wrapping, expression extraction/substitution, and chunking.
 // It returns the prompt chunks and expression mappings extracted from the content.
-func processMarkdownBody(body string) ([]string, []*ExpressionMapping) {
+func extractPromptChunksFromMarkdown(body string) ([]string, []*ExpressionMapping) {
 	body = removeXMLComments(body)
 	body = wrapExpressionsInTemplateConditionals(body)
 	extractor := NewExpressionExtractor()

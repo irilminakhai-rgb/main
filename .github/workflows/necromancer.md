@@ -1,10 +1,12 @@
 ---
+emoji: "💀"
 name: Necromancer
 description: Investigates merge-ready pull requests, traces root-cause issues, and adds regression tests before merge
 on:
   label_command:
     name: necromancer
     events: [pull_request]
+    strategy: decentralized
   status-comment: true
 permissions:
   contents: read
@@ -62,7 +64,7 @@ safe-outputs:
     run-success: "✅ [{workflow_name}]({run_url}) fortified this PR with fresh regression coverage."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status} while raising regression tests."
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # Necromancer

@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 name: Daily Go Function Namer
 description: Analyzes one entire Go package per day using Serena to extract function names and suggest renames that improve agent discoverability, using round-robin over package directories via cache-memory
 on:
@@ -21,7 +22,7 @@ imports:
       expires: 3d
   - shared/mcp/serena-go.md
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 safe-outputs:
   create-issue:
     expires: 7d
@@ -130,6 +131,8 @@ The script outputs:
 - The list of package file paths (one per line, after `--- selected files ---`)
 
 Use these values directly for the rest of the workflow. Do **not** re-derive or re-compute them manually.
+
+**On cold start** (`/tmp/gh-aw/cache-memory/function-namer-state.json` missing): treat this as expected initialization, not a failure. Do **not** call `missing_data` for a missing state file on first run or cold cache; run the Step 1 script as written, accept `LAST_INDEX=-1`, and continue.
 
 ## Step 2: Enumerate All Functions in the Package
 
@@ -242,9 +245,13 @@ Use relative paths (e.g., `pkg/workflow`) matching the output of the `find pkg` 
 
 Prune `analyzed_packages` to the most recent 30 entries to prevent unbounded growth.
 
+If the state file was missing at the start of the run, initialize it from scratch here instead of reporting missing cache data.
+
 ## Step 6: Create Issue with Agentic Plan
 
 If any rename suggestions were found across the analyzed package, create a GitHub issue.
+
+Use h3 (`###`) or lower for all headers in the issue body. Never use h1 (`#`) or h2 (`##`) — these are reserved for the issue title.
 
 If **no improvements were found**, emit `noop` and exit:
 
@@ -261,7 +268,7 @@ Otherwise, create an issue with this structure:
 **Body**:
 
 ```markdown
-# 🏷️ Go Function Rename Plan
+### 🏷️ Go Function Rename Plan
 
 **Package Analyzed**: `<package>`
 **Analysis Date**: <YYYY-MM-DD>

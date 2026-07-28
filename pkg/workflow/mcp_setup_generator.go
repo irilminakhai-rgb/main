@@ -119,8 +119,7 @@ func (c *Compiler) generateMCPSetup(yaml *strings.Builder, tools map[string]any,
 	}
 
 	hasAgenticWorkflows := slices.Contains(mcpTools, "agentic-workflows")
-	hasGhAwImport := hasGhAwSharedImport(workflowData)
-	generateAgenticWorkflowsInstallStep(yaml, hasAgenticWorkflows, hasGhAwImport)
+	generateAgenticWorkflowsInstallStep(c, yaml, hasAgenticWorkflows, workflowData)
 
 	generateSafeOutputsSetup(c, yaml, safeOutputConfig, workflowData)
 	if err := generateMCPScriptsSetup(yaml, workflowData); err != nil {
@@ -174,36 +173,32 @@ func generateSafeOutputsConfigIfEnabled(workflowData *WorkflowData) (string, err
 	return safeOutputConfig, nil
 }
 
-func hasGhAwSharedImport(workflowData *WorkflowData) bool {
-	for _, importPath := range workflowData.ImportedFiles {
-		if strings.Contains(importPath, "shared/mcp/gh-aw.md") {
-			return true
-		}
-	}
-	return false
-}
-
-func generateAgenticWorkflowsInstallStep(yaml *strings.Builder, hasAgenticWorkflows bool, hasGhAwImport bool) {
+func generateAgenticWorkflowsInstallStep(c *Compiler, yaml *strings.Builder, hasAgenticWorkflows bool, workflowData *WorkflowData) {
 	if !hasAgenticWorkflows {
 		return
 	}
-	if hasGhAwImport {
-		mcpSetupGeneratorLog.Print("Skipping gh-aw extension installation step (provided by shared/mcp/gh-aw.md import)")
-		return
-	}
+
+	cliVersion := resolveAgenticWorkflowsCLIVersion(c, workflowData)
 	effectiveToken := getEffectiveGitHubToken("")
-	yaml.WriteString("      - name: Install gh-aw extension\n")
-	yaml.WriteString("        env:\n")
-	fmt.Fprintf(yaml, "          GH_TOKEN: %s\n", effectiveToken)
+	actionRepo := GitHubOrgRepo + "/actions/setup-cli"
+	installStep, err := generateGhAwSetupStep(ghAwSetupStepConfig{
+		actionMode:           c.actionMode,
+		cliVersion:           cliVersion,
+		actionRepo:           actionRepo,
+		fallbackActionRefTag: cliVersion,
+		workflowData:         workflowData,
+		withFields: map[string]string{
+			"github-token": effectiveToken,
+		},
+	})
+	if err != nil {
+		mcpSetupGeneratorLog.Printf("Failed to resolve pinned setup-cli action reference for %s@%s: %v", actionRepo, cliVersion, err)
+	}
+	for _, line := range installStep {
+		yaml.WriteString(line + "\n")
+	}
+	yaml.WriteString("      - name: Copy gh-aw binary for MCP server\n")
 	yaml.WriteString("        run: |\n")
-	yaml.WriteString("          # Check if gh-aw extension is already installed\n")
-	yaml.WriteString("          if gh extension list | grep -q \"github/gh-aw\"; then\n")
-	yaml.WriteString("            echo \"gh-aw extension already installed, upgrading...\"\n")
-	yaml.WriteString("            gh extension upgrade gh-aw || true\n")
-	yaml.WriteString("          else\n")
-	yaml.WriteString("            echo \"Installing gh-aw extension...\"\n")
-	yaml.WriteString("            gh extension install github/gh-aw\n")
-	yaml.WriteString("          fi\n")
 	yaml.WriteString("          gh aw --version\n")
 	yaml.WriteString("          # Copy the gh-aw binary to ${RUNNER_TEMP}/gh-aw for MCP server containerization\n")
 	yaml.WriteString("          mkdir -p \"${RUNNER_TEMP}/gh-aw\"\n")
@@ -211,6 +206,12 @@ func generateAgenticWorkflowsInstallStep(yaml *strings.Builder, hasAgenticWorkfl
 	yaml.WriteString("          GH_AW_BIN=$(command -v gh-aw 2>/dev/null) || true\n")
 	yaml.WriteString("          if [ -z \"$GH_AW_BIN\" ]; then\n")
 	yaml.WriteString("            GH_AW_BIN=$(find \"${HOME}/.local/share/gh/extensions/gh-aw\" -name 'gh-aw' -type f 2>/dev/null | head -1) || true\n")
+	yaml.WriteString("          fi\n")
+	yaml.WriteString("          if [ -z \"$GH_AW_BIN\" ] && [ -n \"${GH_CONFIG_DIR:-}\" ]; then\n")
+	yaml.WriteString("            GH_AW_BIN=$(find \"${GH_CONFIG_DIR}/extensions/gh-aw\" -name 'gh-aw' -type f 2>/dev/null | head -1) || true\n")
+	yaml.WriteString("          fi\n")
+	yaml.WriteString("          if [ -z \"$GH_AW_BIN\" ] && [ -f \"${GITHUB_WORKSPACE}/gh-aw\" ]; then\n")
+	yaml.WriteString("            GH_AW_BIN=\"${GITHUB_WORKSPACE}/gh-aw\"\n")
 	yaml.WriteString("          fi\n")
 	yaml.WriteString("          if [ -n \"$GH_AW_BIN\" ] && [ -f \"$GH_AW_BIN\" ]; then\n")
 	yaml.WriteString("            cp \"$GH_AW_BIN\" \"${RUNNER_TEMP}/gh-aw/gh-aw\"\n")
@@ -220,6 +221,38 @@ func generateAgenticWorkflowsInstallStep(yaml *strings.Builder, hasAgenticWorkfl
 	yaml.WriteString("            echo \"::error::Failed to find gh-aw binary for MCP server\"\n")
 	yaml.WriteString("            exit 1\n")
 	yaml.WriteString("          fi\n")
+}
+
+func resolveAgenticWorkflowsCLIVersion(c *Compiler, workflowData *WorkflowData) string {
+	cliVersion := c.actionTag
+	if cliVersion == "" {
+		cliVersion = getActionTagFromFeatures(workflowData)
+	}
+	if cliVersion == "" {
+		cliVersion = c.version
+	}
+	// "dev" and empty versions are not valid release pins; fall back to the
+	// current compiler runtime version so setup-cli always receives a concrete
+	// pinned release tag in non-dev modes.
+	if cliVersion == "" || cliVersion == "dev" {
+		cliVersion = getDefaultGhAWRuntimeVersion()
+	}
+	return cliVersion
+}
+
+func getActionTagFromFeatures(workflowData *WorkflowData) string {
+	if workflowData == nil || workflowData.Features == nil {
+		return ""
+	}
+	actionTagVal, exists := workflowData.Features["action-tag"]
+	if !exists {
+		return ""
+	}
+	actionTagStr, ok := actionTagVal.(string)
+	if !ok || actionTagStr == "" {
+		return ""
+	}
+	return actionTagStr
 }
 
 func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConfig string, workflowData *WorkflowData) {
@@ -233,8 +266,8 @@ func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConf
 	hasEnvVars := len(configSecrets) > 0 || len(configContextVars) > 0 || len(configWorkflowInputs) > 0
 	if hasEnvVars {
 		yaml.WriteString("        env:\n")
-		envKeys := make([]string, 0, len(configSecrets)+len(configContextVars)+len(configWorkflowInputs))
-		envValues := make(map[string]string, len(configSecrets)+len(configContextVars)+len(configWorkflowInputs))
+		envKeys := make([]string, 0, safeAllocationCapacity(len(configSecrets), len(configContextVars), len(configWorkflowInputs)))
+		envValues := make(map[string]string, safeAllocationCapacity(len(configSecrets), len(configContextVars), len(configWorkflowInputs)))
 		// addEnvValue deduplicates envKeys while allowing later sources to override
 		// the value in envValues for duplicate keys.
 		addEnvValue := func(key, value string) {
@@ -401,7 +434,7 @@ func generateMCPScriptsSetup(yaml *strings.Builder, workflowData *WorkflowData) 
 
 	yaml.WriteString("      - name: Write MCP Scripts Tool Files\n")
 	yaml.WriteString("        run: |\n")
-	mcpScriptToolNames := sliceutil.MapToSlice(workflowData.MCPScripts.Tools)
+	mcpScriptToolNames := sliceutil.MapKeys(workflowData.MCPScripts.Tools)
 	sort.Strings(mcpScriptToolNames)
 	for _, toolName := range mcpScriptToolNames {
 		toolConfig := workflowData.MCPScripts.Tools[toolName]
@@ -436,7 +469,7 @@ func generateMCPScriptsSetup(yaml *strings.Builder, workflowData *WorkflowData) 
 	yaml.WriteString("          GH_AW_MCP_SCRIPTS_API_KEY: ${{ steps.mcp-scripts-config.outputs.mcp_scripts_api_key }}\n")
 	mcpScriptsSecrets := collectMCPScriptsSecrets(workflowData.MCPScripts)
 	if len(mcpScriptsSecrets) > 0 {
-		envVarNames := sliceutil.MapToSlice(mcpScriptsSecrets)
+		envVarNames := sliceutil.MapKeys(mcpScriptsSecrets)
 		sort.Strings(envVarNames)
 		for _, envVarName := range envVarNames {
 			secretExpr := mcpScriptsSecrets[envVarName]
@@ -527,11 +560,40 @@ func generateMCPGatewaySetup(yaml *strings.Builder, tools map[string]any, mcpToo
 	gatewayConfig := workflowData.SandboxConfig.MCP
 	port, domain, payloadDir, payloadPathPrefix, payloadSizeThreshold := resolveMCPGatewayValues(workflowData, gatewayConfig)
 	githubTool, hasGitHub := tools["github"]
-	writeMCPGatewayExports(yaml, tools, engine, workflowData, gatewayConfig, hasGitHub, githubTool, port, domain, payloadDir, payloadPathPrefix, payloadSizeThreshold)
-	containerCmd := buildMCPGatewayContainerCommand(engine, workflowData, gatewayConfig, mcpEnvVars, payloadDir, payloadPathPrefix, hasGitHub, githubTool, tools)
+	writeMCPGatewayExports(yaml, writeMCPGatewayExportsOptions{
+		engine:               engine,
+		workflowData:         workflowData,
+		gatewayConfig:        gatewayConfig,
+		hasGitHub:            hasGitHub,
+		githubTool:           githubTool,
+		port:                 port,
+		domain:               domain,
+		payloadDir:           payloadDir,
+		payloadPathPrefix:    payloadPathPrefix,
+		payloadSizeThreshold: payloadSizeThreshold,
+	})
+	containerCmd := buildMCPGatewayContainerCommand(buildMCPGatewayContainerCommandOptions{
+		engine:            engine,
+		workflowData:      workflowData,
+		gatewayConfig:     gatewayConfig,
+		mcpEnvVars:        mcpEnvVars,
+		payloadDir:        payloadDir,
+		payloadPathPrefix: payloadPathPrefix,
+		hasGitHub:         hasGitHub,
+		githubTool:        githubTool,
+		tools:             tools,
+	})
 	yaml.WriteString("          MCP_GATEWAY_UID=$(id -u 2>/dev/null || echo '0')\n")
 	yaml.WriteString("          MCP_GATEWAY_GID=$(id -g 2>/dev/null || echo '0')\n")
-	yaml.WriteString("          DOCKER_SOCK_GID=$(stat -c '%g' /var/run/docker.sock 2>/dev/null || echo '0')\n")
+	// Resolve the Docker socket path from DOCKER_HOST (supports ARC/dind custom socket paths).
+	// Only unix:// and bare absolute paths are treated as socket paths; all other schemes
+	// (tcp://, ssh://, npipe://, etc.) fall back to /var/run/docker.sock.
+	yaml.WriteString("          case \"${DOCKER_HOST:-}\" in\n")
+	yaml.WriteString("            unix://* ) DOCKER_SOCK_PATH=\"${DOCKER_HOST#unix://}\" ;;\n")
+	yaml.WriteString("            /* ) DOCKER_SOCK_PATH=\"$DOCKER_HOST\" ;;\n")
+	yaml.WriteString("            * ) DOCKER_SOCK_PATH=/var/run/docker.sock ;;\n")
+	yaml.WriteString("          esac\n")
+	yaml.WriteString("          DOCKER_SOCK_GID=$(stat -c '%g' \"$DOCKER_SOCK_PATH\" 2>/dev/null || echo '0')\n")
 	cmdWithExpandableVars := buildDockerCommandWithExpandableVars(containerCmd)
 	yaml.WriteString("          export MCP_GATEWAY_DOCKER_COMMAND=" + cmdWithExpandableVars + "\n")
 	yaml.WriteString("          \n")
@@ -543,7 +605,7 @@ func writeMCPGatewayStepEnv(yaml *strings.Builder, mcpEnvVars map[string]string)
 		return
 	}
 	yaml.WriteString("        env:\n")
-	envVarNames := sliceutil.MapToSlice(mcpEnvVars)
+	envVarNames := sliceutil.MapKeys(mcpEnvVars)
 	sort.Strings(envVarNames)
 	for _, envVarName := range envVarNames {
 		fmt.Fprintf(yaml, "          %s: %s\n", envVarName, mcpEnvVars[envVarName])
@@ -574,7 +636,31 @@ func resolveMCPGatewayValues(workflowData *WorkflowData, gatewayConfig *MCPGatew
 	return port, domain, payloadDir, gatewayConfig.PayloadPathPrefix, payloadSizeThreshold
 }
 
-func writeMCPGatewayExports(yaml *strings.Builder, tools map[string]any, engine CodingAgentEngine, workflowData *WorkflowData, gatewayConfig *MCPGatewayRuntimeConfig, hasGitHub bool, githubTool any, port int, domain string, payloadDir string, payloadPathPrefix string, payloadSizeThreshold int) {
+// writeMCPGatewayExportsOptions holds configuration for writeMCPGatewayExports.
+type writeMCPGatewayExportsOptions struct {
+	engine               CodingAgentEngine
+	workflowData         *WorkflowData
+	gatewayConfig        *MCPGatewayRuntimeConfig
+	hasGitHub            bool
+	githubTool           any
+	port                 int
+	domain               string
+	payloadDir           string
+	payloadPathPrefix    string
+	payloadSizeThreshold int
+}
+
+func writeMCPGatewayExports(yaml *strings.Builder, opts writeMCPGatewayExportsOptions) {
+	engine := opts.engine
+	workflowData := opts.workflowData
+	gatewayConfig := opts.gatewayConfig
+	hasGitHub := opts.hasGitHub
+	githubTool := opts.githubTool
+	port := opts.port
+	domain := opts.domain
+	payloadDir := opts.payloadDir
+	payloadPathPrefix := opts.payloadPathPrefix
+	payloadSizeThreshold := opts.payloadSizeThreshold
 	yaml.WriteString("          \n")
 	yaml.WriteString("          # Export gateway environment variables for MCP config and gateway script\n")
 	yaml.WriteString("          export MCP_GATEWAY_PORT=\"" + strconv.Itoa(port) + "\"\n")
@@ -607,15 +693,16 @@ func writeMCPGatewayExports(yaml *strings.Builder, tools map[string]any, engine 
 	if cliServers := getMCPCLIExcludeFromAgentConfig(workflowData); len(cliServers) > 0 {
 		cliServersJSON, err := json.Marshal(cliServers)
 		if err == nil {
-			yaml.WriteString("          export GH_AW_MCP_CLI_SERVERS='" + string(cliServersJSON) + "'\n")
-			yaml.WriteString("          echo 'GH_AW_MCP_CLI_SERVERS=" + string(cliServersJSON) + "' >> \"$GITHUB_ENV\"\n")
+			escapedCLIServersJSON := shellEscapeArg(string(cliServersJSON))
+			yaml.WriteString("          export GH_AW_MCP_CLI_SERVERS=" + escapedCLIServersJSON + "\n")
+			yaml.WriteString("          echo GH_AW_MCP_CLI_SERVERS=" + escapedCLIServersJSON + " >> \"$GITHUB_ENV\"\n")
 		}
 	}
 	if hasGitHub && getGitHubType(githubTool) == "remote" && engine.GetID() == "copilot" {
 		yaml.WriteString("          export GITHUB_PERSONAL_ACCESS_TOKEN=\"$GITHUB_MCP_SERVER_TOKEN\"\n")
 	}
 	if len(gatewayConfig.Env) > 0 {
-		envVarNames := sliceutil.MapToSlice(gatewayConfig.Env)
+		envVarNames := sliceutil.MapKeys(gatewayConfig.Env)
 		sort.Strings(envVarNames)
 		for _, envVarName := range envVarNames {
 			fmt.Fprintf(yaml, "          export %s=%s\n", envVarName, gatewayConfig.Env[envVarName])
@@ -623,7 +710,29 @@ func writeMCPGatewayExports(yaml *strings.Builder, tools map[string]any, engine 
 	}
 }
 
-func buildMCPGatewayContainerCommand(engine CodingAgentEngine, workflowData *WorkflowData, gatewayConfig *MCPGatewayRuntimeConfig, mcpEnvVars map[string]string, payloadDir string, payloadPathPrefix string, hasGitHub bool, githubTool any, tools map[string]any) string {
+// buildMCPGatewayContainerCommandOptions holds configuration for buildMCPGatewayContainerCommand.
+type buildMCPGatewayContainerCommandOptions struct {
+	engine            CodingAgentEngine
+	workflowData      *WorkflowData
+	gatewayConfig     *MCPGatewayRuntimeConfig
+	mcpEnvVars        map[string]string
+	payloadDir        string
+	payloadPathPrefix string
+	hasGitHub         bool
+	githubTool        any
+	tools             map[string]any
+}
+
+func buildMCPGatewayContainerCommand(opts buildMCPGatewayContainerCommandOptions) string {
+	engine := opts.engine
+	workflowData := opts.workflowData
+	gatewayConfig := opts.gatewayConfig
+	mcpEnvVars := opts.mcpEnvVars
+	payloadDir := opts.payloadDir
+	payloadPathPrefix := opts.payloadPathPrefix
+	hasGitHub := opts.hasGitHub
+	githubTool := opts.githubTool
+	tools := opts.tools
 	containerImage := gatewayConfig.Container
 	if gatewayConfig.Version != "" {
 		containerImage += ":" + gatewayConfig.Version
@@ -639,7 +748,7 @@ func buildMCPGatewayContainerCommand(engine CodingAgentEngine, workflowData *Wor
 	containerCmd.WriteString(" --add-host host.docker.internal:127.0.0.1")
 	containerCmd.WriteString(" --user ${MCP_GATEWAY_UID}:${MCP_GATEWAY_GID}")
 	containerCmd.WriteString(" --group-add ${DOCKER_SOCK_GID}")
-	containerCmd.WriteString(" -v /var/run/docker.sock:/var/run/docker.sock")
+	containerCmd.WriteString(" -v ${DOCKER_SOCK_PATH}:/var/run/docker.sock")
 	appendMCPGatewayBaseEnvFlags(&containerCmd, payloadPathPrefix)
 	appendMCPGatewayConditionalEnvFlags(&containerCmd, workflowData, engine, hasGitHub, githubTool, tools)
 	appendMCPGatewayCustomAndHTTPEnvFlags(&containerCmd, workflowData, gatewayConfig, mcpEnvVars, hasGitHub, githubTool, tools, engine)
@@ -671,6 +780,9 @@ func appendMCPGatewayBaseEnvFlags(containerCmd *strings.Builder, payloadPathPref
 		containerCmd.WriteString(" -e MCP_GATEWAY_PAYLOAD_PATH_PREFIX")
 	}
 	containerCmd.WriteString(" -e MCP_GATEWAY_PAYLOAD_SIZE_THRESHOLD")
+	// Override DOCKER_HOST inside the gateway to match the fixed mount destination,
+	// regardless of what the runner's DOCKER_HOST was (custom path, tcp://, etc.).
+	containerCmd.WriteString(" -e DOCKER_HOST=unix:///var/run/docker.sock")
 	containerCmd.WriteString(" -e DEBUG")
 	containerCmd.WriteString(" -e MCP_GATEWAY_LOG_DIR")
 	containerCmd.WriteString(" -e GH_AW_MCP_LOG_DIR")
@@ -724,6 +836,10 @@ func appendMCPGatewayConditionalEnvFlags(containerCmd *strings.Builder, workflow
 	if workflowData.OTLPEndpoint != "" {
 		containerCmd.WriteString(" -e GITHUB_AW_OTEL_TRACE_ID")
 		containerCmd.WriteString(" -e GITHUB_AW_OTEL_PARENT_SPAN_ID")
+		// Pass OTEL_EXPORTER_OTLP_HEADERS as an env var so that auth credentials
+		// are not embedded in the stdin JSON config pipe. mcpg reads this env var
+		// as the standard OTel mechanism for providing OTLP authentication headers.
+		containerCmd.WriteString(" -e OTEL_EXPORTER_OTLP_HEADERS")
 	}
 	if hasGitHubOIDCAuthInTools(tools) {
 		containerCmd.WriteString(" -e ACTIONS_ID_TOKEN_REQUEST_URL")
@@ -733,7 +849,7 @@ func appendMCPGatewayConditionalEnvFlags(containerCmd *strings.Builder, workflow
 
 func appendMCPGatewayCustomAndHTTPEnvFlags(containerCmd *strings.Builder, workflowData *WorkflowData, gatewayConfig *MCPGatewayRuntimeConfig, mcpEnvVars map[string]string, hasGitHub bool, githubTool any, tools map[string]any, engine CodingAgentEngine) {
 	if len(gatewayConfig.Env) > 0 {
-		envVarNames := sliceutil.MapToSlice(gatewayConfig.Env)
+		envVarNames := sliceutil.MapKeys(gatewayConfig.Env)
 		sort.Strings(envVarNames)
 		for _, envVarName := range envVarNames {
 			containerCmd.WriteString(" -e " + envVarName)
@@ -790,6 +906,7 @@ func buildAddedGatewayEnvVarSet(workflowData *WorkflowData, gatewayConfig *MCPGa
 	if workflowData.OTLPEndpoint != "" {
 		addedEnvVars["GITHUB_AW_OTEL_TRACE_ID"] = true
 		addedEnvVars["GITHUB_AW_OTEL_PARENT_SPAN_ID"] = true
+		addedEnvVars["OTEL_EXPORTER_OTLP_HEADERS"] = true
 	}
 	if hasGitHubOIDCAuthInTools(tools) {
 		addedEnvVars["ACTIONS_ID_TOKEN_REQUEST_URL"] = true

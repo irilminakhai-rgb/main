@@ -27,13 +27,32 @@ const { getBaseBranch } = require("./get_base_branch.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { checkFileProtection } = require("./manifest_file_helpers.cjs");
-const { renderTemplateFromFile, buildProtectedFileList, encodePathSegments, getPromptPath } = require("./messages_core.cjs");
-const { COPILOT_REVIEWER_BOT, FAQ_CREATE_PR_PERMISSIONS_URL, MAX_ASSIGNEES } = require("./constants.cjs");
+const { renderTemplateFromFile, renderFilesList, buildProtectedFileList, getPromptPath } = require("./messages_core.cjs");
+const { COPILOT_REVIEWER_BOT, FAQ_CREATE_PR_PERMISSIONS_URL } = require("./constants.cjs");
 const { isStagedMode } = require("./safe_output_helpers.cjs");
-const { withRetry, isTransientError } = require("./error_recovery.cjs");
-const { tryEnforceArrayLimit } = require("./limit_enforcement_helpers.cjs");
+const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
 const { findAgent, getIssueDetails, assignAgentToIssue } = require("./assign_agent_helpers.cjs");
-const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
+const { ensureFullHistoryForBundle, extractBundlePrerequisiteCommits, linearizeRangeAsCommit } = require("./git_helpers.cjs");
+const { parseDiffGitHeader: parseDiffGitHeaderPaths, extractDiffGitHeaderEntries } = require("./patch_path_helpers.cjs");
+const { resolveAllowedMentionsFromPayload } = require("./resolve_mentions_from_payload.cjs");
+const {
+  MANAGED_FALLBACK_ISSUE_LABEL,
+  LABEL_MAX_RETRIES,
+  LABEL_INITIAL_DELAY_MS,
+  LABEL_MAX_DELAY_MS,
+  summarizeListForLog,
+  createBundleTempRef,
+  isLabelTransientError,
+  parseAllowedBaseBranches,
+  isBaseBranchAllowed,
+  parseStringListConfig,
+  mergeFallbackIssueLabels,
+  sanitizeFallbackAssignees,
+  neutralizeClosingKeywordsForIssueBody,
+  generatePatchPreview,
+  buildManifestProtectionCreatePrUrl,
+  renderManifestProtectionFallbackBody,
+} = require("./create_pull_request_helpers.cjs");
 
 /**
  * @typedef {import('./types/handler-factory').HandlerFactoryFunction} HandlerFactoryFunction
@@ -65,139 +84,218 @@ async function createCopilotAssignmentClient(config) {
 /** @type {string} Safe output type handled by this module */
 const HANDLER_TYPE = "create_pull_request";
 
-/** @type {string} Label always added to fallback issues so the triage system can find them */
-const MANAGED_FALLBACK_ISSUE_LABEL = "agentic-workflows";
+// NOTE: MANAGED_FALLBACK_ISSUE_LABEL, createBundleTempRef, and summarizeListForLog
+// are imported from create_pull_request_helpers.cjs above.
 
 /**
- * Determines if a label API error is transient and worth retrying.
- * Returns true for:
- *  - The GitHub race condition where a newly-created PR's node ID is not immediately
- *    resolvable via the REST/GraphQL bridge (unprocessable validation error).
- *  - Any standard transient error matched by {@link isTransientError} (network issues,
- *    rate limits, 5xx gateway errors, etc.).
- * @param {any} error - The error to check
- * @returns {boolean} True if the error is transient and should be retried
+ * Attempt automatic recovery for git am add/add conflicts by preferring the patch version.
+ *
+ * @param {{ exec: Function, getExecOutput: Function }} execApi - Exec API with git command helpers
+ * @returns {Promise<{ recovered: boolean, attempted: boolean, errorMessage?: string }>}
  */
-function isLabelTransientError(error) {
-  const msg = getErrorMessage(error);
-  if (msg.includes("Could not resolve to a node with the global id")) {
-    return true;
+async function tryRecoverGitAmAddAddConflict(execApi) {
+  try {
+    const unresolvedFilesResult = await execApi.getExecOutput("git", ["diff", "--name-only", "--diff-filter=U", "-z"]);
+    const unresolvedFiles = unresolvedFilesResult.stdout.split("\0").filter(line => line.length > 0);
+    core.debug(`Add/add recovery probe unresolved files (${unresolvedFiles.length}): ${summarizeListForLog(unresolvedFiles)}`);
+
+    if (unresolvedFiles.length === 0) {
+      return { recovered: false, attempted: false };
+    }
+
+    const statusPorcelainResult = await execApi.getExecOutput("git", ["status", "--porcelain", "-z"]);
+    const addAddFiles = new Set(
+      statusPorcelainResult.stdout
+        .split("\0")
+        .filter(line => line.length > 0)
+        .filter(line => line.startsWith("AA "))
+        .map(line => line.substring(3))
+    );
+    core.debug(`Add/add recovery probe AA files (${addAddFiles.size}): ${summarizeListForLog(Array.from(addAddFiles))}`);
+    const allConflictsAreAddAdd = unresolvedFiles.every(file => addAddFiles.has(file));
+    if (!allConflictsAreAddAdd) {
+      core.debug("Add/add recovery skipped because unresolved conflicts include non-AA entries");
+      return { recovered: false, attempted: false };
+    }
+
+    core.warning(`Detected add/add conflict(s) for ${unresolvedFiles.join(", ")}; preferring patch version and continuing`);
+    for (const file of unresolvedFiles) {
+      try {
+        const { stdout: unresolvedIndexOutput } = await execApi.getExecOutput("git", ["ls-files", "-u", "--", file]);
+        let oursBlobSha = "";
+        let theirsBlobSha = "";
+        for (const line of unresolvedIndexOutput.split("\n")) {
+          if (!line.trim()) {
+            continue;
+          }
+          const fields = line.trim().split(/\s+/);
+          if (fields.length < 3) {
+            continue;
+          }
+          if (fields[2] === "2") {
+            oursBlobSha = fields[1];
+          } else if (fields[2] === "3") {
+            theirsBlobSha = fields[1];
+          }
+        }
+
+        const getBlobSize = async blobSha => {
+          if (!blobSha) {
+            return "unknown";
+          }
+          try {
+            const { stdout } = await execApi.getExecOutput("git", ["cat-file", "-s", blobSha]);
+            return stdout.trim() || "unknown";
+          } catch {
+            return "unknown";
+          }
+        };
+
+        const oursSize = await getBlobSize(oursBlobSha);
+        const theirsSize = await getBlobSize(theirsBlobSha);
+        core.warning(`Resolving add/add conflict for ${file}: ours ${oursBlobSha || "unknown"} (${oursSize} bytes), theirs ${theirsBlobSha || "unknown"} (${theirsSize} bytes); preferring patch version (--theirs)`);
+      } catch (metadataError) {
+        core.warning(`Resolving add/add conflict for ${file}; failed to read conflict blob metadata: ${getErrorMessage(metadataError)}. Preferring patch version (--theirs)`);
+      }
+
+      core.debug(`Checking out patch version for add/add conflict file: ${file}`);
+      await execApi.exec("git", ["checkout", "--theirs", "--", file]);
+      await execApi.exec("git", ["add", "--", file]);
+    }
+    await execApi.exec("git", ["am", "--continue"]);
+    core.info("Patch applied successfully after resolving add/add conflict(s)");
+    return { recovered: true, attempted: true };
+  } catch (recoveryError) {
+    core.debug(`Add/add recovery threw: ${getErrorMessage(recoveryError)}`);
+    return { recovered: false, attempted: true, errorMessage: getErrorMessage(recoveryError) };
   }
-  return isTransientError(error);
 }
 
-/** @type {number} Number of retry attempts for label operations */
-const LABEL_MAX_RETRIES = 5;
-/** @type {number} Base delay in ms used to calculate label retry backoff (3 seconds) */
-const LABEL_INITIAL_DELAY_MS = 3000;
-/** @type {number} Maximum delay in ms between label retries (30 seconds) */
-const LABEL_MAX_DELAY_MS = 30000;
-
 /**
- * Parse allowed base branch patterns from config value (array or comma-separated string)
- * @param {string[]|string|undefined} allowedBaseBranchesValue
- * @returns {Set<string>}
+ * Apply a git bundle to a local branch without fetching directly into the branch ref.
+ * Fetching directly into refs/heads/<branch> fails when that branch is currently checked out.
+ *
+ * @param {string} bundleFilePath - Path to the bundle file
+ * @param {string} branchName - Target branch name
+ * @param {string} originalAgentBranch - Original source branch name from the agent, if different
+ * @param {{ exec: Function, getExecOutput: Function }} execApi - GitHub Actions exec API
+ * @returns {Promise<void>}
  */
-function parseAllowedBaseBranches(allowedBaseBranchesValue) {
-  const set = new Set();
-  if (Array.isArray(allowedBaseBranchesValue)) {
-    allowedBaseBranchesValue
-      .map(branch => String(branch).trim())
-      .filter(Boolean)
-      .forEach(branch => set.add(branch));
-  } else if (typeof allowedBaseBranchesValue === "string") {
-    allowedBaseBranchesValue
-      .split(",")
-      .map(branch => branch.trim())
-      .filter(Boolean)
-      .forEach(branch => set.add(branch));
+async function applyBundleToBranch(bundleFilePath, branchName, originalAgentBranch, execApi) {
+  let bundleBranchRef = `refs/heads/${originalAgentBranch || branchName}`;
+  const bundleTargetRef = `refs/heads/${branchName}`;
+  const bundleTempRef = createBundleTempRef(branchName);
+
+  try {
+    await ensureFullHistoryForBundle(execApi);
+    core.info(`Applying bundle ${bundleFilePath} to ${bundleTargetRef} using temp ref ${bundleTempRef} from ${bundleBranchRef}`);
+
+    // Fetch from bundle into a temporary ref, then update the target branch.
+    // bundleBranchRef is the source ref inside the bundle (typically refs/heads/<agent-branch>).
+    // Use getExecOutput with ignoreReturnCode so we can read the actual stderr from git —
+    // exec() only throws "The process '...' failed with exit code 1" which loses the
+    // "lacks these prerequisite commits" text needed for the recovery path below.
+    core.info(`Attempting bundle fetch from ${bundleBranchRef} into ${bundleTempRef}`);
+    const initialBundleFetch = await execApi.getExecOutput("git", ["fetch", bundleFilePath, `${bundleBranchRef}:${bundleTempRef}`], { ignoreReturnCode: true });
+    if (initialBundleFetch.exitCode !== 0) {
+      const initialFetchErrorOutput = initialBundleFetch.stderr || `exit code ${initialBundleFetch.exitCode}`;
+
+      // Recovery path for bundle prerequisite failures: fetch missing prerequisite
+      // commit objects, then retry with the original bundle ref.
+      // This handles the race where main advanced between agent-time and safe_outputs-time:
+      // the bundle's base commit may not be reachable from a fetch-depth:1 shallow clone
+      // even after --unshallow (e.g. when the commit is on a ref not in the fetch refspec).
+      const prerequisiteCommits = extractBundlePrerequisiteCommits(initialFetchErrorOutput);
+      if (prerequisiteCommits.length > 0) {
+        core.warning(`Bundle fetch with ${bundleBranchRef} failed due to ${prerequisiteCommits.length} missing prerequisite commit(s); fetching prerequisites from origin and retrying`);
+        core.info(`Prerequisite commits: ${summarizeListForLog(prerequisiteCommits)}`);
+        core.info(`Fetching ${prerequisiteCommits.length} prerequisite commit(s) from origin`);
+        await execApi.exec("git", ["fetch", "origin", ...prerequisiteCommits]);
+        core.info("Fetched prerequisite commits from origin successfully");
+        try {
+          core.info(`Retrying bundle fetch from ${bundleBranchRef} into ${bundleTempRef} after prerequisite recovery`);
+          await execApi.exec("git", ["fetch", bundleFilePath, `${bundleBranchRef}:${bundleTempRef}`]);
+          core.info("Bundle fetch retry succeeded after prerequisite recovery");
+        } catch (retryError) {
+          throw new Error(`Bundle fetch failed after fetching ${prerequisiteCommits.length} prerequisite commit(s): ${retryError instanceof Error ? retryError.message : String(retryError)}`, { cause: retryError });
+        }
+      } else {
+        // Fallback: resolve the source ref directly from the bundle contents.
+        // Some agents may emit a JSONL branch name that differs from the ref embedded in the bundle.
+        core.warning(`Bundle fetch with ${bundleBranchRef} failed: ${initialFetchErrorOutput}; resolving branch ref from bundle heads`);
+        core.info(`Inspecting bundle heads from ${bundleFilePath}`);
+        const { stdout: bundleHeadsOutput } = await execApi.getExecOutput("git", ["bundle", "list-heads", bundleFilePath]);
+        const branchRefs = bundleHeadsOutput
+          .split("\n")
+          .map(line => line.trim().split(/\s+/)[1] || "")
+          .filter(ref => /^refs\/heads\/[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(ref));
+        core.info(`Bundle list-heads returned ${branchRefs.length} candidate branch ref(s): ${summarizeListForLog(branchRefs)}`);
+
+        if (branchRefs.length === 1) {
+          bundleBranchRef = branchRefs[0];
+          core.info(`Resolved bundle source ref from list-heads: ${bundleBranchRef}`);
+          core.info(`Fetching resolved bundle ref ${bundleBranchRef} into ${bundleTempRef}`);
+          await execApi.exec("git", ["fetch", bundleFilePath, `${bundleBranchRef}:${bundleTempRef}`]);
+        } else {
+          throw new Error(`Failed to resolve bundle branch ref from list-heads: expected exactly 1 refs/heads entry, found ${branchRefs.length}`);
+        }
+      }
+    }
+    core.info(`Fetched bundle to ${bundleTempRef}`);
+    await execApi.exec("git", ["update-ref", bundleTargetRef, bundleTempRef]);
+    core.info(`Created local branch ${branchName} from bundle`);
+    await execApi.exec("git", ["checkout", branchName]);
+    // Ensure the working tree matches the new HEAD in case checkout left any index/working tree drift.
+    await execApi.exec("git", ["reset", "--hard"]);
+    core.info(`Checked out branch ${branchName} from bundle`);
+  } finally {
+    try {
+      await execApi.exec("git", ["update-ref", "-d", bundleTempRef]);
+    } catch (cleanupError) {
+      // Non-fatal cleanup
+      core.warning(`Non-fatal cleanup: failed to delete temporary bundle ref ${bundleTempRef}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+    }
   }
-  return set;
 }
 
 /**
- * Check if a base branch matches an allowed pattern.
- * Supports exact matches and "*" glob patterns (e.g. "release/*").
+ * Rewrites the current branch to a single non-merge commit relative to origin/<baseBranch>.
+ * This is used as a recovery path when signed commit replay rejects merge commit topology.
+ *
  * @param {string} baseBranch
- * @param {Set<string>} allowedBaseBranches
- * @returns {boolean}
+ * @param {{ exec: Function, getExecOutput: Function }} execApi
+ * @returns {Promise<void>}
  */
-function isBaseBranchAllowed(baseBranch, allowedBaseBranches) {
-  if (allowedBaseBranches.has(baseBranch)) {
-    return true;
-  }
-  for (const pattern of allowedBaseBranches) {
-    if (pattern === "*") {
-      return true;
+async function rewriteBundleBranchAsSingleCommit(baseBranch, execApi) {
+  const baseRef = `origin/${baseBranch}`;
+
+  let commitHeadline = "Apply bundled create_pull_request changes";
+  try {
+    const { stdout: headlineOut } = await execApi.getExecOutput("git", ["log", "-1", "--format=%s", "HEAD"]);
+    if (headlineOut.trim()) {
+      commitHeadline = headlineOut.trim();
     }
-    if (pattern.includes("*") && globPatternToRegex(pattern, { pathMode: true, caseSensitive: true }).test(baseBranch)) {
-      return true;
-    }
+  } catch {
+    // Non-fatal: use default commit headline.
   }
-  return false;
+
+  core.warning(`Rewriting bundled commits to a single linear commit for signed push compatibility (base: ${baseRef})`);
+  const newHead = await linearizeRangeAsCommit(baseRef, commitHeadline, execApi);
+  core.info(`Bundle rewrite completed (new HEAD: ${newHead})`);
 }
 
-/**
- * Parse config values that may be arrays or comma-separated strings.
- * @param {string[]|string|undefined} value
- * @returns {string[]}
- */
-function parseStringListConfig(value) {
-  if (!value) {
-    return [];
-  }
-  const raw = Array.isArray(value) ? value : String(value).split(",");
-  return raw.map(item => String(item).trim()).filter(Boolean);
-}
+// NOTE: isLabelTransientError, LABEL_MAX_RETRIES, LABEL_INITIAL_DELAY_MS, LABEL_MAX_DELAY_MS,
+// parseAllowedBaseBranches, isBaseBranchAllowed, parseStringListConfig, mergeFallbackIssueLabels,
+// sanitizeFallbackAssignees, neutralizeClosingKeywordsForIssueBody, generatePatchPreview,
+// buildManifestProtectionCreatePrUrl, and renderManifestProtectionFallbackBody
+// are imported from create_pull_request_helpers.cjs above.
 
 /**
- * Merges the required fallback label with any workflow-configured labels,
- * deduplicating and filtering empty values.
- * @param {string[]} [labels]
- * @returns {string[]}
- */
-function mergeFallbackIssueLabels(labels = []) {
-  const normalizedLabels = labels
-    .filter(label => !!label)
-    .map(label => String(label).trim())
-    .filter(label => label);
-  return [...new Set([MANAGED_FALLBACK_ISSUE_LABEL, ...normalizedLabels])];
-}
-
-/**
- * Sanitizes configured assignees for fallback issue creation.
- * Filters invalid values, removes the special "copilot" username (not a valid GitHub user
- * for issue assignment), and enforces the MAX_ASSIGNEES limit.
- * Returns null (no assignees field) if the sanitized list is empty.
- * @param {string[]} assignees - Raw assignees from config
- * @returns {string[] | null} Sanitized assignees or null if none remain
- */
-function sanitizeFallbackAssignees(assignees) {
-  if (!assignees || assignees.length === 0) {
-    return null;
-  }
-  const sanitized = assignees
-    .filter(a => typeof a === "string")
-    .map(a => a.trim())
-    .filter(a => a.length > 0 && a.toLowerCase() !== "copilot");
-
-  if (sanitized.length === 0) {
-    return null;
-  }
-
-  const limitResult = tryEnforceArrayLimit(sanitized, MAX_ASSIGNEES, "assignees");
-  if (!limitResult.success) {
-    core.warning(`Assignees limit exceeded for fallback issue: ${limitResult.error}. Using first ${MAX_ASSIGNEES}.`);
-    return sanitized.slice(0, MAX_ASSIGNEES);
-  }
-
-  return sanitized;
-}
-
-/**
- * Creates a fallback GitHub issue, retrying without assignees if the API rejects them.
+ * Creates a fallback GitHub issue, retrying on rate-limit and other transient errors
+ * (with exponential back-off) and retrying without assignees if the API rejects them.
  * This ensures fallback issue creation remains reliable even if an assignee username
- * is invalid or the repository does not have that collaborator.
+ * is invalid, the repository does not have that collaborator, or the installation token
+ * quota is temporarily exhausted.
  * @param {object} githubClient - Authenticated GitHub client
  * @param {{owner: string, repo: string}} repoParts - Repository owner and name
  * @param {string} title - Issue title
@@ -216,19 +314,29 @@ async function createFallbackIssue(githubClient, repoParts, title, body, labels,
     ...(assignees && assignees.length > 0 && { assignees }),
   };
 
-  try {
-    return await githubClient.rest.issues.create(payload);
-  } catch (error) {
-    const status = typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
-    const message = getErrorMessage(error).toLowerCase();
-    const isAssigneeError = status === 422 && (message.includes("assignee") || message.includes("assignees") || message.includes("unprocessable"));
-    if (isAssigneeError && assignees && assignees.length > 0) {
-      core.warning(`Fallback issue creation failed due to assignee error, retrying without assignees: ${getErrorMessage(error)}`);
-      const { assignees: _removed, ...payloadWithoutAssignees } = payload;
-      return await githubClient.rest.issues.create(payloadWithoutAssignees);
-    }
-    throw error;
-  }
+  return withRetry(
+    async () => {
+      try {
+        return await githubClient.rest.issues.create(payload);
+      } catch (error) {
+        const status = typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
+        const message = getErrorMessage(error).toLowerCase();
+        const isAssigneeError = status === 422 && (message.includes("assignee") || message.includes("assignees") || message.includes("unprocessable"));
+        if (isAssigneeError && payload.assignees && payload.assignees.length > 0) {
+          const removedAssignees = payload.assignees.join(", ");
+          core.warning(`Fallback issue creation failed due to assignee error, retrying without assignees: ${getErrorMessage(error)}`);
+          // Mutate payload in-place so that any subsequent withRetry attempts also
+          // omit assignees and do not re-trigger the same 422 path.
+          delete payload.assignees;
+          payload.body = `${payload.body}\n\n> [!NOTE]\n> Assignees (${removedAssignees}) could not be set on this issue due to an API error.`;
+          return await githubClient.rest.issues.create(payload);
+        }
+        throw error;
+      }
+    },
+    RATE_LIMIT_RETRY_CONFIG,
+    `create fallback issue in ${repoParts.owner}/${repoParts.repo}`
+  );
 }
 
 /**
@@ -240,93 +348,14 @@ async function createFallbackIssue(githubClient, repoParts, title, body, labels,
 const MAX_FILES = 100;
 
 /**
- * Parses a single `diff --git` header line and returns the post-image (`b/`)
- * path, the pre-image (`a/`) path, or `null` if the header could not be
- * parsed. Handles both unquoted paths and C-style quoted paths emitted by
- * git when filenames contain unusual characters (e.g. backslash-escaped
- * quotes, control characters, or non-ASCII bytes when `core.quotepath=true`).
+ * Parses one `diff --git` header line and returns the preferred file path key.
  *
- * Examples of supported forms:
- *   diff --git a/foo.txt b/foo.txt
- *   diff --git a/dir/with space/x b/dir/with space/x
- *   diff --git "a/foo\"bar" "b/foo\"bar"
- *   diff --git "a/foo\\bar" "b/foo\\bar"
- *
- * @param {string} headerLine - The full header line (must start with `diff --git `)
- * @returns {string|null} The extracted file path, or null if parsing failed.
+ * @param {string} headerLine
+ * @returns {string|null}
  */
 function parseDiffGitHeader(headerLine) {
-  // Strip the `diff --git ` prefix.
-  const rest = headerLine.replace(/^diff --git /, "");
-  if (rest === headerLine) {
-    return null;
-  }
-
-  // Walk the string and pull out the two pathspecs. Each is either:
-  //   - A quoted C-style string ("..."), where backslash escapes any character
-  //     including embedded quotes and backslashes.
-  //   - An unquoted run of non-space characters.
-  // We don't actually need to unescape the contents; the raw token is fine
-  // for use as a Set key (uniqueness is preserved). All we need is to
-  // correctly delimit the two path tokens.
-  /** @type {string[]} */
-  const tokens = [];
-  let i = 0;
-  while (i < rest.length && tokens.length < 2) {
-    // Skip leading whitespace between tokens.
-    while (i < rest.length && rest[i] === " ") {
-      i++;
-    }
-    if (i >= rest.length) {
-      break;
-    }
-    let token = "";
-    if (rest[i] === '"') {
-      // Quoted form: consume until the matching unescaped quote.
-      token += rest[i++];
-      while (i < rest.length) {
-        const ch = rest[i++];
-        token += ch;
-        if (ch === "\\" && i < rest.length) {
-          // Escaped char: consume the next character verbatim.
-          token += rest[i++];
-        } else if (ch === '"') {
-          break;
-        }
-      }
-    } else {
-      // Unquoted form: consume up to the next space.
-      while (i < rest.length && rest[i] !== " ") {
-        token += rest[i++];
-      }
-    }
-    tokens.push(token);
-  }
-
-  if (tokens.length < 2) {
-    return null;
-  }
-
-  // Prefer the "b/" (post-image) token, falling back to "a/" if needed.
-  // The leading "a/" or "b/" prefix is preserved in the returned key so
-  // that quoted vs. unquoted forms of the same path don't collide
-  // accidentally with unrelated files; uniqueness is the only invariant
-  // that matters here.
-  const stripPrefix = tok => {
-    if (tok.startsWith('"a/') || tok.startsWith('"b/')) {
-      return tok.slice(3, tok.endsWith('"') ? -1 : undefined);
-    }
-    if (tok.startsWith("a/") || tok.startsWith("b/")) {
-      return tok.slice(2);
-    }
-    return tok;
-  };
-  const bPath = stripPrefix(tokens[1]);
-  if (bPath) {
-    return bPath;
-  }
-  const aPath = stripPrefix(tokens[0]);
-  return aPath || null;
+  const parsed = parseDiffGitHeaderPaths(headerLine);
+  return parsed.newPath || parsed.oldPath || null;
 }
 
 /**
@@ -350,22 +379,14 @@ function countUniquePatchFiles(patchContent) {
     return 0;
   }
   const files = new Set();
-  // Find all `diff --git` headers (start of line). Each header corresponds
-  // to one file diff; we try to extract its path and fall back to a unique
-  // synthetic key per unparseable header so the file is still counted in
-  // the limit. This is a conservative choice: it never undercounts, so a
-  // single malformed header cannot bypass the safety limit.
-  const headerRe = /^diff --git .*$/gm;
-  let match;
+  const entries = extractDiffGitHeaderEntries(patchContent);
   let unparseableIdx = 0;
-  while ((match = headerRe.exec(patchContent)) !== null) {
-    const path = parseDiffGitHeader(match[0]);
+  for (const entry of entries) {
+    const path = entry.newPath || entry.oldPath;
     if (path) {
       files.add(path);
     } else {
-      // Use the byte offset of the header to ensure uniqueness across
-      // multiple unparseable headers, so each is counted exactly once.
-      files.add(`__unparseable_header_${match.index}_${unparseableIdx++}`);
+      files.add(`__unparseable_header_${entry.headerIndex}_${unparseableIdx++}`);
     }
   }
   return files.size;
@@ -393,39 +414,15 @@ function enforcePullRequestLimits(patchContent, maxFiles = MAX_FILES) {
 
   // Check file count - max limit exceeded check
   if (fileCount > limit) {
-    throw new Error(`E003: Cannot create pull request with more than ${limit} files (received ${fileCount})`);
+    throw new Error(
+      `E003: Cannot create pull request with more than ${limit} files (received ${fileCount}). ` +
+        `To increase the limit, set \`max-patch-files: ${fileCount}\` (or higher) under ` +
+        `\`safe-outputs.create-pull-request\` in your workflow frontmatter.`
+    );
   }
 }
 
-/**
- * Generate a patch preview with max 500 lines and 2000 chars for issue body
- * @param {string} patchContent - The full patch content
- * @returns {string} Formatted patch preview
- */
-function generatePatchPreview(patchContent) {
-  if (!patchContent || !patchContent.trim()) {
-    return "";
-  }
-
-  const lines = patchContent.split("\n");
-  const maxLines = 500;
-  const maxChars = 2000;
-
-  // Apply line limit first
-  let preview = lines.length <= maxLines ? patchContent : lines.slice(0, maxLines).join("\n");
-  const lineTruncated = lines.length > maxLines;
-
-  // Apply character limit
-  const charTruncated = preview.length > maxChars;
-  if (charTruncated) {
-    preview = preview.slice(0, maxChars);
-  }
-
-  const truncated = lineTruncated || charTruncated;
-  const summary = truncated ? `Show patch preview (${Math.min(maxLines, lines.length)} of ${lines.length} lines)` : `Show patch (${lines.length} lines)`;
-
-  return `\n\n<details><summary>${summary}</summary>\n\n\`\`\`diff\n${preview}${truncated ? "\n... (truncated)" : ""}\n\`\`\`\n\n</details>`;
-}
+// NOTE: generatePatchPreview is imported from create_pull_request_helpers.cjs above.
 
 /**
  * Check whether the remote branch already exists and, if so, either reuse it
@@ -495,6 +492,7 @@ async function handleRemoteBranchCollision(branchName, preserveBranchName, optio
       );
     }
     core.warning(`Remote branch ${branchName} already exists - reusing it (recreate-ref enabled, force-deleting remote ref)`);
+    let deleteBlocked = false;
     try {
       await githubClient.rest.git.deleteRef({ owner, repo, ref: `heads/${branchName}` });
       core.info(`Deleted remote branch ${branchName} to reuse it`);
@@ -507,11 +505,19 @@ async function handleRemoteBranchCollision(branchName, preserveBranchName, optio
       // treat that as success and continue.
       if (status === 422 && /Reference does not exist/i.test(message)) {
         core.info(`Remote branch ${branchName} was already deleted concurrently; continuing`);
+      } else if (status === 422 && (/Cannot delete this branch/i.test(message) || /Repository rule violations/i.test(message))) {
+        // A branch protection rule (e.g. a ruleset that blocks deletion) prevented
+        // the delete. Fall back gracefully by appending a random suffix to the branch
+        // name rather than failing hard, so a PR can still be created.
+        core.warning(`Remote branch "${branchName}" cannot be deleted due to branch protection rules (recreate-ref blocked). ` + `Falling back to rename with random suffix.`);
+        deleteBlocked = true;
       } else {
         throw new Error(`Failed to delete existing remote branch "${branchName}" for reuse with recreate-ref: ${message || String(err)}`);
       }
     }
-    return branchName;
+    if (!deleteBlocked) {
+      return branchName;
+    }
   }
 
   core.warning(`Remote branch ${branchName} already exists - appending random suffix`);
@@ -531,6 +537,17 @@ async function handleRemoteBranchCollision(branchName, preserveBranchName, optio
  */
 async function main(config = {}) {
   // Extract configuration
+  const rawBranchPrefix = config.branch_prefix || "";
+  const normalizedBranchPrefix = normalizeBranchName(rawBranchPrefix);
+  if (rawBranchPrefix && normalizedBranchPrefix !== rawBranchPrefix) {
+    const branchPrefixWarning = [
+      `Branch prefix "${rawBranchPrefix}" contains characters that are invalid in a git ref.`,
+      `Using normalized prefix: "${normalizedBranchPrefix}".`,
+      "Update branch-prefix in the workflow configuration to avoid this warning.",
+    ].join(" ");
+    core.warning(branchPrefixWarning);
+  }
+  const branchPrefix = normalizedBranchPrefix;
   const titlePrefix = config.title_prefix || "";
   const envLabels = parseStringListConfig(config.labels);
   const configFallbackLabels = parseStringListConfig(config.fallback_labels);
@@ -545,6 +562,7 @@ async function main(config = {}) {
   const autoMerge = parseBoolTemplatable(config.auto_merge, false);
   const preserveBranchName = config.preserve_branch_name === true;
   const recreateRef = config.recreate_ref === true;
+  const signedCommits = config.signed_commits !== false;
   const expiresHours = config.expires ? parseInt(String(config.expires), 10) : 0;
   const maxCount = config.max || 1; // PRs are typically limited to 1
   const maxSizeKb = config.max_patch_size ? parseInt(String(config.max_patch_size), 10) : 1024;
@@ -552,6 +570,12 @@ async function main(config = {}) {
   const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
   const allowedBaseBranches = parseAllowedBaseBranches(config.allowed_base_branches);
   const githubClient = await createAuthenticatedGitHubClient(config);
+  let allowedMentionAliases = [];
+  if (Array.isArray(config.allowedMentionAliases)) {
+    allowedMentionAliases = config.allowedMentionAliases;
+  } else if (config.mentions != null) {
+    allowedMentionAliases = await resolveAllowedMentionsFromPayload(context, githubClient, core, config.mentions);
+  }
 
   // Check if copilot assignment is enabled for fallback issues
   const assignCopilot = process.env.GH_AW_ASSIGN_COPILOT === "true";
@@ -676,6 +700,7 @@ async function main(config = {}) {
   core.info(`If no changes: ${ifNoChanges}`);
   core.info(`Allow empty: ${allowEmpty}`);
   core.info(`Auto-merge: ${autoMerge}`);
+  core.info(`Signed commits: ${signedCommits}`);
   if (expiresHours > 0) {
     core.info(`Pull requests expire after: ${expiresHours} hours`);
   }
@@ -886,13 +911,58 @@ async function main(config = {}) {
       isEmpty = !patchContent || !patchContent.trim();
     }
 
-    // Enforce max limits on patch before processing
+    // Enforce max limits on patch before processing.
+    // Count files once here so the catch block can reuse the value without re-parsing.
+    const patchFileCount = countUniquePatchFiles(patchContent);
     try {
       enforcePullRequestLimits(patchContent, maxFiles);
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       core.warning(`Pull request limit exceeded: ${errorMessage}`);
-      return { success: false, error: errorMessage };
+
+      // In staged mode, show a preview instead of performing API side effects
+      if (isStaged) {
+        let summaryContent = "## 🎭 Staged Mode: Create Pull Request Preview\n\n";
+        summaryContent += "The following pull request would be created if staged mode was disabled:\n\n";
+        summaryContent += `**Status:** ⚠️ Patch file limit exceeded\n\n`;
+        summaryContent += `**Message:** ${errorMessage}\n\n`;
+
+        await core.summary.addRaw(summaryContent).write();
+        core.info("📝 Pull request creation preview written to step summary (file limit exceeded)");
+        return { success: true, staged: true };
+      }
+
+      if (!fallbackAsIssue) {
+        return { success: false, error: errorMessage };
+      }
+
+      // Surface the limit error in a fallback issue so it appears in the agent failure
+      // issue/comment thread and the workflow operator knows exactly how to fix it.
+      const rawFallbackTitle = pullRequestItem.title?.trim() || "Agent Output";
+      const fallbackTitle = applyTitlePrefix(sanitizeTitle(rawFallbackTitle, titlePrefix), titlePrefix);
+      const fallbackLabels = mergeFallbackIssueLabels(configFallbackLabels.length > 0 ? configFallbackLabels : envLabels);
+      const fallbackTemplatePath = getPromptPath("e003_file_limit_fallback.md");
+      const fallbackBody = renderTemplateFromFile(fallbackTemplatePath, {
+        error_message: errorMessage,
+        suggested_limit: patchFileCount,
+      });
+
+      try {
+        const { data: issue } = await createFallbackIssue(githubClient, repoParts, fallbackTitle, fallbackBody, fallbackLabels, configAssignees);
+        core.info(`Created fallback issue #${issue.number}: ${issue.html_url}`);
+        await assignCopilotToFallbackIssueIfEnabled(repoParts.owner, repoParts.repo, issue.number);
+        await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
+        return {
+          success: true,
+          fallback_used: true,
+          issue_number: issue.number,
+          issue_url: issue.html_url,
+        };
+      } catch (issueError) {
+        const combinedError = `Pull request limit exceeded and failed to create fallback issue. Limit error: ${errorMessage}. Issue error: ${getErrorMessage(issueError)}`;
+        core.error(combinedError);
+        return { success: false, error: combinedError };
+      }
     }
 
     // Check for actual error conditions (but allow empty patches as valid noop)
@@ -967,10 +1037,15 @@ async function main(config = {}) {
     // Check file protection: allowlist (strict) or protected-files policy.
     /** @type {string[] | null} Protected files that trigger fallback-to-issue handling */
     let manifestProtectionFallback = null;
+    /** @type {string[] | null} Protected files that trigger request-review handling */
+    let manifestProtectionRequestReview = null;
     /** @type {unknown} */
     let manifestProtectionPushFailedError = null;
     if (!isEmpty) {
-      const protection = checkFileProtection(patchContent, config);
+      const protection = checkFileProtection(patchContent, {
+        ...config,
+        protected_files_policy: config.protected_files_policy ?? "request_review",
+      });
       if (protection.action === "deny") {
         const filesStr = protection.files.join(", ");
         const message =
@@ -983,6 +1058,10 @@ async function main(config = {}) {
       if (protection.action === "fallback") {
         manifestProtectionFallback = protection.files;
         core.warning(`Protected file protection triggered (fallback-to-issue): ${protection.files.join(", ")}. Will create review issue instead of pull request.`);
+      }
+      if (protection.action === "request_review") {
+        manifestProtectionRequestReview = protection.files;
+        core.warning(`Protected file protection triggered (request_review): ${protection.files.join(", ")}. Will create pull request with caution and request-changes review.`);
       }
     }
 
@@ -1059,7 +1138,7 @@ async function main(config = {}) {
     processedBody = removeDuplicateTitleFromDescription(title, processedBody);
 
     // Sanitize body content to neutralize @mentions, URLs, and other security risks
-    processedBody = sanitizeContent(processedBody);
+    processedBody = sanitizeContent(processedBody, { allowedAliases: allowedMentionAliases });
 
     // Auto-add "Fixes #N" closing keyword if triggered from an issue and not already present.
     // This ensures the triggering issue is auto-closed when the PR is merged.
@@ -1135,6 +1214,15 @@ async function main(config = {}) {
       bodyLines.unshift(...bodyHeader.split("\n"), "");
     }
 
+    // Keep the protected-files notice directly under detection caution:
+    // this block runs first, then detectionCaution below unshifts to index 0.
+    if (manifestProtectionRequestReview && manifestProtectionRequestReview.length > 0) {
+      const protectedFilesNoticeTemplatePath = getPromptPath("manifest_protection_request_review.md");
+      const protectedFilesNotice = renderTemplateFromFile(protectedFilesNoticeTemplatePath, {
+        files: renderFilesList(manifestProtectionRequestReview.join(", ")),
+      });
+      bodyLines.unshift(protectedFilesNotice, "", "");
+    }
     // Inject CAUTION at top of body (unshifted after header so it appears first in the final output)
     const detectionCaution = getDetectionCautionAlert(workflowName, runUrl);
     if (detectionCaution) {
@@ -1153,6 +1241,7 @@ async function main(config = {}) {
     // The protected-files section must appear before the footer (including guard notices such as
     // the integrity-filtering note) so that the footer always comes last in the issue body.
     const mainBodyContent = bodyLines.join("\n").trim();
+    const issueSafeMainBodyContent = neutralizeClosingKeywordsForIssueBody(mainBodyContent);
 
     // Generate footer using messages template system (respects custom messages.footer config)
     // When footer is disabled, only add XML markers (no visible footer content)
@@ -1190,6 +1279,7 @@ async function main(config = {}) {
 
     // Prepare the body content
     const body = bodyLines.join("\n").trim();
+    const issueSafeBody = neutralizeClosingKeywordsForIssueBody(body);
     // Footer section (footer + workflow-id marker) used when ordering protected-files notices
     const footerContent = footerParts.join("\n\n");
 
@@ -1230,6 +1320,12 @@ async function main(config = {}) {
       branchName = `${workflowId}-${randomHex}`;
     }
 
+    // Apply the configured branch prefix (e.g. "signed/") if it hasn't already been applied.
+    if (branchPrefix && !branchName.startsWith(branchPrefix)) {
+      branchName = `${branchPrefix}${branchName}`;
+      core.info(`Applied branch prefix: ${branchName}`);
+    }
+
     core.info(`Generated branch name: ${branchName}`);
     core.info(`Base branch: ${baseBranch}`);
 
@@ -1252,56 +1348,96 @@ async function main(config = {}) {
       // This preserves merge commit topology and per-commit metadata (messages, authorship)
       // unlike git format-patch which flattens history and drops merge resolution content.
       core.info(`Applying changes from bundle: ${bundleFilePath}`);
-      const bundleBranchRef = originalAgentBranch || branchName;
       try {
-        // Fetch from bundle: creates a local branch pointing to the bundle's tip commit.
-        // The bundle contains refs/heads/<bundleBranchRef> which was the agent's working branch.
-        await exec.exec("git", ["fetch", bundleFilePath, `refs/heads/${bundleBranchRef}:refs/heads/${branchName}`]);
-        core.info(`Created local branch ${branchName} from bundle`);
-        await exec.exec("git", ["checkout", branchName]);
-        core.info(`Checked out branch ${branchName} from bundle`);
+        await applyBundleToBranch(bundleFilePath, branchName, originalAgentBranch, exec);
       } catch (bundleError) {
         core.error(`Failed to apply bundle: ${bundleError instanceof Error ? bundleError.message : String(bundleError)}`);
         return { success: false, error: "Failed to apply bundle" };
       }
 
       // Push the commits from the bundle to the remote branch
-      try {
-        branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, { recreateRef, githubClient, owner: repoParts.owner, repo: repoParts.repo });
-
-        await pushSignedCommits({
-          githubClient,
-          owner: repoParts.owner,
-          repo: repoParts.repo,
-          branch: branchName,
-          baseRef: `origin/${baseBranch}`,
-          cwd: process.cwd(),
-        });
-        core.info("Changes pushed to branch (from bundle)");
-
-        // Count new commits on PR branch relative to base
+      if (manifestProtectionFallback) {
+        core.info("Skipping branch push because protected-files fallback-to-issue was triggered");
+        manifestProtectionPushFailedError = new Error("Push skipped because protected-files fallback-to-issue was triggered");
+      } else {
         try {
-          const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
-          newCommitCount = parseInt(countStr.trim(), 10);
-          core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
-        } catch {
-          core.info("Could not count new commits - extra empty commit will be skipped");
-        }
-      } catch (pushError) {
-        core.error(`Git push failed: ${pushError instanceof Error ? pushError.message : String(pushError)}`);
+          branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, { recreateRef, githubClient, owner: repoParts.owner, repo: repoParts.repo });
 
-        if (!fallbackAsIssue) {
-          const error = `Failed to push changes: ${pushError instanceof Error ? pushError.message : String(pushError)}`;
-          return { success: false, error, error_type: "push_failed" };
-        }
+          await pushSignedCommits({
+            githubClient,
+            owner: repoParts.owner,
+            repo: repoParts.repo,
+            branch: branchName,
+            baseRef: `origin/${baseBranch}`,
+            cwd: process.cwd(),
+            signedCommits,
+            resolvedTemporaryIds,
+            currentRepo: itemRepo,
+          });
+          core.info("Changes pushed to branch (from bundle)");
 
-        core.warning("Git push operation failed - creating fallback issue instead of pull request");
+          // Count new commits on PR branch relative to base
+          try {
+            const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+            newCommitCount = parseInt(countStr.trim(), 10);
+            core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
+          } catch {
+            core.info("Could not count new commits - extra empty commit will be skipped");
+          }
+        } catch (initialPushError) {
+          /** @type {unknown} */
+          let pushError = initialPushError;
+          let pushRecovered = false;
+          const pushErrorMessage = pushError instanceof Error ? pushError.message : String(pushError);
+          const isSignedMergeReplayRefusal = signedCommits && /pushSignedCommits: refusing unsigned push/.test(pushErrorMessage) && /merge commit/i.test(pushErrorMessage);
 
-        const runUrl = buildWorkflowRunUrl(context, context.repo);
-        const runId = context.runId;
+          if (isSignedMergeReplayRefusal) {
+            core.warning("Signed push rejected merge commit topology from bundle; rewriting branch and retrying signed push");
+            try {
+              await rewriteBundleBranchAsSingleCommit(baseBranch, exec);
+              await pushSignedCommits({
+                githubClient,
+                owner: repoParts.owner,
+                repo: repoParts.repo,
+                branch: branchName,
+                baseRef: `origin/${baseBranch}`,
+                cwd: process.cwd(),
+                signedCommits,
+                resolvedTemporaryIds,
+                currentRepo: itemRepo,
+              });
+              core.info("Changes pushed to branch after bundle rewrite retry");
 
-        const artifactFileName = bundleFilePath ? bundleFilePath.replace("/tmp/gh-aw/", "") : "aw-unknown.bundle";
-        const fallbackBody = `${body}
+              try {
+                const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+                newCommitCount = parseInt(countStr.trim(), 10);
+                core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
+              } catch {
+                core.info("Could not count new commits - extra empty commit will be skipped");
+              }
+              pushRecovered = true;
+            } catch (retryPushError) {
+              pushError = retryPushError;
+            }
+          }
+
+          if (!pushRecovered) {
+            core.error(`Git push failed: ${pushError instanceof Error ? pushError.message : String(pushError)}`);
+
+            if (!fallbackAsIssue) {
+              const error = `Failed to push changes: ${pushError instanceof Error ? pushError.message : String(pushError)}`;
+              return { success: false, error, error_type: "push_failed" };
+            }
+
+            core.warning("Git push operation failed - creating fallback issue instead of pull request");
+
+            const runUrl = buildWorkflowRunUrl(context, context.repo);
+            const runId = context.runId;
+
+            const artifactFileName = bundleFilePath ? bundleFilePath.replace("/tmp/gh-aw/", "") : "aw-unknown.bundle";
+            const fallbackBundleSourceRef = `refs/heads/${originalAgentBranch || branchName}`;
+            const fallbackBundleTempRef = createBundleTempRef(branchName);
+            const fallbackBody = `${issueSafeBody}
 
 ---
 
@@ -1318,9 +1454,14 @@ To create a pull request with the changes:
 # Download the artifact from the workflow run
 gh run download ${runId} -n agent -D /tmp/agent-${runId}
 
-# Fetch the bundle into a local branch
-git fetch /tmp/agent-${runId}/${artifactFileName} refs/heads/${bundleBranchRef}:refs/heads/${branchName}
+# Fetch the bundle into a temporary ref, then update the local branch
+git fetch /tmp/agent-${runId}/${artifactFileName} ${fallbackBundleSourceRef}:${fallbackBundleTempRef}
+git update-ref refs/heads/${branchName} ${fallbackBundleTempRef}
 git checkout ${branchName}
+# Ensure the working tree matches the updated branch
+git reset --hard
+# Remove the temporary bundle ref
+git update-ref -d ${fallbackBundleTempRef}
 
 # Push the branch to origin
 git push origin ${branchName}
@@ -1329,22 +1470,24 @@ git push origin ${branchName}
 gh pr create --title '${title}' --base ${baseBranch} --head ${branchName} --repo ${repoParts.owner}/${repoParts.repo}
 \`\`\``;
 
-        try {
-          const { data: issue } = await createFallbackIssue(githubClient, repoParts, title, fallbackBody, mergeFallbackIssueLabels(effectiveFallbackLabels), configAssignees);
+            try {
+              const { data: issue } = await createFallbackIssue(githubClient, repoParts, title, fallbackBody, mergeFallbackIssueLabels(effectiveFallbackLabels), configAssignees);
 
-          core.info(`Created fallback issue #${issue.number}: ${issue.html_url}`);
-          await assignCopilotToFallbackIssueIfEnabled(repoParts.owner, repoParts.repo, issue.number);
-          await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
+              core.info(`Created fallback issue #${issue.number}: ${issue.html_url}`);
+              await assignCopilotToFallbackIssueIfEnabled(repoParts.owner, repoParts.repo, issue.number);
+              await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
 
-          return {
-            success: true,
-            fallback_used: true,
-            issue_number: issue.number,
-            issue_url: issue.html_url,
-          };
-        } catch (issueError) {
-          const error = `Failed to push changes and failed to create fallback issue. Push error: ${pushError instanceof Error ? pushError.message : String(pushError)}. Issue error: ${issueError instanceof Error ? issueError.message : String(issueError)}`;
-          return { success: false, error };
+              return {
+                success: true,
+                fallback_used: true,
+                issue_number: issue.number,
+                issue_url: issue.html_url,
+              };
+            } catch (issueError) {
+              const error = `Failed to push changes and failed to create fallback issue. Push error: ${pushError instanceof Error ? pushError.message : String(pushError)}. Issue error: ${issueError instanceof Error ? issueError.message : String(issueError)}`;
+              return { success: false, error };
+            }
+          }
         }
       }
     } else {
@@ -1395,78 +1538,104 @@ gh pr create --title '${title}' --base ${baseBranch} --head ${branchName} --repo
         } catch (patchError) {
           core.error(`Failed to apply patch with --3way: ${patchError instanceof Error ? patchError.message : String(patchError)}`);
 
-          // Investigate why the patch failed by logging git status and the failed patch
-          try {
-            core.info("Investigating patch failure...");
-
-            // Log git status to see the current state
-            const statusResult = await exec.getExecOutput("git", ["status"]);
-            core.info("Git status output:");
-            core.info(statusResult.stdout);
-
-            // Log the failed patch diff
-            const patchResult = await exec.getExecOutput("git", ["am", "--show-current-patch=diff"]);
-            core.info("Failed patch content:");
-            core.info(patchResult.stdout);
-          } catch (investigateError) {
-            core.warning(`Failed to investigate patch failure: ${investigateError instanceof Error ? investigateError.message : String(investigateError)}`);
-          }
-
-          // Abort the failed git am before attempting any fallback
-          try {
-            await exec.exec("git am --abort");
-            core.info("Aborted failed git am");
-          } catch (abortError) {
-            core.warning(`Failed to abort git am: ${abortError instanceof Error ? abortError.message : String(abortError)}`);
-          }
-
-          // Fallback (Option 1): create the PR branch at the original base commit so the PR
-          // can still be created. GitHub will show the merge conflicts, allowing manual resolution.
-          // This handles the case where the target branch received intervening commits after
-          // the patch was generated, making --3way unable to resolve the conflicts automatically.
-          core.info("Attempting fallback: create PR branch at original base commit...");
-          try {
-            // Use the base commit recorded at patch generation time.
-            // The From <sha> header in format-patch output contains the agent's new commit SHA
-            // which does not exist in this checkout, so we cannot derive the base from it.
-            const originalBaseCommit = pullRequestItem.base_commit;
-            if (!originalBaseCommit) {
-              core.warning("No base_commit recorded in safe output entry - fallback not possible");
-            } else {
-              core.info(`Original base commit from patch generation: ${originalBaseCommit}`);
-
-              // In shallow clones (fetch-depth: 1) the base commit may not be locally available.
-              // Attempt to fetch it explicitly before checking whether it exists.
-              try {
-                await exec.exec("git", ["fetch", "origin", originalBaseCommit, "--depth=1"]);
-              } catch (fetchError) {
-                // Non-fatal: the commit may already be available, or the server may not support
-                // fetching individual SHAs (e.g. some GHE configurations). Log for troubleshooting.
-                core.info(`Note: could not fetch base commit ${originalBaseCommit} explicitly (${fetchError instanceof Error ? fetchError.message : String(fetchError)}); will verify local availability next`);
-              }
-
-              // Verify the base commit is available in this repo (may not exist cross-repo)
-              await exec.exec("git", ["cat-file", "-e", originalBaseCommit]);
-              core.info("Original base commit exists locally - proceeding with fallback");
-
-              // Re-create the PR branch at the original base commit
-              await exec.exec(`git checkout ${baseBranch}`);
-              try {
-                await exec.exec(`git branch -D ${branchName}`);
-              } catch {
-                // Branch may not exist yet, ignore
-              }
-              await exec.exec(`git checkout -b ${branchName} ${originalBaseCommit}`);
-              core.info(`Created branch ${branchName} at original base commit ${originalBaseCommit}`);
-
-              // Apply the patch without --3way; we are on the correct base so it should apply cleanly
-              await exec.exec(`git am ${patchFilePath}`);
-              core.info("Patch applied successfully at original base commit");
-              core.warning(`PR branch ${branchName} is based on an earlier commit than the current ${baseBranch} HEAD. The pull request will show merge conflicts that require manual resolution.`);
-              patchApplied = true;
+          const recoveredFromAddAddConflict = await tryRecoverGitAmAddAddConflict(exec);
+          if (recoveredFromAddAddConflict.recovered) {
+            patchApplied = true;
+          } else {
+            if (recoveredFromAddAddConflict.errorMessage) {
+              core.warning(`Automatic add/add conflict recovery attempt failed: ${recoveredFromAddAddConflict.errorMessage}`);
             }
-          } catch (fallbackError) {
-            core.warning(`Fallback to original base commit failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`);
+            // Investigate why the patch failed by logging git status and the failed patch
+            try {
+              core.info("Investigating patch failure...");
+
+              // Log git status to see the current state
+              const statusResult = await exec.getExecOutput("git", ["status"]);
+              core.info("Git status output:");
+              core.info(statusResult.stdout);
+
+              // Log the failed patch diff
+              const patchResult = await exec.getExecOutput("git", ["am", "--show-current-patch=diff"]);
+              core.info("Failed patch content:");
+              core.info(patchResult.stdout);
+            } catch (investigateError) {
+              core.warning(`Failed to investigate patch failure: ${investigateError instanceof Error ? investigateError.message : String(investigateError)}`);
+            }
+
+            // Abort the failed git am before attempting any fallback
+            try {
+              await exec.exec("git am --abort");
+              core.info("Aborted failed git am");
+            } catch (abortError) {
+              core.warning(`Failed to abort git am: ${abortError instanceof Error ? abortError.message : String(abortError)}`);
+            }
+
+            // Fallback (Option 1): create the PR branch at the original base commit so the PR
+            // can still be created. GitHub will show the merge conflicts, allowing manual resolution.
+            // This handles the case where the target branch received intervening commits after
+            // the patch was generated, making --3way unable to resolve the conflicts automatically.
+            core.info("Attempting fallback: create PR branch at original base commit...");
+            try {
+              // Use the base commit recorded at patch generation time.
+              // The From <sha> header in format-patch output contains the agent's new commit SHA
+              // which does not exist in this checkout, so we cannot derive the base from it.
+              const originalBaseCommit = pullRequestItem.base_commit;
+              if (!originalBaseCommit) {
+                core.warning("No base_commit recorded in safe output entry - fallback not possible");
+              } else {
+                core.info(`Original base commit from patch generation: ${originalBaseCommit}`);
+
+                // In shallow clones (fetch-depth: 1) the base commit may not be locally available.
+                // Attempt to fetch it explicitly before checking whether it exists.
+                try {
+                  await exec.exec("git", ["fetch", "origin", originalBaseCommit, "--depth=1"]);
+                } catch (fetchError) {
+                  // Non-fatal: the commit may already be available, or the server may not support
+                  // fetching individual SHAs (e.g. some GHE configurations). Log for troubleshooting.
+                  core.info(`Note: could not fetch base commit ${originalBaseCommit} explicitly (${fetchError instanceof Error ? fetchError.message : String(fetchError)}); will verify local availability next`);
+                }
+
+                // Verify the base commit is available in this repo (may not exist cross-repo)
+                await exec.exec("git", ["cat-file", "-e", originalBaseCommit]);
+                core.info("Original base commit exists locally - proceeding with fallback");
+
+                // Re-create the PR branch at the original base commit
+                await exec.exec(`git checkout ${baseBranch}`);
+                try {
+                  await exec.exec(`git branch -D ${branchName}`);
+                } catch {
+                  // Branch may not exist yet, ignore
+                }
+                await exec.exec(`git checkout -b ${branchName} ${originalBaseCommit}`);
+                core.info(`Created branch ${branchName} at original base commit ${originalBaseCommit}`);
+
+                // Try --3way first to maximize repair opportunities even on fallback branches.
+                // If that still fails with add/add conflicts, recover and continue git am.
+                try {
+                  await exec.exec("git", ["am", "--3way", patchFilePath]);
+                } catch (fallbackPatchError) {
+                  core.warning(`Fallback git am --3way failed: ${getErrorMessage(fallbackPatchError)}`);
+                  const recoveredFallback = await tryRecoverGitAmAddAddConflict(exec);
+                  if (!recoveredFallback.recovered) {
+                    if (recoveredFallback.errorMessage) {
+                      core.warning(`Automatic add/add conflict recovery attempt failed during fallback: ${recoveredFallback.errorMessage}`);
+                    }
+                    try {
+                      await exec.exec("git am --abort");
+                    } catch (abortFallbackError) {
+                      core.warning(`Failed to abort fallback git am: ${getErrorMessage(abortFallbackError)}`);
+                    }
+                    throw fallbackPatchError;
+                  }
+                }
+
+                core.info("Patch applied successfully at original base commit");
+                core.warning(`PR branch ${branchName} is based on an earlier commit than the current ${baseBranch} HEAD. The pull request will show merge conflicts that require manual resolution.`);
+                patchApplied = true;
+              }
+            } catch (fallbackError) {
+              core.warning(`Fallback to original base commit failed: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`);
+            }
           }
 
           if (!patchApplied) {
@@ -1475,64 +1644,71 @@ gh pr create --title '${title}' --base ${baseBranch} --head ${branchName} --repo
         }
 
         // Push the applied commits to the branch (with fallback to issue creation on failure)
-        try {
-          branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, { recreateRef, githubClient, owner: repoParts.owner, repo: repoParts.repo });
-
-          await pushSignedCommits({
-            githubClient,
-            owner: repoParts.owner,
-            repo: repoParts.repo,
-            branch: branchName,
-            baseRef: `origin/${baseBranch}`,
-            cwd: process.cwd(),
-          });
-          core.info("Changes pushed to branch");
-
-          // Count new commits on PR branch relative to base, used to restrict
-          // the extra empty CI-trigger commit to exactly 1 new commit.
+        if (manifestProtectionFallback) {
+          core.info("Skipping branch push because protected-files fallback-to-issue was triggered");
+          manifestProtectionPushFailedError = new Error("Push skipped because protected-files fallback-to-issue was triggered");
+        } else {
           try {
-            const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
-            newCommitCount = parseInt(countStr.trim(), 10);
-            core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
-          } catch {
-            // Non-fatal - newCommitCount stays 0, extra empty commit will be skipped
-            core.info("Could not count new commits - extra empty commit will be skipped");
-          }
-        } catch (pushError) {
-          // Push failed - create fallback issue instead of PR (if fallback is enabled)
-          core.error(`Git push failed: ${pushError instanceof Error ? pushError.message : String(pushError)}`);
+            branchName = await handleRemoteBranchCollision(branchName, preserveBranchName, { recreateRef, githubClient, owner: repoParts.owner, repo: repoParts.repo });
 
-          if (manifestProtectionFallback) {
-            // Push failed specifically for a protected-file modification. Don't create
-            // a generic push-failed issue — fall through to the manifestProtectionFallback
-            // block below, which will create the proper protected-file review issue with
-            // patch artifact download instructions (since the branch was not pushed).
-            core.warning("Git push failed for protected-file modification - deferring to protected-file review issue");
-            manifestProtectionPushFailedError = pushError;
-          } else if (!fallbackAsIssue) {
-            // Fallback is disabled - return error without creating issue
-            core.error("fallback-as-issue is disabled - not creating fallback issue");
-            const error = `Failed to push changes: ${pushError instanceof Error ? pushError.message : String(pushError)}`;
-            return {
-              success: false,
-              error,
-              error_type: "push_failed",
-            };
-          } else {
-            core.warning("Git push operation failed - creating fallback issue instead of pull request");
+            await pushSignedCommits({
+              githubClient,
+              owner: repoParts.owner,
+              repo: repoParts.repo,
+              branch: branchName,
+              baseRef: `origin/${baseBranch}`,
+              cwd: process.cwd(),
+              signedCommits,
+              resolvedTemporaryIds,
+              currentRepo: itemRepo,
+            });
+            core.info("Changes pushed to branch");
 
-            const runUrl = buildWorkflowRunUrl(context, context.repo);
-            const runId = context.runId;
-
-            // Read patch content for preview
-            let patchPreview = "";
-            if (patchFilePath && fs.existsSync(patchFilePath)) {
-              const patchContent = fs.readFileSync(patchFilePath, "utf8");
-              patchPreview = generatePatchPreview(patchContent);
+            // Count new commits on PR branch relative to base, used to restrict
+            // the extra empty CI-trigger commit to exactly 1 new commit.
+            try {
+              const { stdout: countStr } = await exec.getExecOutput("git", ["rev-list", "--count", `origin/${baseBranch}..HEAD`]);
+              newCommitCount = parseInt(countStr.trim(), 10);
+              core.info(`${newCommitCount} new commit(s) on branch relative to origin/${baseBranch}`);
+            } catch {
+              // Non-fatal - newCommitCount stays 0, extra empty commit will be skipped
+              core.info("Could not count new commits - extra empty commit will be skipped");
             }
+          } catch (pushError) {
+            // Push failed - create fallback issue instead of PR (if fallback is enabled)
+            core.error(`Git push failed: ${pushError instanceof Error ? pushError.message : String(pushError)}`);
 
-            const patchFileName = patchFilePath ? patchFilePath.replace("/tmp/gh-aw/", "") : "aw-unknown.patch";
-            const fallbackBody = `${body}
+            if (manifestProtectionFallback) {
+              // Push failed specifically for a protected-file modification. Don't create
+              // a generic push-failed issue — fall through to the manifestProtectionFallback
+              // block below, which will create the proper protected-file review issue with
+              // patch artifact download instructions (since the branch was not pushed).
+              core.warning("Git push failed for protected-file modification - deferring to protected-file review issue");
+              manifestProtectionPushFailedError = pushError;
+            } else if (!fallbackAsIssue) {
+              // Fallback is disabled - return error without creating issue
+              core.error("fallback-as-issue is disabled - not creating fallback issue");
+              const error = `Failed to push changes: ${pushError instanceof Error ? pushError.message : String(pushError)}`;
+              return {
+                success: false,
+                error,
+                error_type: "push_failed",
+              };
+            } else {
+              core.warning("Git push operation failed - creating fallback issue instead of pull request");
+
+              const runUrl = buildWorkflowRunUrl(context, context.repo);
+              const runId = context.runId;
+
+              // Read patch content for preview
+              let patchPreview = "";
+              if (patchFilePath && fs.existsSync(patchFilePath)) {
+                const patchContent = fs.readFileSync(patchFilePath, "utf8");
+                patchPreview = generatePatchPreview(patchContent);
+              }
+
+              const patchFileName = patchFilePath ? patchFilePath.replace("/tmp/gh-aw/", "") : "aw-unknown.patch";
+              const fallbackBody = `${issueSafeBody}
 
 ---
 
@@ -1563,22 +1739,22 @@ gh pr create --title '${title}' --base ${baseBranch} --head ${branchName} --repo
 \`\`\`
 ${patchPreview}`;
 
-            try {
-              const { data: issue } = await createFallbackIssue(githubClient, repoParts, title, fallbackBody, mergeFallbackIssueLabels(effectiveFallbackLabels), configAssignees);
+              try {
+                const { data: issue } = await createFallbackIssue(githubClient, repoParts, title, fallbackBody, mergeFallbackIssueLabels(effectiveFallbackLabels), configAssignees);
 
-              core.info(`Created fallback issue #${issue.number}: ${issue.html_url}`);
-              await assignCopilotToFallbackIssueIfEnabled(repoParts.owner, repoParts.repo, issue.number);
+                core.info(`Created fallback issue #${issue.number}: ${issue.html_url}`);
+                await assignCopilotToFallbackIssueIfEnabled(repoParts.owner, repoParts.repo, issue.number);
 
-              // Update the activation comment with issue link (if a comment was created)
-              //
-              // NOTE: we pass 'github' (global octokit) instead of githubClient (repo-scoped octokit) because the issue is created
-              // in the same repo as the activation, so the global client has the correct context for updating the comment.
-              await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
+                // Update the activation comment with issue link (if a comment was created)
+                //
+                // NOTE: we pass 'github' (global octokit) instead of githubClient (repo-scoped octokit) because the issue is created
+                // in the same repo as the activation, so the global client has the correct context for updating the comment.
+                await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
 
-              // Write summary to GitHub Actions summary
-              await core.summary
-                .addRaw(
-                  `
+                // Write summary to GitHub Actions summary
+                await core.summary
+                  .addRaw(
+                    `
 
 ## Push Failure Fallback
 - **Push Error:** ${pushError instanceof Error ? pushError.message : String(pushError)}
@@ -1586,27 +1762,28 @@ ${patchPreview}`;
 - **Patch Artifact:** Available in workflow run artifacts
 - **Note:** Push failed, created issue as fallback
 `
-                )
-                .write();
+                  )
+                  .write();
 
-              return {
-                success: true,
-                fallback_used: true,
-                push_failed: true,
-                issue_number: issue.number,
-                issue_url: issue.html_url,
-                branch_name: branchName,
-                repo: itemRepo,
-              };
-            } catch (issueError) {
-              const error = `Failed to push and failed to create fallback issue. Push error: ${pushError instanceof Error ? pushError.message : String(pushError)}. Issue error: ${issueError instanceof Error ? issueError.message : String(issueError)}`;
-              core.error(error);
-              return {
-                success: false,
-                error,
-              };
-            }
-          } // end else (generic push-failed fallback)
+                return {
+                  success: true,
+                  fallback_used: true,
+                  push_failed: true,
+                  issue_number: issue.number,
+                  issue_url: issue.html_url,
+                  branch_name: branchName,
+                  repo: itemRepo,
+                };
+              } catch (issueError) {
+                const error = `Failed to push and failed to create fallback issue. Push error: ${pushError instanceof Error ? pushError.message : String(pushError)}. Issue error: ${issueError instanceof Error ? issueError.message : String(issueError)}`;
+                core.error(error);
+                return {
+                  success: false,
+                  error,
+                };
+              }
+            } // end else (generic push-failed fallback)
+          }
         }
       } else {
         core.info("Skipping patch application (empty patch)");
@@ -1629,6 +1806,9 @@ ${patchPreview}`;
               branch: branchName,
               baseRef: `origin/${baseBranch}`,
               cwd: process.cwd(),
+              signedCommits,
+              resolvedTemporaryIds,
+              currentRepo: itemRepo,
             });
             core.info("Empty branch pushed successfully");
 
@@ -1694,7 +1874,7 @@ ${patchPreview}`;
         const patchFileName = patchFilePath ? patchFilePath.replace("/tmp/gh-aw/", "") : "aw-unknown.patch";
         const pushFailedTemplatePath = getPromptPath("manifest_protection_push_failed_fallback.md");
         fallbackBody = renderTemplateFromFile(pushFailedTemplatePath, {
-          main_body: mainBodyContent,
+          main_body: issueSafeMainBodyContent,
           footer: footerContent,
           files: fileList,
           run_id: String(runId),
@@ -1706,22 +1886,36 @@ ${patchPreview}`;
         });
       } else {
         // Normal case — push succeeded, provide compare URL.
-        const encodedBase = encodePathSegments(baseBranch);
-        const encodedHead = encodePathSegments(branchName);
-        const createPrUrl = `${githubServer}/${repoParts.owner}/${repoParts.repo}/compare/${encodedBase}...${encodedHead}?expand=1&title=${encodeURIComponent(title)}`;
-        const templatePath = getPromptPath("manifest_protection_create_pr_fallback.md");
-        fallbackBody = renderTemplateFromFile(templatePath, {
-          main_body: mainBodyContent,
-          footer: footerContent,
-          files: fileList,
-          create_pr_url: createPrUrl,
-        });
+        const createPrUrl = buildManifestProtectionCreatePrUrl(githubServer, repoParts, baseBranch, branchName, title);
+        fallbackBody = renderManifestProtectionFallbackBody(issueSafeMainBodyContent, footerContent, fileList, createPrUrl);
       }
 
       try {
         const { data: issue } = await createFallbackIssue(githubClient, repoParts, title, fallbackBody, mergeFallbackIssueLabels(effectiveFallbackLabels), configAssignees);
 
         core.info(`Created protected-file-protection review issue #${issue.number}: ${issue.html_url}`);
+
+        if (!manifestProtectionPushFailedError) {
+          try {
+            const createPrUrl = buildManifestProtectionCreatePrUrl(githubServer, repoParts, baseBranch, branchName, title, issue.number);
+            const fallbackBodyWithCloseKeyword = renderManifestProtectionFallbackBody(issueSafeMainBodyContent, footerContent, fileList, createPrUrl);
+
+            await withRetry(
+              () =>
+                githubClient.rest.issues.update({
+                  owner: repoParts.owner,
+                  repo: repoParts.repo,
+                  issue_number: issue.number,
+                  body: fallbackBodyWithCloseKeyword,
+                }),
+              RATE_LIMIT_RETRY_CONFIG,
+              `update protected-file-protection fallback issue #${issue.number} with auto-close link`
+            );
+          } catch (updateIssueBodyError) {
+            core.warning(`Failed to update protected-file-protection fallback issue #${issue.number} with auto-close link: ${updateIssueBodyError instanceof Error ? updateIssueBodyError.message : String(updateIssueBodyError)}`);
+          }
+        }
+
         await assignCopilotToFallbackIssueIfEnabled(repoParts.owner, repoParts.repo, issue.number);
 
         await updateActivationComment(github, context, core, issue.html_url, issue.number, "issue");
@@ -1743,15 +1937,20 @@ ${patchPreview}`;
 
     // Try to create the pull request, with fallback to issue creation
     try {
-      const { data: pullRequest } = await githubClient.rest.pulls.create({
-        owner: repoParts.owner,
-        repo: repoParts.repo,
-        title: title,
-        body: body,
-        head: branchName,
-        base: baseBranch,
-        draft: draft,
-      });
+      const { data: pullRequest } = await withRetry(
+        () =>
+          githubClient.rest.pulls.create({
+            owner: repoParts.owner,
+            repo: repoParts.repo,
+            title: title,
+            body: body,
+            head: branchName,
+            base: baseBranch,
+            draft: draft,
+          }),
+        RATE_LIMIT_RETRY_CONFIG,
+        `create pull request in ${repoParts.owner}/${repoParts.repo}`
+      );
 
       core.info(`Created pull request #${pullRequest.number}: ${pullRequest.html_url}`);
 
@@ -1827,6 +2026,60 @@ ${patchPreview}`;
         }
       }
 
+      const requestChangesSections = [];
+      if (manifestProtectionRequestReview && manifestProtectionRequestReview.length > 0) {
+        const protectedFilesReviewTemplatePath = getPromptPath("manifest_protection_request_changes_review.md");
+        requestChangesSections.push(
+          renderTemplateFromFile(protectedFilesReviewTemplatePath, {
+            files: renderFilesList(manifestProtectionRequestReview),
+          })
+        );
+      }
+      if (detectionCaution) {
+        const detectionReason = process.env.GH_AW_DETECTION_REASON || "unknown";
+        const detectionWarningReviewTemplatePath = getPromptPath("threat_warning_request_changes_review.md");
+        requestChangesSections.push(
+          renderTemplateFromFile(detectionWarningReviewTemplatePath, {
+            detectionReason,
+            runUrl,
+          })
+        );
+      }
+      if (requestChangesSections.length > 0) {
+        const requestChangesBody = requestChangesSections.join("\n\n---\n\n");
+        /** @type {{ owner: string, repo: string, pull_number: number, event: "REQUEST_CHANGES" | "COMMENT", body: string, commit_id?: string }} */
+        const requestChangesParams = {
+          owner: repoParts.owner,
+          repo: repoParts.repo,
+          pull_number: pullRequest.number,
+          event: "REQUEST_CHANGES",
+          body: requestChangesBody,
+        };
+        if (pullRequest.head && pullRequest.head.sha) {
+          requestChangesParams.commit_id = pullRequest.head.sha;
+        }
+        core.info(`Creating REQUEST_CHANGES review for PR #${pullRequest.number} due to protected files`);
+        try {
+          await withRetry(() => githubClient.rest.pulls.createReview(requestChangesParams), RATE_LIMIT_RETRY_CONFIG, `create REQUEST_CHANGES review for PR #${pullRequest.number}`);
+          core.info(`Created REQUEST_CHANGES review for PR #${pullRequest.number}`);
+        } catch (requestChangesError) {
+          const requestChangesErrorMessage = getErrorMessage(requestChangesError);
+          const ownPrMessages = ["Can not request changes on your own pull request"];
+          if (ownPrMessages.some(msg => requestChangesErrorMessage.includes(msg))) {
+            core.warning(`Cannot submit REQUEST_CHANGES on own PR #${pullRequest.number}. Retrying with COMMENT.`);
+            try {
+              const commentReviewParams = { ...requestChangesParams, event: "COMMENT" };
+              await withRetry(() => githubClient.rest.pulls.createReview(commentReviewParams), RATE_LIMIT_RETRY_CONFIG, `create COMMENT review fallback for PR #${pullRequest.number}`);
+              core.info(`Created COMMENT review fallback for PR #${pullRequest.number}`);
+            } catch (commentReviewError) {
+              core.warning(`Failed to create COMMENT review fallback for PR #${pullRequest.number}: ${commentReviewError instanceof Error ? commentReviewError.message : String(commentReviewError)}`);
+            }
+          } else {
+            core.warning(`Failed to create REQUEST_CHANGES review for PR #${pullRequest.number}: ${requestChangesErrorMessage}`);
+          }
+        }
+      }
+
       // Enable auto-merge if configured
       if (autoMerge) {
         try {
@@ -1884,10 +2137,11 @@ ${patchPreview}`;
       // Return success with PR details
       return {
         success: true,
-        pull_request_number: pullRequest.number,
-        pull_request_url: pullRequest.html_url,
+        number: pullRequest.number,
+        url: pullRequest.html_url,
+        managedBody: body,
         branch_name: branchName,
-        temporary_id: temporaryId,
+        temporaryId: temporaryId,
         repo: itemRepo,
       };
     } catch (prError) {
@@ -1914,7 +2168,7 @@ ${patchPreview}`;
 
         const fallbackTemplatePath = getPromptPath("pr_permission_denied_fallback.md");
         const fallbackBody = renderTemplateFromFile(fallbackTemplatePath, {
-          body,
+          body: issueSafeBody,
           branch_name: branchName,
           create_pr_url: createPrUrl,
           faq_url: FAQ_CREATE_PR_PERMISSIONS_URL,
@@ -1971,7 +2225,7 @@ ${patchPreview}`;
         patchPreview = generatePatchPreview(patchContent);
       }
 
-      const fallbackBody = `${body}
+      const fallbackBody = `${issueSafeBody}
 
 ---
 
@@ -2019,4 +2273,4 @@ ${patchPreview}`;
   }; // End of handleCreatePullRequest
 } // End of main
 
-module.exports = { main, enforcePullRequestLimits, countUniquePatchFiles, parseDiffGitHeader };
+module.exports = { main, enforcePullRequestLimits, countUniquePatchFiles, parseDiffGitHeader, applyBundleToBranch };

@@ -1,4 +1,5 @@
 ---
+emoji: "⚡"
 name: Daily Safe Output Tool Optimizer
 description: Analyzes gateway logs for errored safe output tool calls and creates issues to improve tool descriptions
 on:
@@ -20,6 +21,8 @@ safe-outputs:
     max: 1
 
 timeout-minutes: 30
+max-runs: 200
+max-effective-tokens: 40000000
 strict: true
 
 imports:
@@ -33,7 +36,7 @@ imports:
     with:
       title-prefix: "[safe-output-optimizer] "
       expires: 3d
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
 

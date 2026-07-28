@@ -1,4 +1,5 @@
 ---
+emoji: "🔒"
 description: Collects and reports on firewall log events to monitor network security and access patterns
 on:
   schedule:
@@ -16,8 +17,6 @@ permissions:
 
 tracker-id: daily-firewall-report
 timeout-minutes: 45
-features:
-  inline-agents: true
 
 safe-outputs:
   upload-asset:
@@ -38,7 +37,7 @@ imports:
       title-prefix: "[daily-firewall-report] "
 
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}

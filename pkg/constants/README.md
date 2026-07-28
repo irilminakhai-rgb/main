@@ -134,7 +134,7 @@ constants.EnvVarGitHubTrustedUsers   // "GH_AW_GITHUB_TRUSTED_USERS"   (tools.gi
 
 ```go
 constants.CopilotBYOKDummyAPIKey // "dummy-byok-key-for-offline-mode" — placeholder key used for AWF runtime BYOK detection
-constants.CopilotBYOKDefaultModel // "claude-sonnet-4.6" — explicit fallback model when GH_AW_MODEL_*_COPILOT is unset
+constants.CopilotBYOKDefaultModel // "claude-sonnet-4.6" — explicit fallback used when GH_AW_MODEL_*_COPILOT is unset
 ```
 
 ### Copilot Stem Commands
@@ -292,6 +292,8 @@ These constants guard feature flag emission: the compiler MUST NOT emit certain 
 constants.AWFExcludeEnvMinVersion       // "v0.25.3"  — minimum AWF for --exclude-env
 constants.AWFCliProxyMinVersion         // "v0.25.17" — minimum AWF for CLI proxy flags
 constants.AWFAllowHostPortsMinVersion   // "v0.25.24" — minimum AWF for --allow-host-ports
+constants.AWFDockerHostPathPrefixMinVersion // "v0.25.43" — minimum AWF for --docker-host-path-prefix
+constants.AWFTokenSteeringMinVersion    // "v0.25.44" — minimum AWF for token steering support
 constants.CopilotNoAskUserMinVersion    // "1.0.19"   — minimum Copilot CLI for --no-ask-user
 constants.MCPGIntegrityReactionsMinVersion // "v0.2.18" — minimum MCPG for integrity-reactions policy
 ```
@@ -389,6 +391,7 @@ constants.AWFProxyLogsDir            // "/tmp/gh-aw/sandbox/firewall/logs"
 constants.AWFAuditDir                // "/tmp/gh-aw/sandbox/firewall/audit"
 constants.AWFDefaultLogLevel         // "info"
 constants.DefaultGitHubLockdown      // false — GitHub MCP server lockdown default
+constants.AWFAPIProxyContainerIP     // "172.30.0.30" — fixed api-proxy sidecar address inside the AWF sandbox network
 ```
 
 ## Validation Field Lists

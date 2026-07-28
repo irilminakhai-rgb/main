@@ -48,8 +48,9 @@ func NewPiEngine() *PiEngine {
 	}
 }
 
-// GetModelEnvVarName returns the native environment variable name that the Pi CLI uses
-// for model selection. Setting PI_MODEL is equivalent to passing --model to the CLI.
+// GetModelEnvVarName returns the legacy Pi model env-var name exposed by gh-aw.
+// gh-aw passes the model to the Pi CLI via --model and separately exports the
+// original workflow model for extensions.
 func (e *PiEngine) GetModelEnvVarName() string {
 	return constants.PiCLIModelEnvVar
 }
@@ -185,12 +186,14 @@ func (e *PiEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHubActi
 		version = workflowData.EngineConfig.Version
 	}
 
-	npmSteps := BuildStandardNpmEngineInstallSteps(
-		"@mariozechner/pi-coding-agent",
+	npmSteps := GenerateNpmInstallSteps(
+		"@earendil-works/pi-coding-agent",
 		version,
 		"Install Pi CLI",
 		"pi",
-		workflowData,
+		true,  // Include Node.js setup
+		false, // Engine CLI installs must never run install scripts
+		false, // Pi installs should not apply the default npm release-age cooldown
 	)
 
 	steps := BuildNpmEngineInstallStepsWithAWF(npmSteps, workflowData)
@@ -275,7 +278,7 @@ func (e *PiEngine) GetExecutionSteps(workflowData *WorkflowData, logFile string)
 		piArgs = append(piArgs, workflowData.EngineConfig.Args...)
 	}
 
-	// Pi v0.72+ does not support a PI_MODEL env var; the model must be passed as
+	// Pi v0.72+ does not support a PI_MODEL env var for CLI model selection; the model must be passed as
 	// the --model CLI flag.  When the firewall is enabled we route LLM traffic
 	// through the AWF gateway sidecar by generating a temporary models.json that
 	// registers a custom "aw-gateway" provider pointing at the gateway port.  When
@@ -363,9 +366,10 @@ func (e *PiEngine) GetExecutionSteps(workflowData *WorkflowData, logFile string)
 		})
 	} else {
 		command = fmt.Sprintf(`set -o pipefail
+printf '%%s' "$(date +%%s%%3N)" > %s
 touch %s
 (umask 177 && touch %s)
-%s 2>&1 | tee -a %s`, AgentStepSummaryPath, logFile, piCommand, logFile)
+%s 2>&1 | tee -a %s`, AgentCLIStartMsPath, AgentStepSummaryPath, logFile, piCommand, logFile)
 	}
 
 	// Build the environment map.  Provider-specific credentials are injected via
@@ -378,6 +382,10 @@ touch %s
 		"GITHUB_AW":           "true",
 		"GITHUB_WORKSPACE":    "${{ github.workspace }}",
 		"GITHUB_STEP_SUMMARY": AgentStepSummaryPath,
+	}
+	injectWorkflowCallNetworkAllowedEnv(env, workflowData)
+	if modelConfigured {
+		env["GH_AW_PI_MODEL"] = workflowData.EngineConfig.Model
 	}
 
 	// Inject provider-specific credentials from the backend profile.
@@ -410,9 +418,11 @@ touch %s
 	}
 
 	// When the AWF firewall is enabled, set git identity environment variables
-	// for commit authorship.
+	// for commit authorship and signal to the Pi extension that the AWF api-proxy
+	// sidecar is running so the /reflect preflight is not skipped.
 	if firewallEnabled {
 		maps.Copy(env, getGitIdentityEnvVars())
+		env["AWF_REFLECT_ENABLED"] = "1"
 	}
 
 	// Apply safe-outputs env

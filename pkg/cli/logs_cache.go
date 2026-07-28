@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/constants"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
@@ -172,7 +174,7 @@ func saveRunSummary(outputDir string, summary *RunSummary, verbose bool) error {
 	}
 
 	// Write to file
-	if err := os.WriteFile(summaryPath, data, 0644); err != nil {
+	if err := os.WriteFile(summaryPath, data, constants.FilePermPublic); err != nil {
 		logsCacheLog.Printf("Failed to write run summary to disk: %v", err)
 		return fmt.Errorf("failed to write run summary: %w", err)
 	}

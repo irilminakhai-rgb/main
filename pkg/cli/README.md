@@ -49,7 +49,14 @@ All diagnostic output MUST go to `stderr` using `console` formatting helpers. St
 | `gh aw secrets` | `NewSecretsCommand` | Manage workflow secrets |
 | `gh aw secrets set` | (secret_set_command.go) | Create or update a repository secret |
 | `gh aw secrets bootstrap` | (secret_set_command.go) | Validate and configure all required secrets for workflows |
+| `gh aw lint` | `NewLintCommand` | Lint existing `.lock.yml` workflows with actionlint |
+| `gh aw experiments` | `NewExperimentsCommand` | Explore ongoing A/B experiments in the repository (hidden) |
+| `gh aw experiments list` | `NewExperimentsListSubcommand` | List all experiment workflow branches |
+| `gh aw experiments analyze` | `NewExperimentsAnalyzeSubcommand` | Analyze a specific experiment workflow in detail |
+| `gh aw forecast` | `NewForecastCommand` | Forecast token usage and costs for agentic workflows (experimental) |
 | `gh aw trial` | `NewTrialCommand` | Run trial workflow executions |
+| `gh aw deploy` | `NewDeployCommand` | Deploy agentic workflows to a target repository using a pull request |
+| `gh aw outcomes` | `NewOutcomesCommand` | Check what happened to a workflow run's safe outputs |
 | _No `gh aw deps` command_ | `deps_*.go` (internal utilities) | Dependency reporting/advisory helpers used by other commands |
 | `gh aw version` | `versionCmd` (main.go) | Show version information |
 | `gh aw completion` | `NewCompletionCommand` | Generate shell completion scripts |
@@ -85,11 +92,14 @@ All diagnostic output MUST go to `stderr` using `console` formatting helpers. St
 | `RepeatOptions` | `retry.go` | Options for `ExecuteWithRepeat` polling loop |
 | `PollOptions` | `signal_aware_poll.go` | Options for `PollWithSignalHandling` |
 | `FixConfig` | `fix_command.go` | Configuration for `RunFix` codemods |
+| `ForecastConfig` | `forecast_command.go` | Configuration for `NewForecastCommand` (experimental token usage forecasting) |
 | `TrialOptions` | `trial_types.go` | Options for `RunWorkflowTrials` |
 | `WorkflowTrialResult` | `trial_types.go` | Result of a trial run |
 | `UpgradeConfig` | `upgrade_command.go` | Configuration for `NewUpgradeCommand` |
 | `ChecksConfig` | `checks_command.go` | Configuration for `RunChecks` |
 | `ChecksResult` | `checks_command.go` | Result of `FetchChecksResult` |
+| `OutcomesConfig` | `outcomes_command.go` | Configuration for `RunOutcomes` safe-output outcome evaluation |
+| `OutcomesData` | `outcomes_command.go` | Evaluated outcome data returned by `RunOutcomes` |
 
 ### Key Functions
 
@@ -416,8 +426,14 @@ err := cli.RunWorkflowOnGitHub(ctx, "my-workflow", cli.RunOptions{
 ### Auditing a run
 
 ```go
-err := cli.AuditWorkflowRun(ctx, runID, "owner", "repo", "github.com",
-    "/tmp/output", true, true, false, 0, 0, nil)
+err := cli.AuditWorkflowRun(ctx, runID, cli.AuditOptions{
+    Owner:     "owner",
+    Repo:      "repo",
+    Hostname:  "github.com",
+    OutputDir: "/tmp/output",
+    Verbose:   true,
+    Parse:     true,
+})
 ```
 
 ### Checking workflow health
@@ -441,24 +457,28 @@ err := cli.RunHealth(cli.HealthConfig{
 ## Dependencies
 
 **Internal**:
-- `pkg/workflow` — workflow compilation and data types
-- `pkg/parser` — markdown frontmatter parsing
-- `pkg/console` — terminal output formatting
-- `pkg/logger` — structured debug logging
-- `pkg/constants` — engine names, job names, feature flags
-- `pkg/agentdrain` — Drain log anomaly detection for audit analysis
-- `pkg/envutil` — environment variable reading with bounds validation
-- `pkg/semverutil` — semantic version comparison for dependency checks
-- `pkg/sliceutil` — slice utilities
-- `pkg/stats` — incremental statistics for health metrics
-- `pkg/styles` — terminal color styles and lipgloss configuration
-- `pkg/timeutil` — human-readable duration formatting
-- `pkg/tty` — terminal detection
-- `pkg/types` — shared MCP server configuration types
-- `pkg/fileutil` — file system helpers
-- `pkg/gitutil` — Git and GitHub CLI helpers
-- `pkg/repoutil` — repository name parsing and normalization
-- `pkg/stringutil` — string manipulation and sanitization utilities
+- `github.com/github/gh-aw/pkg/workflow` — workflow compilation and data types
+- `github.com/github/gh-aw/pkg/parser` — markdown frontmatter parsing
+- `github.com/github/gh-aw/pkg/console` — terminal output formatting
+- `github.com/github/gh-aw/pkg/logger` — structured debug logging
+- `github.com/github/gh-aw/pkg/testutil` — shared test fixtures and assertion helpers used by CLI package tests
+- `github.com/github/gh-aw/pkg/constants` — engine names, job names, feature flags
+- `github.com/github/gh-aw/pkg/agentdrain` — Drain log anomaly detection for audit analysis
+- `github.com/github/gh-aw/pkg/envutil` — environment variable reading with bounds validation
+- `github.com/github/gh-aw/pkg/errorutil` — shared error classification helpers for GitHub and gh CLI responses
+- `github.com/github/gh-aw/pkg/semverutil` — semantic version comparison for dependency checks
+- `github.com/github/gh-aw/pkg/sliceutil` — slice utilities
+- `github.com/github/gh-aw/pkg/stats` — incremental statistics for health metrics
+- `github.com/github/gh-aw/pkg/styles` — terminal color styles and lipgloss configuration
+- `github.com/github/gh-aw/pkg/timeutil` — human-readable duration formatting
+- `github.com/github/gh-aw/pkg/tty` — terminal detection
+- `github.com/github/gh-aw/pkg/types` — shared MCP server configuration types
+- `github.com/github/gh-aw/pkg/typeutil` — type conversion helpers for dynamic frontmatter values
+- `github.com/github/gh-aw/pkg/fileutil` — file system helpers
+- `github.com/github/gh-aw/pkg/gitutil` — Git and GitHub CLI helpers
+- `github.com/github/gh-aw/pkg/repoutil` — repository name parsing and normalization
+- `github.com/github/gh-aw/pkg/stringutil` — string manipulation and sanitization utilities
+- `github.com/github/gh-aw/pkg/syncutil` — thread-safe one-shot caching (used for repository slug lookup)
 
 **External**:
 - `github.com/spf13/cobra` — CLI framework

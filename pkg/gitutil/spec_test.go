@@ -1,6 +1,6 @@
 //go:build !integration
 
-package gitutil
+package gitutil_test
 
 import (
 	"path/filepath"
@@ -8,13 +8,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/github/gh-aw/pkg/gitutil"
 )
 
 // TestSpec_PublicAPI_IsRateLimitError validates the documented behavior of
 // IsRateLimitError as described in the package README.md.
 //
 // Specification: Returns true when errMsg indicates a GitHub API rate-limit
-// error (HTTP 403 "API rate limit exceeded" or HTTP 429).
+// error (case-insensitive match against "api rate limit exceeded",
+// "rate limit exceeded", or "secondary rate limit").
 func TestSpec_PublicAPI_IsRateLimitError(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -22,22 +25,23 @@ func TestSpec_PublicAPI_IsRateLimitError(t *testing.T) {
 		expected bool
 	}{
 		{
-			name:     "HTTP 403 API rate limit exceeded returns true",
+			name:     "documented phrase 'api rate limit exceeded' returns true",
 			errMsg:   "403: API rate limit exceeded",
 			expected: true,
 		},
 		{
-			name:     "API rate limit exceeded message returns true",
-			errMsg:   "API rate limit exceeded for user ID 123",
+			name:     "documented phrase 'rate limit exceeded' returns true",
+			errMsg:   "rate limit exceeded for user ID 123",
 			expected: true,
 		},
 		{
-			// SPEC_MISMATCH: README says HTTP 429 should return true, but the
-			// implementation only matches "rate limit exceeded" substrings and
-			// does not check for the literal "429" status code in the error string.
-			// Using a string that the implementation actually matches instead.
-			name:     "secondary rate limit message returns true",
+			name:     "documented phrase 'secondary rate limit' returns true",
 			errMsg:   "secondary rate limit triggered",
+			expected: true,
+		},
+		{
+			name:     "case-insensitive match returns true (documented as case-insensitive)",
+			errMsg:   "API RATE LIMIT EXCEEDED",
 			expected: true,
 		},
 		{
@@ -54,7 +58,7 @@ func TestSpec_PublicAPI_IsRateLimitError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsRateLimitError(tt.errMsg)
+			result := gitutil.IsRateLimitError(tt.errMsg)
 			assert.Equal(t, tt.expected, result,
 				"IsRateLimitError(%q) should match documented behavior", tt.errMsg)
 		})
@@ -94,6 +98,11 @@ func TestSpec_PublicAPI_IsAuthError(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "SAML enforcement message returns true (documented)",
+			errMsg:   "Resource protected by organization SAML enforcement",
+			expected: true,
+		},
+		{
 			name:     "unrelated error returns false",
 			errMsg:   "404: not found",
 			expected: false,
@@ -107,7 +116,7 @@ func TestSpec_PublicAPI_IsAuthError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsAuthError(tt.errMsg)
+			result := gitutil.IsAuthError(tt.errMsg)
 			assert.Equal(t, tt.expected, result,
 				"IsAuthError(%q) should match documented behavior", tt.errMsg)
 		})
@@ -164,7 +173,7 @@ func TestSpec_PublicAPI_IsHexString(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsHexString(tt.input)
+			result := gitutil.IsHexString(tt.input)
 			assert.Equal(t, tt.expected, result,
 				"IsHexString(%q) should match documented behavior", tt.input)
 		})
@@ -206,7 +215,7 @@ func TestSpec_PublicAPI_ExtractBaseRepo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ExtractBaseRepo(tt.input)
+			result := gitutil.ExtractBaseRepo(tt.input)
 			assert.Equal(t, tt.expected, result,
 				"ExtractBaseRepo(%q) should extract owner/repo portion", tt.input)
 		})
@@ -259,7 +268,7 @@ func TestSpec_PublicAPI_IsValidFullSHA(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := IsValidFullSHA(tt.input)
+			result := gitutil.IsValidFullSHA(tt.input)
 			assert.Equal(t, tt.expected, result,
 				"IsValidFullSHA(%q) should match documented behavior", tt.input)
 		})
@@ -270,12 +279,11 @@ func TestSpec_PublicAPI_IsValidFullSHA(t *testing.T) {
 // FindGitRoot as described in the package README.md.
 //
 // Specification: Returns the absolute path of the root directory of the current
-// Git repository using pure Go filesystem traversal (looks for .git in the
-// current directory and its parents). Returns an error if the working directory
-// is not inside a Git repository.
+// Git repository using pure Go filesystem traversal (no `git` subprocess);
+// starts from the current working directory.
 func TestSpec_PublicAPI_FindGitRoot(t *testing.T) {
 	t.Run("returns non-empty absolute path when in git repository", func(t *testing.T) {
-		root, err := FindGitRoot()
+		root, err := gitutil.FindGitRoot()
 		require.NoError(t, err, "FindGitRoot should not error when inside a git repository")
 		assert.NotEmpty(t, root, "FindGitRoot should return a non-empty path")
 		assert.True(t, filepath.IsAbs(root),
@@ -283,39 +291,82 @@ func TestSpec_PublicAPI_FindGitRoot(t *testing.T) {
 	})
 }
 
-// TestSpec_PublicAPI_ReadFileFromHEADWithRoot validates the documented behavior of
-// ReadFileFromHEADWithRoot as described in the package README.md.
+// TestSpec_PublicAPI_FindGitRootFrom validates the documented behavior of
+// FindGitRootFrom as described in the package README.md.
+//
+// Specification: Like FindGitRoot but starts from startDir; traverses upward
+// looking for a .git directory or worktree marker file (a `.git` file starting
+// with `gitdir:`).
+func TestSpec_PublicAPI_FindGitRootFrom(t *testing.T) {
+	t.Run("returns absolute repository root when startDir is inside a repo", func(t *testing.T) {
+		// The current working directory of this test is inside the gh-aw
+		// repository, so any subdirectory inside it should resolve to the
+		// repository root.
+		repoRoot, err := gitutil.FindGitRoot()
+		require.NoError(t, err, "FindGitRoot should succeed inside the gh-aw repository")
+
+		root, err := gitutil.FindGitRootFrom(repoRoot)
+		require.NoError(t, err, "FindGitRootFrom should succeed when startDir is inside a repository")
+		assert.NotEmpty(t, root, "FindGitRootFrom should return a non-empty path")
+		assert.True(t, filepath.IsAbs(root),
+			"FindGitRootFrom should return an absolute path, got %q", root)
+	})
+
+	t.Run("traverses upward from a subdirectory to locate the repository root", func(t *testing.T) {
+		repoRoot, err := gitutil.FindGitRoot()
+		require.NoError(t, err, "FindGitRoot should succeed inside the gh-aw repository")
+
+		// Start from a subdirectory of the repo; FindGitRootFrom should walk
+		// upward and land on the same root.
+		fromSub, err := gitutil.FindGitRootFrom(filepath.Join(repoRoot, "pkg", "gitutil"))
+		require.NoError(t, err, "FindGitRootFrom should succeed from a subdirectory")
+		assert.Equal(t, repoRoot, fromSub,
+			"FindGitRootFrom from a subdirectory should return the same root as FindGitRoot")
+	})
+
+	t.Run("returns error when startDir is not inside a git repository", func(t *testing.T) {
+		// A directory created outside any git repository should produce an error.
+		isolated := t.TempDir()
+		_, err := gitutil.FindGitRootFrom(isolated)
+		assert.Error(t, err,
+			"FindGitRootFrom should return an error when startDir is not inside a git repository")
+	})
+}
+
+// TestSpec_PublicAPI_ReadFileFromHEAD validates the documented behavior of
+// ReadFileFromHEAD as described in the package README.md.
 //
 // Specification: Reads a file's content from the HEAD commit without touching
-// the working tree. gitRoot must be the repository root. The function rejects
-// paths that escape the repository (i.e. paths containing .. after resolution).
-func TestSpec_PublicAPI_ReadFileFromHEADWithRoot(t *testing.T) {
-	root, err := FindGitRoot()
+// the working tree; rejects paths that escape the repository.
+func TestSpec_PublicAPI_ReadFileFromHEAD(t *testing.T) {
+	root, err := gitutil.FindGitRoot()
 	if err != nil {
-		t.Skip("not inside a git repository, skipping ReadFileFromHEADWithRoot tests")
+		t.Skip("not inside a git repository, skipping ReadFileFromHEAD tests")
 	}
 
 	t.Run("reads known file from HEAD without error", func(t *testing.T) {
-		content, err := ReadFileFromHEADWithRoot(filepath.Join(root, "go.mod"), root)
-		require.NoError(t, err, "ReadFileFromHEADWithRoot should read go.mod without error")
+		content, err := gitutil.ReadFileFromHEAD(filepath.Join(root, "go.mod"), root)
+		require.NoError(t, err, "ReadFileFromHEAD should read go.mod without error")
 		assert.NotEmpty(t, content, "content of go.mod should not be empty")
 	})
 
 	t.Run("returns error for non-existent file", func(t *testing.T) {
-		_, err := ReadFileFromHEADWithRoot("this-file-does-not-exist-xyzzy.txt", root)
-		assert.Error(t, err, "ReadFileFromHEADWithRoot should return error for non-existent file")
+		_, err := gitutil.ReadFileFromHEAD("this-file-does-not-exist-xyzzy.txt", root)
+		assert.Error(t, err, "ReadFileFromHEAD should return error for non-existent file")
 	})
 
 	t.Run("rejects path with .. traversal", func(t *testing.T) {
 		// Specification: "The function rejects paths that escape the repository
 		// (i.e. paths containing .. after resolution)."
-		_, err := ReadFileFromHEADWithRoot("../outside/file.txt", root)
-		assert.Error(t, err, "ReadFileFromHEADWithRoot should reject path-traversal attempts")
+		outsidePath := filepath.Join(root, "..", "outside.txt")
+		_, err := gitutil.ReadFileFromHEAD(outsidePath, root)
+		require.Error(t, err, "ReadFileFromHEAD should reject path-traversal attempts")
+		assert.Contains(t, err.Error(), "outside the git repository root")
 	})
 
 	t.Run("returns error when gitRoot is empty", func(t *testing.T) {
 		// Specification: gitRoot must be the repository root (from FindGitRoot)
-		_, err := ReadFileFromHEADWithRoot("go.mod", "")
-		assert.Error(t, err, "ReadFileFromHEADWithRoot should return error when gitRoot is empty")
+		_, err := gitutil.ReadFileFromHEAD("go.mod", "")
+		assert.Error(t, err, "ReadFileFromHEAD should return error when gitRoot is empty")
 	})
 }

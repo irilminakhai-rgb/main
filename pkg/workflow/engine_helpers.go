@@ -16,9 +16,6 @@
 //
 // # Key Functions
 //
-// Base Installation:
-//   - GetBaseInstallationSteps() - Generate base installation steps for an engine
-//
 // Secret Validation:
 //   - GenerateMultiSecretValidationStep() - Validate at least one of multiple secrets
 //   - BuildDefaultSecretValidationStep() - Build secret validation step for an engine
@@ -87,42 +84,6 @@ func engineEnvHasKey(workflowData *WorkflowData, key string) bool {
 	}
 	_, ok := workflowData.EngineConfig.Env[key]
 	return ok
-}
-
-// GetBaseInstallationSteps returns the common installation steps for an engine.
-// This includes npm package installation steps shared across all engines.
-// Secret validation is now handled in the activation job via GetSecretValidationStep.
-//
-// Parameters:
-//   - config: Engine-specific configuration for installation
-//   - workflowData: The workflow data containing engine configuration
-//
-// Returns:
-//   - []GitHubActionStep: The base installation steps (npm install)
-func GetBaseInstallationSteps(config EngineInstallConfig, workflowData *WorkflowData) []GitHubActionStep {
-	engineHelpersLog.Printf("Generating base installation steps for %s engine: workflow=%s", config.Name, workflowData.Name)
-
-	var steps []GitHubActionStep
-
-	// Secret validation step is now generated in the activation job (GetSecretValidationStep).
-
-	// Determine step name - use InstallStepName if provided, otherwise default to "Install <Name>"
-	stepName := config.InstallStepName
-	if stepName == "" {
-		stepName = "Install " + config.Name
-	}
-
-	// Add npm package installation steps
-	npmSteps := BuildStandardNpmEngineInstallSteps(
-		config.NpmPackage,
-		config.Version,
-		stepName,
-		config.CliName,
-		workflowData,
-	)
-	steps = append(steps, npmSteps...)
-
-	return steps
 }
 
 // GenerateMultiSecretValidationStep creates a GitHub Actions step that validates at least one
@@ -359,4 +320,22 @@ func FilterEnvForSecrets(env map[string]string, allowedNamesAndKeys []string) ma
 
 	engineHelpersLog.Printf("Filtered environment variables: kept=%d, removed=%d", len(filtered), secretsRemoved)
 	return filtered
+}
+
+// normalizeBashCommand strips the trailing " *" wildcard suffix from a bash
+// tool command, converting patterns like "jq *" or "gh issue list *" to their
+// canonical prefix form ("jq", "gh issue list"). All agentic engines use the
+// canonical form so that their respective prefix-matching semantics permit any
+// invocation of the command (e.g. shell(jq), Bash(jq), run_shell_command(jq)).
+//
+// The full-wildcard sentinels "*" and ":*" are handled separately by each
+// engine before reaching this function, so only per-command entries of the
+// form "<cmd> *" arrive here.
+//
+// Returns the normalized command and whether normalization was applied.
+func normalizeBashCommand(cmdStr string) (string, bool) {
+	if after, found := strings.CutSuffix(cmdStr, " *"); found {
+		return after, true
+	}
+	return cmdStr, false
 }

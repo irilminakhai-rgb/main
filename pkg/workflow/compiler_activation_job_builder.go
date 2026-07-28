@@ -39,6 +39,14 @@ type activationJobBuildContext struct {
 	customJobsBeforeActivation []string
 	activationNeeds            []string
 	activationCondition        string
+
+	// activationAllScripts holds the `run` scripts extracted from jobs.activation.pre-steps,
+	// cached to avoid repeated extraction. Only pre-steps are honored for built-in jobs;
+	// jobs.activation.steps and jobs.activation.post-steps are not injected by the compiler.
+	activationAllScripts []string
+	// activationInferredPerms holds the permissions inferred from activationAllScripts,
+	// cached here to avoid repeated inference.
+	activationInferredPerms map[PermissionScope]PermissionLevel
 }
 
 // newActivationJobBuildContext initializes activation-job state with setup, aw_info, and base outputs.
@@ -48,8 +56,10 @@ func (c *Compiler) newActivationJobBuildContext(
 	workflowRunRepoSafety string,
 	lockFilename string,
 ) (*activationJobBuildContext, error) {
+	compilerActivationJobLog.Printf("Initializing activation job build context: pre_activation=%t, lock=%s", preActivationJobCreated, lockFilename)
 	setupActionRef := c.resolveActionReference("./actions/setup", data)
 	if setupActionRef == "" {
+		compilerActivationJobLog.Print("Failed to resolve setup action reference for activation job")
 		return nil, errors.New("failed to resolve setup action reference; ensure ./actions/setup exists and is accessible")
 	}
 
@@ -73,16 +83,36 @@ func (c *Compiler) newActivationJobBuildContext(
 	}
 	ctx.shouldRemoveLabel = ctx.hasLabelCommand && data.LabelCommandRemoveLabel
 
+	// Cache scripts from pre-steps and inferred permissions once to avoid redundant
+	// extraction and inference calls in buildActivationPermissions and
+	// addActivationFeedbackAndValidationSteps.
+	// Only pre-steps are honored for built-in jobs: applyBuiltinJobPreSteps (compiler_jobs.go)
+	// inserts only jobs.<name>.pre-steps; jobs.<name>.steps and jobs.<name>.post-steps are
+	// ignored for built-in jobs, so scanning them would cause false-positive errors or
+	// unneeded permission grants.
+	activationJobName := string(constants.ActivationJobName)
+	ctx.activationAllScripts = extractRunScriptsFromJobSection(data.Jobs, activationJobName, "pre-steps")
+	if len(ctx.activationAllScripts) > 0 {
+		ctx.activationInferredPerms = inferPermissionsFromShellScripts(ctx.activationAllScripts)
+	}
+
 	ctx.steps = append(ctx.steps, c.generateCheckoutActionsFolder(data)...)
 	activationSetupTraceID := ""
+	activationSetupParentSpanID := ""
 	if preActivationJobCreated {
 		activationSetupTraceID = fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.PreActivationJobName)
+		activationSetupParentSpanID = setupParentSpanNeedsExpr(constants.PreActivationJobName)
 	}
-	ctx.steps = append(ctx.steps, c.generateSetupStep(ctx.data, setupActionRef, SetupActionDestination, false, activationSetupTraceID)...)
+	ctx.steps = append(ctx.steps, c.generateSetupStep(ctx.data, setupActionRef, SetupActionDestination, false, activationSetupTraceID, activationSetupParentSpanID)...)
 	ctx.outputs["setup-trace-id"] = "${{ steps.setup.outputs.trace-id }}"
+	ctx.outputs["setup-span-id"] = "${{ steps.setup.outputs.span-id }}"
+	ctx.outputs["setup-parent-span-id"] = "${{ steps.setup.outputs.parent-span-id || steps.setup.outputs.span-id }}"
 
 	if isOTLPHeadersPresent(data) {
 		ctx.steps = append(ctx.steps, generateOTLPHeadersMaskStep())
+	}
+	if isOTLPAttributesPresent(data) {
+		ctx.steps = append(ctx.steps, generateOTLPAttributesMaskStep())
 	}
 	if hasWorkflowCallTrigger(data.On) && !data.InlinedImports {
 		compilerActivationJobLog.Print("Adding resolve-host-repo step for workflow_call trigger")
@@ -127,19 +157,23 @@ func (c *Compiler) newActivationJobBuildContext(
 // addActivationFeedbackAndValidationSteps appends token minting, reactions, secret validation, and guidance.
 func (c *Compiler) addActivationFeedbackAndValidationSteps(ctx *activationJobBuildContext) error {
 	data := ctx.data
+	compilerActivationJobLog.Printf("Adding activation feedback/validation steps: reaction=%t, status_comment=%t, remove_label=%t, app_token_for_access=%t",
+		ctx.hasReaction, ctx.hasStatusComment, ctx.shouldRemoveLabel, ctx.needsAppTokenForAccess)
 	if data.ActivationGitHubApp != nil && (ctx.hasReaction || ctx.hasStatusComment || ctx.shouldRemoveLabel || ctx.needsAppTokenForAccess) {
 		appPerms := NewPermissions()
 		addActivationInteractionPermissions(
 			appPerms,
-			data.On,
-			ctx.hasReaction,
-			ctx.reactionIssues,
-			ctx.reactionPullRequests,
-			ctx.reactionDiscussions,
-			ctx.hasStatusComment,
-			ctx.statusCommentIssues,
-			ctx.statusCommentPRs,
-			ctx.statusCommentDiscussions,
+			activationInteractionPermissionsOptions{
+				onSection:                         data.On,
+				hasReaction:                       ctx.hasReaction,
+				reactionIncludesIssues:            ctx.reactionIssues,
+				reactionIncludesPullRequests:      ctx.reactionPullRequests,
+				reactionIncludesDiscussions:       ctx.reactionDiscussions,
+				hasStatusComment:                  ctx.hasStatusComment,
+				statusCommentIncludesIssues:       ctx.statusCommentIssues,
+				statusCommentIncludesPullRequests: ctx.statusCommentPRs,
+				statusCommentIncludesDiscussions:  ctx.statusCommentDiscussions,
+			},
 		)
 		if ctx.shouldRemoveLabel {
 			if slices.Contains(ctx.filteredLabelEvents, "issues") || slices.Contains(ctx.filteredLabelEvents, "pull_request") {
@@ -152,6 +186,17 @@ func (c *Compiler) addActivationFeedbackAndValidationSteps(ctx *activationJobBui
 		if ctx.needsAppTokenForAccess {
 			appPerms.Set(PermissionContents, PermissionRead)
 		}
+		// Add GitHub App-only permissions inferred from activation job gh CLI commands so the
+		// minted App token includes the scopes those commands require (e.g. codespaces: read
+		// for `gh codespace list`).  Only App-only scopes are passed here — standard GitHub
+		// Actions scopes (pull-requests, issues, etc.) are already covered by the GITHUB_TOKEN
+		// permissions block and do not need to be re-declared on the App token.
+		// Uses the cached inferred permissions to avoid redundant computation.
+		for scope, level := range ctx.activationInferredPerms {
+			if IsGitHubAppOnlyScope(scope) {
+				appPerms.Set(scope, level)
+			}
+		}
 		ctx.steps = append(ctx.steps, c.buildActivationAppTokenMintStep(data.ActivationGitHubApp, appPerms)...)
 		ctx.outputs["activation_app_token_minting_failed"] = "${{ steps.activation-app-token.outcome == 'failure' }}"
 	}
@@ -161,6 +206,7 @@ func (c *Compiler) addActivationFeedbackAndValidationSteps(ctx *activationJobBui
 			ctx.reactionIssues,
 			ctx.reactionPullRequests,
 			ctx.reactionDiscussions,
+			data.CommandCentralized,
 		)
 		ctx.steps = append(ctx.steps, fmt.Sprintf("      - name: Add %s reaction for immediate feedback\n", data.AIReaction))
 		ctx.steps = append(ctx.steps, "        id: react\n")
@@ -201,6 +247,8 @@ func (c *Compiler) addActivationFeedbackAndValidationSteps(ctx *activationJobBui
 // addActivationRepositoryAndOutputSteps appends checkout, validation, sanitization, comment, and lock steps.
 func (c *Compiler) addActivationRepositoryAndOutputSteps(ctx *activationJobBuildContext) error {
 	data := ctx.data
+	compilerActivationJobLog.Printf("Adding activation repository/output steps: stale_check_disabled=%t, needs_text_output=%t, lock_for_agent=%t",
+		data.StaleCheckDisabled, data.NeedsTextOutput, data.LockForAgent)
 
 	checkoutSteps := c.generateCheckoutGitHubFolderForActivation(data)
 	ctx.steps = append(ctx.steps, checkoutSteps...)
@@ -281,6 +329,7 @@ func (c *Compiler) addActivationRepositoryAndOutputSteps(ctx *activationJobBuild
 			ctx.statusCommentIssues,
 			ctx.statusCommentPRs,
 			ctx.statusCommentDiscussions,
+			data.CommandCentralized,
 		)
 		ctx.steps = append(ctx.steps, "      - name: Add comment with workflow run link\n")
 		ctx.steps = append(ctx.steps, "        id: add-comment\n")
@@ -399,6 +448,7 @@ func (c *Compiler) addActivationCommandAndLabelOutputs(ctx *activationJobBuildCo
 // This helper mutates the context but only derives values from workflow data and has no error paths.
 func (c *Compiler) configureActivationNeedsAndCondition(ctx *activationJobBuildContext) {
 	data := ctx.data
+	compilerActivationJobLog.Printf("Configuring activation needs and condition: pre_activation=%t, has_if=%t", ctx.preActivationJob, data.If != "")
 	customJobsBeforeActivation := c.getCustomJobsDependingOnPreActivation(data.Jobs)
 	for _, jobName := range data.OnNeeds {
 		if !slices.Contains(customJobsBeforeActivation, jobName) {
@@ -452,7 +502,7 @@ func (c *Compiler) addActivationArtifactUploadStep(ctx *activationJobBuildContex
 	activationArtifactName := artifactPrefixExprForActivationJob(ctx.data) + constants.ActivationArtifactName
 	ctx.steps = append(ctx.steps, "      - name: Upload activation artifact\n")
 	ctx.steps = append(ctx.steps, "        if: success()\n")
-	ctx.steps = append(ctx.steps, fmt.Sprintf("        uses: %s\n", getActionPin("actions/upload-artifact")))
+	ctx.steps = append(ctx.steps, fmt.Sprintf("        uses: %s\n", c.getActionPin("actions/upload-artifact")))
 	ctx.steps = append(ctx.steps, "        with:\n")
 	ctx.steps = append(ctx.steps, fmt.Sprintf("          name: %s\n", activationArtifactName))
 	ctx.steps = append(ctx.steps, "          include-hidden-files: true\n")
@@ -470,32 +520,54 @@ func (c *Compiler) addActivationArtifactUploadStep(ctx *activationJobBuildContex
 			engineID = ctx.data.EngineConfig.ID
 		}
 		subAgentDir := parser.GetEngineSubAgentDir(engineID)
+		skillDir := parser.GetEngineSkillDir(engineID)
 		ctx.steps = append(ctx.steps, fmt.Sprintf("            /tmp/gh-aw/%s\n", subAgentDir))
+		ctx.steps = append(ctx.steps, fmt.Sprintf("            /tmp/gh-aw/%s\n", skillDir))
 	}
 	ctx.steps = append(ctx.steps, "          if-no-files-found: ignore\n")
 	ctx.steps = append(ctx.steps, "          retention-days: 1\n")
 }
 
 // buildActivationPermissions builds activation job permissions from workflow features and selected interactions.
-func (c *Compiler) buildActivationPermissions(ctx *activationJobBuildContext) string {
+// Returns an error if any activation job step section contains write gh CLI commands that would require write permissions.
+func (c *Compiler) buildActivationPermissions(ctx *activationJobBuildContext) (string, error) {
 	permsMap := map[PermissionScope]PermissionLevel{
 		PermissionContents: PermissionRead,
 	}
 	if !ctx.data.StaleCheckDisabled {
 		permsMap[PermissionActions] = PermissionRead
 	}
-	addActivationInteractionPermissionsMap(
-		permsMap,
-		ctx.data.On,
-		ctx.hasReaction,
-		ctx.reactionIssues,
-		ctx.reactionPullRequests,
-		ctx.reactionDiscussions,
-		ctx.hasStatusComment,
-		ctx.statusCommentIssues,
-		ctx.statusCommentPRs,
-		ctx.statusCommentDiscussions,
-	)
+	addActivationInteractionPermissionsMap(permsMap, activationInteractionPermissionsOptions{
+		onSection:                         ctx.data.On,
+		hasReaction:                       ctx.hasReaction,
+		reactionIncludesIssues:            ctx.reactionIssues,
+		reactionIncludesPullRequests:      ctx.reactionPullRequests,
+		reactionIncludesDiscussions:       ctx.reactionDiscussions,
+		hasStatusComment:                  ctx.hasStatusComment,
+		statusCommentIncludesIssues:       ctx.statusCommentIssues,
+		statusCommentIncludesPullRequests: ctx.statusCommentPRs,
+		statusCommentIncludesDiscussions:  ctx.statusCommentDiscussions,
+	})
+	// For centralized slash_command workflows, the compiled "on" section only contains
+	// workflow_dispatch, so addActivationInteractionPermissionsMap above cannot detect the
+	// original event types and skips write permissions. Supplement with a synthetic section
+	// built from the declared command events so reactions and status-comments work correctly.
+	if ctx.data.CommandCentralized && (ctx.hasReaction || ctx.hasStatusComment) {
+		syntheticOn := buildCentralizedCommandOnSection(ctx.data.CommandEvents)
+		if syntheticOn != "" {
+			addActivationInteractionPermissionsMap(permsMap, activationInteractionPermissionsOptions{
+				onSection:                         syntheticOn,
+				hasReaction:                       ctx.hasReaction,
+				reactionIncludesIssues:            ctx.reactionIssues,
+				reactionIncludesPullRequests:      ctx.reactionPullRequests,
+				reactionIncludesDiscussions:       ctx.reactionDiscussions,
+				hasStatusComment:                  ctx.hasStatusComment,
+				statusCommentIncludesIssues:       ctx.statusCommentIssues,
+				statusCommentIncludesPullRequests: ctx.statusCommentPRs,
+				statusCommentIncludesDiscussions:  ctx.statusCommentDiscussions,
+			})
+		}
+	}
 	if ctx.data.LockForAgent {
 		permsMap[PermissionIssues] = PermissionWrite
 	}
@@ -507,7 +579,27 @@ func (c *Compiler) buildActivationPermissions(ctx *activationJobBuildContext) st
 			permsMap[PermissionDiscussions] = PermissionWrite
 		}
 	}
-	return NewPermissionsFromMap(permsMap).RenderToYAML()
+	// Infer permissions required by gh CLI calls in jobs.activation step sections
+	// (pre-steps, steps, post-steps). This ensures that user-defined steps that call
+	// `gh pr diff`, `gh issue view`, etc. get the permissions they need without requiring
+	// manual permission declarations.
+	// Scripts and inferred permissions are cached in ctx to avoid redundant computation.
+	if len(ctx.activationAllScripts) > 0 {
+		// Detect write commands first — these are not permitted in the activation job
+		// because it intentionally operates with read-only permissions.
+		if writeCmds := detectWriteCommandsInShellScripts(ctx.activationAllScripts); len(writeCmds) > 0 {
+			return "", fmt.Errorf(
+				"activation job uses write gh command(s) [%s]; write operations are not permitted in activation job steps because the activation job runs with read-only permissions. Move write operations to the agent job steps or use safe-outputs. See: https://github.github.com/gh-aw/reference/safe-outputs/",
+				strings.Join(writeCmds, ", "),
+			)
+		}
+		for scope, level := range ctx.activationInferredPerms {
+			if _, exists := permsMap[scope]; !exists {
+				permsMap[scope] = level
+			}
+		}
+	}
+	return NewPermissionsFromMap(permsMap).RenderToYAML(), nil
 }
 
 // buildActivationEnvironment returns manual-approval environment YAML, with ANSI removed.
@@ -515,5 +607,6 @@ func (c *Compiler) buildActivationEnvironment(ctx *activationJobBuildContext) st
 	if ctx.data.ManualApproval == "" {
 		return ""
 	}
+	compilerActivationJobLog.Print("Activation job uses manual-approval environment gate")
 	return "environment: " + stringutil.StripANSI(ctx.data.ManualApproval)
 }

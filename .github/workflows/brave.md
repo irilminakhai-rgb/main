@@ -1,7 +1,9 @@
 ---
+emoji: "🦁"
 description: Performs web searches using Brave search engine when invoked with /brave command in issues or PRs
 on:
   slash_command:
+    strategy: centralized
     name: brave
     events: [issue_comment]
 permissions:
@@ -12,7 +14,7 @@ engine: copilot
 strict: true
 imports:
   - shared/mcp/brave.md
-  - shared/observability-otlp.md
+  - shared/otlp.md
 safe-outputs:
   add-comment:
     max: 1

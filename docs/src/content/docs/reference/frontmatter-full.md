@@ -28,16 +28,20 @@ name: "My Workflow"
 # (optional)
 description: "Description of the workflow"
 
+# Optional emoji to represent the workflow visually in listings and UI surfaces.
+# (optional)
+emoji: "example-value"
+
 # Optional source reference indicating where this workflow was added from. Format:
 # owner/repo/path@ref (e.g., githubnext/agentics/workflows/ci-doctor.md@v1.0.0).
 # Rendered as a comment in the generated lock file.
 # (optional)
 source: "example-value"
 
-# Optional workflow location redirect for add/add-wizard/update. Format: workflow spec or GitHub
+# Optional workflow location redirect for updates. Format: workflow spec or GitHub
 # URL (e.g., owner/repo/path@ref or
-# https://github.com/owner/repo/blob/main/path.md). When present, remote add/add-wizard/update
-# follows this location and writes/rewrites source.
+# https://github.com/owner/repo/blob/main/path.md). When present, update follows
+# this location and rewrites source.
 # (optional)
 redirect: "example-value"
 
@@ -167,6 +171,13 @@ on:
     events: []
       # Array items: GitHub Actions event name.
 
+    # Slash command trigger compilation strategy. 'inline' (default) compiles direct
+    # comment listeners in this workflow. 'centralized' compiles this workflow as
+    # workflow_dispatch-centric and routes slash events via the generated central
+    # trigger workflow.
+    # (optional)
+    strategy: "inline"
+
   # DEPRECATED: Use 'slash_command' instead. Special command trigger for /command
   # workflows (e.g., '/my-bot' in issue comments). Creates conditions to match slash
   # commands automatically.
@@ -274,6 +285,13 @@ on:
     # permissions required for label removal are also omitted.
     # (optional)
     remove_label: true
+
+    # Label command trigger compilation strategy. 'inline' (default) compiles direct
+    # labeled listeners in this workflow. 'decentralized' compiles this workflow as
+    # workflow_dispatch-centric and routes labeled events via the generated
+    # agentic_commands.yml workflow.
+    # (optional)
+    strategy: "inline"
 
   # Push event trigger that runs the workflow when code is pushed to the repository
   # (optional)
@@ -916,6 +934,18 @@ on:
   skip-bots: []
     # Array items: string
 
+  # Skip workflow execution when an event-specific payload author_association field
+  # (for example: github.event.comment.author_association,
+  # github.event.issue.author_association,
+  # github.event.pull_request.author_association) matches configured associations
+  # for specific events. Keys are event names (for example: issue_comment,
+  # pull_request_review_comment, issues, pull_request). Values accept a single
+  # string or an array of strings. Association values are case-insensitive in
+  # frontmatter.
+  # (optional)
+  skip-author-associations:
+    {}
+
   # Repository access roles required to trigger agentic workflows. Defaults to
   # ['admin', 'maintainer', 'write'] for security. Use 'all' to allow any
   # authenticated user (⚠️ security consideration).
@@ -1069,6 +1099,11 @@ on:
     # mint a GitHub App token.
     # (optional)
     private-key: "example-value"
+
+    # If true, skip token minting when client-id/private-key resolve to empty strings
+    # at runtime. Defaults to false.
+    # (optional)
+    ignore-if-missing: true
 
     # Optional owner of the GitHub App installation (defaults to current repository
     # owner if not specified)
@@ -1554,6 +1589,12 @@ concurrency:
   # (optional)
   cancel-in-progress: true
 
+  # Pending run queue behavior for this concurrency group. 'single' (default) allows
+  # one pending run and replaces older pending runs. 'max' allows up to 100 pending
+  # runs in FIFO order.
+  # (optional)
+  queue: "single"
+
   # Additional discriminator expression appended to compiler-generated job-level
   # concurrency groups (agent, output jobs). Use this when multiple workflow
   # instances are dispatched concurrently with different inputs (fan-out pattern) to
@@ -1575,6 +1616,11 @@ env:
 # Format 2: string
 env: "example-value"
 
+# Deprecated switch for inline sub-agent support. Inline sub-agents are enabled by
+# default. Setting this to false is not supported and causes a compilation error.
+# (optional)
+inline-sub-agents: true
+
 # Feature flags and configuration options for experimental or optional features in
 # the workflow. Each feature can be a boolean flag or a string value. The
 # 'action-tag' feature (string) specifies the tag or SHA to use when referencing
@@ -1588,8 +1634,9 @@ features:
 # Each value is an ordered list of vendor/modelid glob patterns or other alias
 # names to try in sequence. Entries defined here are merged on top of the builtin
 # aliases; the main workflow file always wins over imported aliases. Builtin
-# aliases include: sonnet, haiku, opus, gpt-5, gpt-5-mini, gpt-5-codex,
-# gemini-flash, gemini-pro, small, mini, large, auto.
+# aliases include: sonnet, sonnet-6x, haiku, opus, gpt-5, gpt-5-mini, gpt-5-codex,
+# gemini-flash, gemini-pro, small, mini, large, auto, any, agent, copilot, claude,
+# codex, gemini.
 # (optional)
 models:
   {}
@@ -1619,15 +1666,8 @@ experiments:
   # (optional)
   storage: "cache"
 
-# DEPRECATED: Use 'disable-model-invocation' instead. Controls whether the custom
-# agent should infer additional context from the conversation. This field is
-# maintained for backward compatibility with existing custom agent files.
-# (optional)
-infer: true
-
 # Controls whether the custom agent should disable model invocation. When set to
-# true, the agent will not make additional model calls. This is the preferred
-# field name for custom agent files (replaces the deprecated 'infer' field).
+# true, the agent will not make additional model calls.
 # (optional)
 disable-model-invocation: true
 
@@ -1737,6 +1777,13 @@ network:
     # (Docker/GHCR), 'github' (GitHub domains), 'terraform' (HashiCorp),
     # 'linux-distros' (apt/yum), 'playwright' (browser testing), 'defaults' (basic
     # infrastructure).
+
+  # When true and the workflow uses workflow_call, expose a network_allowed string
+  # input on the compiled lock file. The caller-supplied value is unioned with
+  # network.allowed at runtime, supporting ecosystem identifiers (for example
+  # 'rust') or comma-separated domains.
+  # (optional)
+  allowed-input: true
 
   # List of blocked domains or ecosystem identifiers (e.g., 'python', 'node',
   # 'tracker.example.com'). Blocked domains take precedence over allowed domains.
@@ -1976,14 +2023,14 @@ post-steps: []
 # Accepted formats:
 
 # Format 1: Engine name: built-in ('claude', 'codex', 'copilot', 'gemini',
-# 'crush') or a named catalog entry
+# 'opencode', 'crush', 'pi') or a named catalog entry
 engine: "example-value"
 
 # Format 2: Extended engine configuration object with advanced options for model
 # selection, turn limiting, environment variables, and custom steps
 engine:
-  # AI engine identifier: built-in ('claude', 'codex', 'copilot', 'gemini', 'crush')
-  # or a named catalog entry
+  # AI engine identifier: built-in ('claude', 'codex', 'copilot', 'gemini',
+  # 'opencode', 'crush', 'pi') or a named catalog entry
   id: "example-value"
 
   # Optional version of the AI engine action (e.g., 'beta', 'stable', 20). Has
@@ -2041,6 +2088,12 @@ engine:
     # (optional)
     cancel-in-progress: true
 
+    # Pending run queue behavior for this concurrency group. 'single' (default) allows
+    # one pending run and replaces older pending runs. 'max' allows up to 100 pending
+    # runs in FIFO order.
+    # (optional)
+    queue: "single"
+
   # Custom user agent string for GitHub MCP server configuration (codex engine only)
   # (optional)
   user-agent: "example-value"
@@ -2062,6 +2115,35 @@ engine:
   # (optional)
   env:
     {}
+
+  # Engine-level authentication configuration for AWF API proxy sidecar integration
+  # (for example, Azure OpenAI via GitHub OIDC). Values are mapped to AWF_AUTH_*
+  # environment variables.
+  # (optional)
+  auth:
+    # Authentication type. Currently only 'github-oidc' is supported.
+    type: "github-oidc"
+
+    # OIDC audience to request from GitHub Actions for token exchange.
+    # (optional)
+    audience: "example-value"
+
+    # Optional Azure tenant ID for token exchange.
+    # (optional)
+    azure-tenant-id: "example-value"
+
+    # Optional Azure client ID for token exchange.
+    # (optional)
+    azure-client-id: "example-value"
+
+    # Optional Azure OAuth scope (defaults to
+    # https://cognitiveservices.azure.com/.default in AWF sidecar).
+    # (optional)
+    azure-scope: "example-value"
+
+    # Optional Azure cloud name (for example, public, usgovernment, china).
+    # (optional)
+    azure-cloud: "example-value"
 
   # Additional TOML configuration text that will be appended to the generated
   # config.toml in the action (codex engine only)
@@ -2158,7 +2240,7 @@ engine:
   # Runtime adapter reference for the inline engine definition
   runtime:
     # Runtime adapter identifier (e.g. 'codex', 'claude', 'copilot', 'gemini',
-    # 'crush')
+    # 'opencode', 'crush', 'pi')
     id: "example-value"
 
     # Optional version of the runtime adapter (e.g. '0.105.0', 'beta')
@@ -2241,7 +2323,8 @@ engine:
 # Format 4: Engine definition: full declarative metadata for a named engine entry
 # (used in builtin engine shared workflow files such as @builtin:engines/*.md)
 engine:
-  # Unique engine identifier (e.g. 'copilot', 'claude', 'codex', 'gemini', 'crush')
+  # Unique engine identifier (e.g. 'copilot', 'claude', 'codex', 'gemini',
+  # 'opencode', 'crush', 'pi')
   id: "example-value"
 
   # Human-readable display name for the engine
@@ -2338,6 +2421,63 @@ engine:
   # (optional)
   options:
     {}
+
+# Format 5: MCP gateway configuration for shared workflows. Declares engine.mcp
+# settings (tool-timeout, session-timeout) that consumers inherit during import
+# without specifying an engine identifier. The engine is always inherited from the
+# importing workflow.
+engine:
+  # Engine-level MCP gateway configuration. Settings here apply to the MCP gateway
+  # used by this engine.
+  mcp:
+    # Session timeout for MCP gateway sessions as a Go duration string (e.g. "30m",
+    # "4h", "24h"). Must be at least 5m (no upper bound). Omitted or empty uses the
+    # effective gateway default (precedence: this field > MCP_GATEWAY_SESSION_TIMEOUT
+    # env var > built-in default 6h).
+    # (optional)
+    session-timeout: "example-value"
+
+    # Timeout for individual MCP tool calls as a Go duration string (e.g. "30s", "2m",
+    # "10m"). Must be between 10s and 600s inclusive. Omitted or empty uses the
+    # gateway built-in default (60s). Use a higher value for slow MCP backends such as
+    # full-text search over large indexes.
+    # (optional)
+    tool-timeout: "example-value"
+
+# Format 6: Engine object with only a model preference (no engine.id). Allows
+# workflow authors to express a model-size hint (e.g. 'small', 'large') without
+# committing to a specific engine. The runtime selects an appropriate engine using
+# its default, and the model preference is applied to it.
+engine:
+  # Model preference or size category (e.g. 'small', 'large', 'gpt-4.1'). Applied to
+  # the default engine when engine.id is not specified.
+  model: "example-value"
+
+# Explicit ET budget control for firewall cost enforcement. Defaults to 25000000
+# when omitted. Set to a negative value to disable budget enforcement and token
+# steering.
+# (optional)
+# Accepted formats:
+
+# Format 1: Maximum effective-token (ET) budget for AWF API proxy enforcement. Use
+# a negative value to disable budget enforcement and token steering.
+max-effective-tokens: 1
+
+# Format 2: Maximum effective-token (ET) budget as a numeric string or GitHub
+# Actions expression.
+max-effective-tokens: "example-value"
+
+# AWF invocation cap (`apiProxy.maxRuns`) applied consistently across all engines.
+# Defaults to 500 when omitted.
+# (optional)
+# Accepted formats:
+
+# Format 1: Maximum number of LLM invocations allowed per run.
+max-runs: 1
+
+# Format 2: Maximum number of LLM invocations allowed per run as a numeric string
+# or GitHub Actions expression.
+max-runs: "example-value"
 
 # MCP server definitions
 # (optional)
@@ -2439,13 +2579,13 @@ tools:
 
     # Guard policy: repository access configuration. Restricts which repositories the
     # agent can access. Use 'all' to allow all repos, 'public' for public repositories
-    # only, or an array of repository patterns (e.g., 'owner/repo', 'owner/*',
-    # 'owner/prefix*').
+    # only, '${{ github.repository }}' for the current repository, or an array of
+    # repository patterns (e.g., 'owner/repo', 'owner/*', 'owner/prefix*').
     # (optional)
     # Accepted formats:
 
-    # Format 1: Allow access to all repositories ('all') or only public repositories
-    # ('public')
+    # Format 1: Allow access to all repositories ('all'), only public repositories
+    # ('public'), or the current repository ('${{ github.repository }}')
     allowed-repos: "all"
 
     # Format 2: Allow access to specific repositories using patterns (e.g.,
@@ -2564,6 +2704,11 @@ tools:
       # mint a GitHub App token.
       # (optional)
       private-key: "example-value"
+
+      # If true, skip token minting when client-id/private-key resolve to empty strings
+      # at runtime. Defaults to false.
+      # (optional)
+      ignore-if-missing: true
 
       # Optional owner of the GitHub App installation (defaults to current repository
       # owner if not specified)
@@ -3010,7 +3155,7 @@ tools:
     file-glob: []
       # Array items: string
 
-    # Maximum size per file in bytes (default: 10240 = 10KB)
+    # Maximum size per file in bytes (default: 102400 = 100KB)
     # (optional)
     max-file-size: 1
 
@@ -3018,7 +3163,7 @@ tools:
     # (optional)
     max-file-count: 1
 
-    # Maximum total patch size in bytes (default: 10240 = 10KB, max: 102400 = 100KB).
+    # Maximum total patch size in bytes (default: 10240 = 10KB, max: 1048576 = 1MB).
     # The total size of the git diff must not exceed this value.
     # (optional)
     max-patch-size: 1
@@ -3046,10 +3191,6 @@ tools:
   # Format 4: Array of repo-memory configurations for multiple memory locations
   repo-memory: []
     # Array items: object
-
-# Command name for the workflow
-# (optional)
-command: "example-value"
 
 # Cache configuration for workflow (uses actions/cache syntax)
 # (optional)
@@ -3152,6 +3293,13 @@ safe-outputs:
     allowed-labels: []
       # Array of strings
 
+    # Optional list of issue field names that can be modified by create-issue field
+    # updates. If omitted or empty, any issue field may be set. Use ['*'] to
+    # explicitly allow all.
+    # (optional)
+    allowed-fields: []
+      # Array of strings
+
     # GitHub usernames to assign the created issue to. Can be a single username string
     # or array of usernames. Use 'copilot' to assign to GitHub Copilot.
     # (optional)
@@ -3178,6 +3326,19 @@ safe-outputs:
 
     # Format 2: GitHub Actions expression that resolves to an integer at runtime
     max: "example-value"
+
+    # Title-based deduplication for create-issue. Set to true for exact title
+    # matching, or provide a non-negative integer to deduplicate by Levenshtein edit
+    # distance (e.g., 1 allows one-character differences). Applies within-run and
+    # against open/recently-closed repository issues.
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: boolean
+    deduplicate-by-title: true
+
+    # Format 2: integer
+    deduplicate-by-title: 1
 
     # Target repository in format 'owner/repo' for cross-repository issue creation.
     # Takes precedence over trial target repo settings.
@@ -3630,6 +3791,12 @@ safe-outputs:
     # to strings at runtime.
     # (optional)
     category: null
+
+    # Minimum required length of the discussion body content (before footer/metadata)
+    # in characters. If a create_discussion message body is shorter than this value,
+    # the safe-outputs job fails.
+    # (optional)
+    min-body-length: 1
 
     # Optional list of labels to attach to created discussions. Also used for matching
     # when close-older-discussions is enabled - discussions must have ALL specified
@@ -4105,6 +4272,17 @@ safe-outputs:
     # (optional)
     github-token: "${{ secrets.GITHUB_TOKEN }}"
 
+    # Conjunctive label constraint: ALL of these labels must be present on the
+    # issue/PR for the operation to proceed.
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # Title prefix constraint: the issue/PR title must start with this prefix for the
+    # operation to proceed.
+    # (optional)
+    required-title-prefix: "example-value"
+
     # If true, emit step summary messages instead of making GitHub API calls for this
     # specific output type (preview mode)
     # (optional)
@@ -4132,6 +4310,11 @@ safe-outputs:
 
     # Format 2: GitHub Actions expression that resolves to an integer at runtime
     max: "example-value"
+
+    # Optional prefix to prepend to the pull request branch name (e.g. "signed/").
+    # Applied before the agent-specified or auto-generated branch name.
+    # (optional)
+    branch-prefix: "example-value"
 
     # Optional prefix for the pull request title
     # (optional)
@@ -4281,6 +4464,22 @@ safe-outputs:
     # (optional)
     base-branch: "example-value"
 
+    # Optional list of allowed source branch patterns (glob syntax, e.g. 'feature/*',
+    # 'release/*'). When configured, the effective create_pull_request branch must
+    # match one of these patterns. Accepts an array or a GitHub Actions expression
+    # resolving to a comma-separated list (e.g. '${{ inputs[\'allowed-branches\']
+    # }}').
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: Array of source branch patterns (glob syntax supported)
+    allowed-branches: []
+      # Array items: string
+
+    # Format 2: GitHub Actions expression resolving to a comma-separated list of
+    # source branch patterns (e.g. '${{ inputs[\'allowed-branches\'] }}')
+    allowed-branches: "example-value"
+
     # Optional list of allowed base branch patterns (glob syntax, e.g. 'main',
     # 'release/*'). When configured, the agent may provide a `base` field in
     # create_pull_request output to override base-branch for a single run, but only if
@@ -4297,6 +4496,17 @@ safe-outputs:
     # Format 2: GitHub Actions expression resolving to a comma-separated list of base
     # branch patterns (e.g. '${{ inputs[\'allowed-base-branches\'] }}')
     allowed-base-branches: "example-value"
+
+    # Maximum allowed size for git patches in kilobytes (KB) for create-pull-request
+    # only. Overrides safe-outputs max-patch-size for this output type. Defaults to
+    # 1024 KB (1 MB) when unset.
+    # (optional)
+    max-patch-size: 1
+
+    # Maximum allowed number of unique files in a create-pull-request patch. Overrides
+    # safe-outputs max-patch-files for this output type. Defaults to 100 when unset.
+    # (optional)
+    max-patch-files: 1
 
     # Controls whether AI-generated footer is added to the pull request. When false,
     # the visible footer content is omitted but XML markers (workflow-id, tracker-id,
@@ -4410,21 +4620,28 @@ safe-outputs:
     excluded-files: []
       # Array of strings
 
-    # Transport format for packaging changes. "bundle" (default) uses git bundle.
-    # "am" uses git format-patch/git am. Accepts a GitHub Actions expression for reusable
+    # Transport format for packaging changes. "bundle" (default) uses git bundle. "am"
+    # uses git format-patch/git am. Accepts a GitHub Actions expression for reusable
     # workflows.
     # (optional)
     # Accepted formats:
 
     # Format 1: Transport format for packaging changes. "bundle" (default) uses git
-    # bundle. "am" uses git format-patch/git am, while "bundle" preserves merge commit
-    # topology, per-commit authorship, and merge-resolution-only content.
-    patch-format: "bundle"
+    # bundle, which preserves merge commit topology, per-commit authorship, and
+    # merge-resolution-only content. "am" uses git format-patch/git am.
+    patch-format: "am"
 
     # Format 2: GitHub Actions expression that resolves to 'am' or 'bundle' at
     # runtime. Use in reusable workflow_call workflows to parameterise the transport
     # format per caller.
     patch-format: "example-value"
+
+    # When true (default), signed commits are required and pushes use GitHub's
+    # createCommitOnBranch GraphQL mutation so GitHub signs them. Set to false to use
+    # git push directly for repositories that do not require signed commits; this also
+    # allows pushing merge commits that GraphQL cannot represent.
+    # (optional)
+    signed-commits: true
 
     # If true, emit step summary messages instead of making GitHub API calls for this
     # specific output type (preview mode)
@@ -4491,6 +4708,17 @@ safe-outputs:
     # specific output type (preview mode)
     # (optional)
     staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Format 2: Enable PR review comment creation with default configuration
   create-pull-request-review-comment: null
@@ -4576,6 +4804,17 @@ safe-outputs:
     # (optional)
     staged: true
 
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
   # Format 2: Enable PR review submission with default configuration
   submit-pull-request-review: null
 
@@ -4624,6 +4863,17 @@ safe-outputs:
     # (optional)
     staged: true
 
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
   # Format 2: Enable with default configuration
   reply-to-pull-request-review-comment: null
 
@@ -4656,6 +4906,17 @@ safe-outputs:
     # specific output type (preview mode)
     # (optional)
     staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Format 2: Enable review thread resolution with default configuration
   resolve-pull-request-review-thread: null
@@ -4803,6 +5064,17 @@ safe-outputs:
     allowed-repos: []
       # Array of strings
 
+    # Conjunctive label constraint: ALL of these labels must be present on the
+    # issue/PR for the operation to proceed.
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # Title prefix constraint: the issue/PR title must start with this prefix for the
+    # operation to proceed.
+    # (optional)
+    required-title-prefix: "example-value"
+
     # If true, emit step summary messages instead of making GitHub API calls for this
     # specific output type (preview mode)
     # (optional)
@@ -4865,6 +5137,17 @@ safe-outputs:
     allowed-repos: []
       # Array of strings
 
+    # Conjunctive label constraint: ALL of these labels must be present on the
+    # issue/PR for the operation to proceed.
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # Title prefix constraint: the issue/PR title must start with this prefix for the
+    # operation to proceed.
+    # (optional)
+    required-title-prefix: "example-value"
+
     # If true, emit step summary messages instead of making GitHub API calls for this
     # specific output type (preview mode)
     # (optional)
@@ -4881,9 +5164,10 @@ safe-outputs:
   # Format 2: Configuration for adding reviewers to pull requests from agentic
   # workflow output
   add-reviewer:
-    # Optional list of allowed reviewers. If omitted, any reviewers are allowed.
+    # Optional list of allowed reviewer usernames. If omitted, any reviewers are
+    # allowed.
     # (optional)
-    reviewers: []
+    allowed-reviewers: []
       # Array of strings
 
     # Optional allowed team reviewer or list of allowed team reviewers. If omitted,
@@ -4892,10 +5176,10 @@ safe-outputs:
     # Accepted formats:
 
     # Format 1: string
-    team-reviewers: "example-value"
+    allowed-team-reviewers: "example-value"
 
     # Format 2: array
-    team-reviewers: []
+    allowed-team-reviewers: []
       # Array items: string
 
     # Optional maximum number of reviewers to add (default: 3) Supports integer or
@@ -4928,6 +5212,17 @@ safe-outputs:
     # specific output type (preview mode)
     # (optional)
     staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Enable AI agents to assign GitHub milestones to issues or pull requests based on
   # workflow analysis or project planning.
@@ -4971,6 +5266,17 @@ safe-outputs:
     # specific output type (preview mode)
     # (optional)
     staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Enable AI agents to assign issues or pull requests to GitHub Copilot (@copilot)
   # for automated handling.
@@ -5137,6 +5443,17 @@ safe-outputs:
     # (optional)
     staged: true
 
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
   # Enable AI agents to unassign users from issues or pull requests. Useful for
   # reassigning work or removing users from issues.
   # (optional)
@@ -5197,6 +5514,17 @@ safe-outputs:
     # specific output type (preview mode)
     # (optional)
     staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Enable AI agents to create hierarchical relationships between issues using
   # GitHub's sub-issue (tasklist) feature.
@@ -5324,6 +5652,17 @@ safe-outputs:
     # (optional)
     staged: true
 
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
   # Format 2: Enable issue updating with default configuration
   update-issue: null
 
@@ -5390,6 +5729,17 @@ safe-outputs:
     # (optional)
     staged: true
 
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
   # Format 2: Enable pull request updating with default configuration (title and
   # body updates enabled)
   update-pull-request: null
@@ -5415,19 +5765,14 @@ safe-outputs:
     # Format 2: GitHub Actions expression that resolves to an integer at runtime
     max: "example-value"
 
-    # List of labels that must all be present on the pull request before merge is
+    # List of labels that must ALL be present on the pull request before merge is
     # allowed.
     # (optional)
     required-labels: []
       # Array of strings
 
-    # Exact pull request label names. At least one existing PR label must exactly
-    # match one of these values when configured.
-    # (optional)
-    allowed-labels: []
-      # Array of strings
-
-    # Glob patterns for allowed source branch names (pull request head ref).
+    # Glob patterns for allowed source branch names (pull request head ref). The PR's
+    # branch must match at least one pattern.
     # (optional)
     allowed-branches: []
       # Array of strings
@@ -5441,6 +5786,11 @@ safe-outputs:
     # merge API call.
     # (optional)
     staged: true
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Enable AI agents to push commits directly to pull request branches for automated
   # fixes or improvements.
@@ -5478,7 +5828,7 @@ safe-outputs:
     # Required prefix for pull request title. Only pull requests with this prefix will
     # be accepted.
     # (optional)
-    title-prefix: "example-value"
+    required-title-prefix: "example-value"
 
     # Required labels for pull request validation. Only pull requests with all these
     # labels will be accepted. Accepts an array of label names or a GitHub Actions
@@ -5488,12 +5838,12 @@ safe-outputs:
     # Accepted formats:
 
     # Format 1: Array of label names
-    labels: []
+    required-labels: []
       # Array items: string
 
     # Format 2: GitHub Actions expression resolving to a comma-separated list of label
     # names (e.g. '${{ inputs[\'required-labels\'] }}')
-    labels: "example-value"
+    required-labels: "example-value"
 
     # Behavior when no changes to push: 'warn' (default - log warning but succeed),
     # 'error' (fail the action), or 'ignore' (silent success)
@@ -5510,6 +5860,12 @@ safe-outputs:
     # prevent triggering CI on the commit)
     # (optional)
     commit-title-suffix: "example-value"
+
+    # Maximum allowed size for git patches in kilobytes (KB) for
+    # push-to-pull-request-branch only. Overrides safe-outputs max-patch-size for this
+    # output type. Defaults to 1024 KB (1 MB) when unset.
+    # (optional)
+    max-patch-size: 1
 
     # GitHub token to use for this specific output type. Overrides global github-token
     # if specified.
@@ -5535,6 +5891,13 @@ safe-outputs:
     # requiring pull-requests: write permission.
     # (optional)
     fallback-as-pull-request: true
+
+    # When true (default), signed commits are required and pushes use GitHub's
+    # createCommitOnBranch GraphQL mutation so GitHub signs them. Set to false to use
+    # git push directly for repositories that do not require signed commits; this also
+    # allows pushing merge commits that GraphQL cannot represent.
+    # (optional)
+    signed-commits: true
 
     # Target repository in format 'owner/repo' for cross-repository push to pull
     # request branch. Takes precedence over trial target repo settings.
@@ -5623,16 +5986,16 @@ safe-outputs:
     excluded-files: []
       # Array of strings
 
-    # Transport format for packaging changes. "bundle" (default) uses git bundle.
-    # "am" uses git format-patch/git am. Accepts a GitHub Actions expression for reusable
+    # Transport format for packaging changes. "bundle" (default) uses git bundle. "am"
+    # uses git format-patch/git am. Accepts a GitHub Actions expression for reusable
     # workflows.
     # (optional)
     # Accepted formats:
 
     # Format 1: Transport format for packaging changes. "bundle" (default) uses git
-    # bundle. "am" uses git format-patch/git am, while "bundle" preserves merge commit
-    # topology, per-commit authorship, and merge-resolution-only content.
-    patch-format: "bundle"
+    # bundle, which preserves merge commit topology, per-commit authorship, and
+    # merge-resolution-only content. "am" uses git format-patch/git am.
+    patch-format: "am"
 
     # Format 2: GitHub Actions expression that resolves to 'am' or 'bundle' at
     # runtime. Use in reusable workflow_call workflows to parameterise the transport
@@ -5698,6 +6061,17 @@ safe-outputs:
     # (optional)
     staged: true
 
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
   # Enable AI agents to set or clear the type of GitHub issues. Use an empty string
   # to clear the current type.
   # (optional)
@@ -5753,6 +6127,83 @@ safe-outputs:
     # specific output type (preview mode)
     # (optional)
     staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
+
+  # Enable AI agents to set one issue field value by field name and value.
+  # (optional)
+  # Accepted formats:
+
+  # Format 1: Null configuration enables set-issue-field with defaults.
+  set-issue-field: null
+
+  # Format 2: Configuration for setting one issue field value by field name and
+  # value.
+  set-issue-field:
+    # Optional maximum number of set-issue-field operations (default: 5). Supports
+    # integer or GitHub Actions expression (e.g. '${{ inputs.max }}').
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: integer
+    max: 1
+
+    # Format 2: GitHub Actions expression that resolves to an integer at runtime
+    max: "example-value"
+
+    # Target for issue field updates: 'triggering' (default), '*' (any issue), or
+    # explicit issue number
+    # (optional)
+    target: "example-value"
+
+    # Optional list of issue field names that can be modified by set-issue-field. If
+    # omitted or empty, any issue field may be set. Use ['*'] to explicitly allow all.
+    # (optional)
+    allowed-fields: []
+      # Array of strings
+
+    # Target repository in format 'owner/repo' for cross-repository issue field
+    # updates. Takes precedence over trial target repo settings.
+    # (optional)
+    target-repo: "example-value"
+
+    # List of additional repositories in format 'owner/repo' where issue fields can be
+    # updated. When specified, the agent can use a 'repo' field in the output to
+    # specify which repository to target. The target repository (current or
+    # target-repo) is always implicitly allowed.
+    # (optional)
+    allowed-repos: []
+      # Array of strings
+
+    # GitHub token to use for this specific output type. Overrides global github-token
+    # if specified.
+    # (optional)
+    github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+    # If true, emit step summary messages instead of making GitHub API calls for this
+    # specific output type (preview mode)
+    # (optional)
+    staged: true
+
+    # All of these labels must be present on the target item for this operation to
+    # proceed
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # The target item's title must start with this prefix for this operation to
+    # proceed
+    # (optional)
+    required-title-prefix: "example-value"
 
   # Dispatch workflow_dispatch events to other workflows. Used by orchestrators to
   # delegate work to worker workflows with controlled maximum dispatch count.
@@ -6204,6 +6655,11 @@ safe-outputs:
     # mint a GitHub App token.
     # (optional)
     private-key: "example-value"
+
+    # If true, skip token minting when client-id/private-key resolve to empty strings
+    # at runtime. Defaults to false.
+    # (optional)
+    ignore-if-missing: true
 
     # Optional owner of the GitHub App installation (defaults to current repository
     # owner if not specified)
@@ -6859,21 +7315,29 @@ observability:
     # variable.
     headers: "example-value"
 
+    # How to handle missing OTLP endpoint/header values at runtime (for example from
+    # unset secrets). 'error' fails workflow startup (default), 'warn' logs a warning
+    # and skips MCP gateway OTLP configuration, and 'ignore' skips MCP gateway OTLP
+    # configuration without warning. This affects MCP gateway setup only;
+    # workflow-level OTEL_* environment variables are still injected.
+    # (optional)
+    if-missing: "error"
+
 # Rate limiting configuration to restrict how frequently users can trigger the
 # workflow. Helps prevent abuse and resource exhaustion from programmatically
 # triggered events.
 # (optional)
-rate-limit:
+user-rate-limit:
   # Maximum number of workflow runs allowed per user within the time window.
   # Required field. Supports integer or GitHub Actions expression (e.g. '${{
   # inputs.max }}').
   # Accepted formats:
 
   # Format 1: integer
-  max: 1
+  max-runs-per-window: 1
 
   # Format 2: GitHub Actions expression that resolves to an integer at runtime
-  max: "example-value"
+  max-runs-per-window: "example-value"
 
   # Time window in minutes for rate limiting. Defaults to 60 (1 hour). Maximum: 180
   # (3 hours).
@@ -6891,6 +7355,45 @@ rate-limit:
   # 'maintain', 'write'] if not specified. Users with any of these roles will not be
   # subject to rate limiting checks. To apply rate limiting to all users, set to an
   # empty array: []
+  # (optional)
+  ignored-roles: []
+    # Array of strings
+
+# Legacy alias for 'user-rate-limit'. Prefer 'user-rate-limit' with
+# 'max-runs-per-window'.
+# (optional)
+rate-limit:
+  # Legacy maximum runs key. Prefer 'max-runs-per-window'.
+  # (optional)
+  # Accepted formats:
+
+  # Format 1: integer
+  max-runs: 1
+
+  # Format 2: GitHub Actions expression that resolves to an integer at runtime
+  max-runs: "example-value"
+
+  # Legacy maximum runs key. Prefer 'max-runs-per-window'.
+  # (optional)
+  # Accepted formats:
+
+  # Format 1: integer
+  max: 1
+
+  # Format 2: GitHub Actions expression that resolves to an integer at runtime
+  max: "example-value"
+
+  # Time window in minutes for rate limiting. Defaults to 60 (1 hour). Maximum: 180
+  # (3 hours).
+  # (optional)
+  window: 1
+
+  # Optional list of event types to apply rate limiting to.
+  # (optional)
+  events: []
+    # Array of strings
+
+  # Optional list of roles that are exempt from rate limiting.
   # (optional)
   ignored-roles: []
     # Array of strings
@@ -7029,6 +7532,11 @@ checkout:
     # mint a GitHub App token.
     # (optional)
     private-key: "example-value"
+
+    # If true, skip token minting when client-id/private-key resolve to empty strings
+    # at runtime. Defaults to false.
+    # (optional)
+    ignore-if-missing: true
 
     # Optional owner of the GitHub App installation (defaults to current repository
     # owner if not specified)
@@ -7226,6 +7734,12 @@ checkout:
   # (optional)
   wiki: true
 
+  # When true, persist credentials during checkout, then immediately run a
+  # post-checkout cleanup step that removes credentials from root and submodule git
+  # configs. Useful for submodule-safe cleanup behavior.
+  # (optional)
+  force-clean-git-credentials: true
+
 # Format 2: Multiple checkout configurations
 checkout: []
   # Array items: undefined
@@ -7233,228 +7747,6 @@ checkout: []
 # Format 3: Set to false to disable the default checkout step. The agent job will
 # not check out any repository (dev-mode checkouts are unaffected).
 checkout: false
-
-# APM package references to install. Supports array format (list of package slugs)
-# or object format with packages and isolated fields.
-# (optional)
-# Accepted formats:
-
-# Format 1: Simple array of APM package references.
-dependencies: []
-  # Array items: APM package reference in the format 'org/repo' or
-  # 'org/repo/path/to/skill'
-
-# Format 2: Object format with packages and optional isolated flag.
-dependencies:
-  # List of APM package references to install.
-  packages: []
-    # Array of APM package reference in the format 'org/repo' or
-    # 'org/repo/path/to/skill'
-
-  # If true, agent restore step clears primitive dirs before unpacking.
-  # (optional)
-  isolated: true
-
-  # GitHub App credentials for minting installation access tokens used by APM to
-  # access cross-org private repositories.
-  # (optional)
-  github-app:
-    # Deprecated alias for client-id. GitHub App ID/client ID (e.g., '${{ vars.APP_ID
-    # }}').
-    # (optional)
-    app-id: "example-value"
-
-    # GitHub App client ID (e.g., '${{ vars.APP_ID }}'). Required to mint a GitHub App
-    # token.
-    # (optional)
-    client-id: "example-value"
-
-    # GitHub App private key (e.g., '${{ secrets.APP_PRIVATE_KEY }}'). Required to
-    # mint a GitHub App token.
-    # (optional)
-    private-key: "example-value"
-
-    # Optional owner of the GitHub App installation (defaults to current repository
-    # owner if not specified)
-    # (optional)
-    owner: "example-value"
-
-    # Optional list of repositories to grant access to (defaults to current repository
-    # if not specified)
-    # (optional)
-    repositories: []
-      # Array of strings
-
-    # Optional extra GitHub App-only permissions to merge into the minted token. Takes
-    # effect for tools.github.github-app and safe-outputs.github-app; ignored in
-    # on.github-app and the top-level github-app fallback. Use to add GitHub App-only
-    # scopes (e.g. members, organization-administration) not expressible via standard
-    # handler declarations.
-    # (optional)
-    permissions:
-      # Permission level for repository administration (read/none; "write" is rejected
-      # by the compiler). GitHub App-only permission for repository administration.
-      # (optional)
-      administration: "read"
-
-      # Permission level for Codespaces (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      codespaces: "read"
-
-      # Permission level for Codespaces lifecycle administration (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      codespaces-lifecycle-admin: "read"
-
-      # Permission level for Codespaces metadata (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      codespaces-metadata: "read"
-
-      # Permission level for user email addresses (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      email-addresses: "read"
-
-      # Permission level for repository environments (read/none; "write" is rejected by
-      # the compiler). GitHub App-only permission.
-      # (optional)
-      environments: "read"
-
-      # Permission level for git signing (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      git-signing: "read"
-
-      # Permission level for organization members (read/none; "write" is rejected by the
-      # compiler). Required for org team membership API calls.
-      # (optional)
-      members: "read"
-
-      # Permission level for organization administration (read/none; "write" is rejected
-      # by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-administration: "read"
-
-      # Permission level for organization announcement banners (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-announcement-banners: "read"
-
-      # Permission level for organization Codespaces (read/none; "write" is rejected by
-      # the compiler). GitHub App-only permission.
-      # (optional)
-      organization-codespaces: "read"
-
-      # Permission level for organization Copilot (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      organization-copilot: "read"
-
-      # Permission level for organization custom org roles (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-custom-org-roles: "read"
-
-      # Permission level for organization custom properties (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-custom-properties: "read"
-
-      # Permission level for organization custom repository roles (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-custom-repository-roles: "read"
-
-      # Permission level for organization events (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      organization-events: "read"
-
-      # Permission level for organization webhooks (read/none; "write" is rejected by
-      # the compiler). GitHub App-only permission.
-      # (optional)
-      organization-hooks: "read"
-
-      # Permission level for organization members management (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-members: "read"
-
-      # Permission level for organization packages (read/none; "write" is rejected by
-      # the compiler). GitHub App-only permission.
-      # (optional)
-      organization-packages: "read"
-
-      # Permission level for organization personal access token requests (read/none;
-      # "write" is rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-personal-access-token-requests: "read"
-
-      # Permission level for organization personal access tokens (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-personal-access-tokens: "read"
-
-      # Permission level for organization plan (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      organization-plan: "read"
-
-      # Permission level for organization self-hosted runners (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-self-hosted-runners: "read"
-
-      # Permission level for organization user blocking (read/none; "write" is rejected
-      # by the compiler). GitHub App-only permission.
-      # (optional)
-      organization-user-blocking: "read"
-
-      # Permission level for repository custom properties (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      repository-custom-properties: "read"
-
-      # Permission level for repository webhooks (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      repository-hooks: "read"
-
-      # Permission level for single file access (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      single-file: "read"
-
-      # Permission level for team discussions (read/none; "write" is rejected by the
-      # compiler). GitHub App-only permission.
-      # (optional)
-      team-discussions: "read"
-
-      # Permission level for Dependabot vulnerability alerts (read/none; "write" is
-      # rejected by the compiler). Also available as a GITHUB_TOKEN scope. When used
-      # with a GitHub App, forwarded as permission-vulnerability-alerts input.
-      # (optional)
-      vulnerability-alerts: "read"
-
-      # Permission level for GitHub Actions workflow files (read/none; "write" is
-      # rejected by the compiler). GitHub App-only permission.
-      # (optional)
-      workflows: "read"
-
-  # Environment variables to set on the APM pack step (e.g., tokens or registry
-  # URLs).
-  # (optional)
-  env:
-    {}
-
-  # GitHub token expression to authenticate APM with private package repositories.
-  # Uses cascading fallback (GH_AW_PLUGINS_TOKEN → GH_AW_GITHUB_TOKEN →
-  # GITHUB_TOKEN) when not specified. Takes effect unless github-app is also
-  # configured (which takes precedence).
-  # (optional)
-  github-token: "${{ secrets.GITHUB_TOKEN }}"
 
 # Top-level GitHub App configuration used as a fallback for all nested github-app
 # token minting operations (on, safe-outputs, checkout, tools.github,
@@ -7476,6 +7768,11 @@ github-app:
   # mint a GitHub App token.
   # (optional)
   private-key: "example-value"
+
+  # If true, skip token minting when client-id/private-key resolve to empty strings
+  # at runtime. Defaults to false.
+  # (optional)
+  ignore-if-missing: true
 
   # Optional owner of the GitHub App installation (defaults to current repository
   # owner if not specified)

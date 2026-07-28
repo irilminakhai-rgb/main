@@ -1,12 +1,15 @@
 package workflow
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/constants"
 
 	"github.com/github/gh-aw/pkg/stringutil"
 )
@@ -35,12 +38,16 @@ type SideRepoTarget struct {
 // preferred over an empty one so that the generated workflow uses the custom
 // token rather than falling back to GH_AW_GITHUB_TOKEN.
 func collectSideRepoTargets(workflowDataList []*WorkflowData) []SideRepoTarget {
+	maintenanceLog.Printf("Scanning %d workflows for side-repo targets", len(workflowDataList))
 	// Use a map to accumulate the best token seen for each slug.
 	// Order slice preserves first-seen repository discovery order for stable output;
 	// tokens may be upgraded to non-empty values from later occurrences.
 	tokenByRepo := make(map[string]string)
 	var order []string
 	for _, wd := range workflowDataList {
+		if wd == nil {
+			continue
+		}
 		for _, checkout := range wd.CheckoutConfigs {
 			if !checkout.Current {
 				continue
@@ -81,20 +88,36 @@ func effectiveSideRepoToken(checkout SideRepoTarget) string {
 	return "${{ secrets.GH_AW_GITHUB_TOKEN }}"
 }
 
+// generateAllSideRepoMaintenanceWorkflowsOptions configures side-repo maintenance workflow generation.
+type generateAllSideRepoMaintenanceWorkflowsOptions struct {
+	workflowDataList []*WorkflowData
+	workflowDir      string
+	version          string
+	actionMode       ActionMode
+	actionTag        string
+	runsOnValue      string
+	resolver         SHAResolver
+	hasExpires       bool
+	minExpiresDays   int
+}
+
 // generateAllSideRepoMaintenanceWorkflows detects SideRepoOps targets and
 // generates a per-target maintenance workflow for each unique static repository.
 func generateAllSideRepoMaintenanceWorkflows(
-	workflowDataList []*WorkflowData,
-	workflowDir string,
-	version string,
-	actionMode ActionMode,
-	actionTag string,
-	runsOnValue string,
-	resolver ActionSHAResolver,
-	hasExpires bool,
-	minExpiresDays int,
+	ctx context.Context,
+	opts generateAllSideRepoMaintenanceWorkflowsOptions,
 ) error {
+	workflowDataList := opts.workflowDataList
+	workflowDir := opts.workflowDir
+	version := opts.version
+	actionMode := opts.actionMode
+	actionTag := opts.actionTag
+	runsOnValue := opts.runsOnValue
+	resolver := opts.resolver
+	hasExpires := opts.hasExpires
+	minExpiresDays := opts.minExpiresDays
 	targets := collectSideRepoTargets(workflowDataList)
+	maintenanceLog.Printf("Generating maintenance workflows for %d side-repo target(s): hasExpires=%t, minExpiresDays=%d", len(targets), hasExpires, minExpiresDays)
 
 	// Track which side-repo maintenance files we (re-)generate so we can identify
 	// and remove stale files from previous runs when target repos are renamed or removed.
@@ -107,7 +130,17 @@ func generateAllSideRepoMaintenanceWorkflows(
 		outPath := filepath.Join(workflowDir, filename)
 
 		maintenanceLog.Printf("Generating side-repo maintenance workflow: %s → %s", target.Repository, filename)
-		if err := generateSideRepoMaintenanceWorkflow(target, outPath, version, actionMode, actionTag, runsOnValue, resolver, hasExpires, minExpiresDays); err != nil {
+		if err := generateSideRepoMaintenanceWorkflow(ctx, generateSideRepoMaintenanceWorkflowOptions{
+			target:         target,
+			outPath:        outPath,
+			version:        version,
+			actionMode:     actionMode,
+			actionTag:      actionTag,
+			runsOnValue:    runsOnValue,
+			resolver:       resolver,
+			hasExpires:     hasExpires,
+			minExpiresDays: minExpiresDays,
+		}); err != nil {
 			return fmt.Errorf("failed to generate side-repo maintenance workflow for %s: %w", target.Repository, err)
 		}
 		fmt.Fprintf(os.Stderr, "  Generated side-repo maintenance workflow: %s\n", filename)
@@ -140,24 +173,41 @@ func generateAllSideRepoMaintenanceWorkflows(
 	return nil
 }
 
+// generateSideRepoMaintenanceWorkflowOptions configures generation of a single side-repo
+// maintenance workflow.
+type generateSideRepoMaintenanceWorkflowOptions struct {
+	target         SideRepoTarget
+	outPath        string
+	version        string
+	actionMode     ActionMode
+	actionTag      string
+	runsOnValue    string
+	resolver       SHAResolver
+	hasExpires     bool
+	minExpiresDays int
+}
+
 // generateSideRepoMaintenanceWorkflow generates a workflow_call-based maintenance
 // workflow that targets an external repository detected via the SideRepoOps pattern.
 // The generated workflow mirrors agentics-maintenance.yml but authenticates against
 // the target repository using the token from the checkout config and sets
 // GH_AW_TARGET_REPO_SLUG for all cross-repo operations.
 func generateSideRepoMaintenanceWorkflow(
-	target SideRepoTarget,
-	outPath string,
-	version string,
-	actionMode ActionMode,
-	actionTag string,
-	runsOnValue string,
-	resolver ActionSHAResolver,
-	hasExpires bool,
-	minExpiresDays int,
+	ctx context.Context,
+	opts generateSideRepoMaintenanceWorkflowOptions,
 ) error {
+	target := opts.target
+	outPath := opts.outPath
+	version := opts.version
+	actionMode := opts.actionMode
+	actionTag := opts.actionTag
+	runsOnValue := opts.runsOnValue
+	resolver := opts.resolver
+	hasExpires := opts.hasExpires
+	minExpiresDays := opts.minExpiresDays
 	token := effectiveSideRepoToken(target)
 	repoSlug := target.Repository
+	maintenanceLog.Printf("Building side-repo workflow content: repo=%s, actionMode=%s, hasExpires=%t", repoSlug, actionMode, hasExpires)
 
 	var yaml strings.Builder
 
@@ -234,10 +284,11 @@ jobs:
 `
 	yaml.WriteString(onSection)
 
-	setupActionRef := ResolveSetupActionReference(actionMode, version, actionTag, resolver)
+	setupActionRef := ResolveSetupActionReference(ctx, actionMode, version, actionTag, resolver)
 
 	// Add close-expired-entities job only when any workflow uses expires.
 	if hasExpires {
+		maintenanceLog.Printf("Including close-expired-entities job for %s (cron=%s)", repoSlug, cronSchedule)
 		closeExpiredCondition := buildNotForkAndScheduled()
 		yaml.WriteString(`  close-expired-entities:
     if: ${{ ` + RenderCondition(closeExpiredCondition) + ` }}
@@ -392,7 +443,7 @@ jobs:
 
 `)
 
-	yaml.WriteString(generateInstallCLISteps(actionMode, version, actionTag, resolver))
+	yaml.WriteString(generateInstallCLISteps(ctx, actionMode, version, actionTag, resolver))
 	yaml.WriteString(`      - name: Create missing labels in target repository
         uses: ` + getCachedActionPinFromResolver("actions/github-script", resolver) + `
         env:
@@ -440,7 +491,7 @@ jobs:
 
 `)
 
-	yaml.WriteString(generateInstallCLISteps(actionMode, version, actionTag, resolver))
+	yaml.WriteString(generateInstallCLISteps(ctx, actionMode, version, actionTag, resolver))
 	yaml.WriteString(`      - name: Restore activity report logs cache
         id: activity_report_logs_cache
         uses: ` + getActionPin("actions/cache/restore") + `
@@ -521,11 +572,11 @@ jobs:
 `)
 
 	// Add validate_workflows job for workflow_dispatch/workflow_call with operation == 'validate'
-	validateRunsOnValue := FormatRunsOn(nil, "ubuntu-latest")
+	formattedRunsOn := FormatRunsOn(nil, "ubuntu-latest")
 	yaml.WriteString(`
   validate_workflows:
     if: ${{ ` + RenderCondition(buildDispatchOperationCondition("validate")) + ` }}
-    runs-on: ` + validateRunsOnValue + `
+    runs-on: ` + formattedRunsOn + `
     permissions:
       contents: read
       issues: write
@@ -552,7 +603,7 @@ jobs:
 
 `)
 
-	yaml.WriteString(generateInstallCLISteps(actionMode, version, actionTag, resolver))
+	yaml.WriteString(generateInstallCLISteps(ctx, actionMode, version, actionTag, resolver))
 	yaml.WriteString(`      - name: Validate workflows and file issue on findings
         uses: ` + getCachedActionPinFromResolver("actions/github-script", resolver) + `
         env:
@@ -568,7 +619,7 @@ jobs:
 
 	content := yaml.String()
 	maintenanceLog.Printf("Writing side-repo maintenance workflow to %s", outPath)
-	if err := os.WriteFile(outPath, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(outPath, []byte(content), constants.FilePermPublic); err != nil {
 		return fmt.Errorf("failed to write side-repo maintenance workflow: %w", err)
 	}
 	return nil

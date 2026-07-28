@@ -81,6 +81,72 @@ func TestBuildStandardNpmEngineInstallSteps(t *testing.T) {
 	}
 }
 
+func TestBuildStandardNpmEngineInstallSteps_RuntimeCooldownOverride(t *testing.T) {
+	t.Run("default cooldown enabled", func(t *testing.T) {
+		steps := BuildStandardNpmEngineInstallSteps(
+			"@github/copilot",
+			string(constants.DefaultCopilotVersion),
+			"Install GitHub Copilot CLI",
+			"copilot",
+			&WorkflowData{},
+		)
+
+		var content strings.Builder
+		for _, step := range steps {
+			content.WriteString(strings.Join(step, "\n"))
+			content.WriteString("\n")
+		}
+
+		if !strings.Contains(content.String(), "NPM_CONFIG_MIN_RELEASE_AGE: '3'") {
+			t.Fatalf("expected default npm cooldown env to be set")
+		}
+	})
+
+	t.Run("runtimes.node.cooldown false disables cooldown", func(t *testing.T) {
+		steps := BuildStandardNpmEngineInstallSteps(
+			"@github/copilot",
+			string(constants.DefaultCopilotVersion),
+			"Install GitHub Copilot CLI",
+			"copilot",
+			&WorkflowData{
+				Runtimes: map[string]any{
+					"node": map[string]any{
+						"cooldown": false,
+					},
+				},
+			},
+		)
+
+		var content strings.Builder
+		for _, step := range steps {
+			content.WriteString(strings.Join(step, "\n"))
+			content.WriteString("\n")
+		}
+		if strings.Contains(content.String(), "NPM_CONFIG_MIN_RELEASE_AGE") {
+			t.Fatalf("expected npm cooldown env to be omitted when runtimes.node.cooldown is false")
+		}
+	})
+}
+
+func TestBuildStandardNpmEngineInstallStepsNoCooldown(t *testing.T) {
+	steps := BuildStandardNpmEngineInstallStepsNoCooldown(
+		"@github/copilot",
+		string(constants.DefaultCopilotVersion),
+		"Install GitHub Copilot CLI",
+		"copilot",
+		&WorkflowData{},
+	)
+
+	var content strings.Builder
+	for _, step := range steps {
+		content.WriteString(strings.Join(step, "\n"))
+		content.WriteString("\n")
+	}
+	if strings.Contains(content.String(), "NPM_CONFIG_MIN_RELEASE_AGE") {
+		t.Fatalf("expected npm cooldown env to be omitted when no-cooldown helper is used")
+	}
+}
+
 func TestBuildStandardNpmEngineInstallSteps_AllEngines(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -181,6 +247,9 @@ func TestGetNpmBinPathSetup(t *testing.T) {
 	if !strings.Contains(pathSetup, "-name bin") {
 		t.Errorf("PATH setup should search for bin directories, got: %s", pathSetup)
 	}
+	if !strings.Contains(pathSetup, "-maxdepth 5") {
+		t.Errorf("PATH setup should search deep enough for setup-node toolcache bins, got: %s", pathSetup)
+	}
 
 	// Should preserve existing PATH
 	if !strings.Contains(pathSetup, "$PATH") {
@@ -221,7 +290,7 @@ func TestGetNpmBinPathSetup_GorootOrdering(t *testing.T) {
 
 	// Simulate the PATH setup with GOROOT pointing to the newer version
 	shellCmd := fmt.Sprintf(
-		`export GOROOT=%q; export PATH="$(find %q -maxdepth 4 -type d -name bin 2>/dev/null | tr '\n' ':')$PATH"; [ -n "$GOROOT" ] && export PATH="$GOROOT/bin:$PATH" || true; go version`,
+		`export GOROOT=%q; export PATH="$(find %q -maxdepth 5 -type d -name bin 2>/dev/null | tr '\n' ':')$PATH"; [ -n "$GOROOT" ] && export PATH="$GOROOT/bin:$PATH" || true; go version`,
 		filepath.Join(tmpDir, "go", "1.25.0", "x64"),
 		tmpDir,
 	)
@@ -249,7 +318,7 @@ func TestGetNpmBinPathSetup_NoGorootDoesNotBreakChain(t *testing.T) {
 	//   GetNpmBinPathSetup() && INSTRUCTION="..." && codex exec ...
 	// When GOROOT is empty, [ -n "$GOROOT" ] is false. Without || true,
 	// the && chain short-circuits and INSTRUCTION is never set.
-	shellCmd := `unset GOROOT; export PATH="$(find /opt/hostedtoolcache /home/runner/work/_tool -maxdepth 4 -type d -name bin 2>/dev/null | tr '\n' ':')$PATH"; [ -n "$GOROOT" ] && export PATH="$GOROOT/bin:$PATH" || true && echo "chain-continued"`
+	shellCmd := `unset GOROOT; export PATH="$(find /opt/hostedtoolcache /home/runner/work/_tool -maxdepth 5 -type d -name bin 2>/dev/null | tr '\n' ':')$PATH"; [ -n "$GOROOT" ] && export PATH="$GOROOT/bin:$PATH" || true && echo "chain-continued"`
 
 	cmd := exec.Command("bash", "-c", shellCmd)
 	output, err := cmd.Output()
@@ -480,6 +549,76 @@ func TestAppendEnvVarLine(t *testing.T) {
 				if strings.Contains(output, notExp) {
 					t.Errorf("Expected result NOT to contain %q\nGot:\n%s", notExp, output)
 				}
+			}
+		})
+	}
+}
+
+func TestNormalizeBashCommand(t *testing.T) {
+	tests := []struct {
+		name            string
+		input           string
+		expectedCmd     string
+		expectedChanged bool
+	}{
+		{
+			name:            "plain command unchanged",
+			input:           "jq",
+			expectedCmd:     "jq",
+			expectedChanged: false,
+		},
+		{
+			name:            "command with space-star suffix is stripped",
+			input:           "jq *",
+			expectedCmd:     "jq",
+			expectedChanged: true,
+		},
+		{
+			name:            "multi-word command with space-star suffix is stripped",
+			input:           "gh issue list *",
+			expectedCmd:     "gh issue list",
+			expectedChanged: true,
+		},
+		{
+			name:            "command with arguments but no wildcard unchanged",
+			input:           "jq . /tmp/file.json",
+			expectedCmd:     "jq . /tmp/file.json",
+			expectedChanged: false,
+		},
+		{
+			name:            "lone star is not stripped (handled as full-wildcard sentinel)",
+			input:           "*",
+			expectedCmd:     "*",
+			expectedChanged: false,
+		},
+		{
+			name:            "colon-star is not stripped (handled as full-wildcard sentinel)",
+			input:           ":*",
+			expectedCmd:     ":*",
+			expectedChanged: false,
+		},
+		{
+			name:            "sed with space-star suffix is stripped",
+			input:           "sed *",
+			expectedCmd:     "sed",
+			expectedChanged: true,
+		},
+		{
+			name:            "awk with space-star suffix is stripped",
+			input:           "awk *",
+			expectedCmd:     "awk",
+			expectedChanged: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotCmd, gotChanged := normalizeBashCommand(tt.input)
+			if gotCmd != tt.expectedCmd {
+				t.Errorf("normalizeBashCommand(%q) cmd = %q, want %q", tt.input, gotCmd, tt.expectedCmd)
+			}
+			if gotChanged != tt.expectedChanged {
+				t.Errorf("normalizeBashCommand(%q) changed = %v, want %v", tt.input, gotChanged, tt.expectedChanged)
 			}
 		})
 	}

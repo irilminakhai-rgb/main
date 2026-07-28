@@ -7,9 +7,9 @@ sidebar:
 
 # Safe Outputs MCP Gateway Specification
 
-**Version**: 1.19.0  
+**Version**: 1.21.0  
 **Status**: Working Draft  
-**Publication Date**: 2026-04-30  
+**Publication Date**: 2026-05-19  
 **Editor**: GitHub Agentic Workflows Team  
 **This Version**: [safe-outputs-specification](/gh-aw/reference/safe-outputs-specification/)  
 **Latest Published Version**: This document
@@ -1612,6 +1612,7 @@ upload-asset:
 create-discussion:
   category: "General"            # Discussion category (name/slug/ID)
   title-prefix: "[Report] "      # Prepend to titles
+  min-body-length: 200           # Optional minimum report body length
   labels: [report, automated]    # Auto-apply labels
   allowed-labels: [...]          # Agent label restrictions
 ```
@@ -1966,6 +1967,17 @@ Test Case 4: Mention Filtering
 
 This section provides complete normative definitions for all safe output types. Each definition includes tool schema, operational semantics, configuration parameters, and security requirements.
 
+### 7.0 Schema and Agent Sync Requirements
+
+When a safe-output MCP tool schema changes (new required field, removed field, renamed field, or semantic contract change), the same pull request **MUST** update:
+
+1. This Section 7 type definition and JSON schema snippet.
+2. The corresponding handler contract in both Go and JavaScript runtime paths, if both runtimes support the type.
+3. Agent-facing prompt/tool examples that rely on the changed fields.
+4. Outcome-evaluation mappings when the change affects evaluable state or identifiers.
+
+Schema-only updates without matching agent/runtime sync updates **MUST NOT** be considered conformant.
+
 ### 7.1 Core Issue Operations
 
 #### Type: create_issue
@@ -2020,6 +2032,7 @@ This section provides complete normative definitions for all safe output types. 
 4. **Label Validation**: Labels must exist in repository; non-existent labels cause failure.
 5. **Issue Field Validation**: Field names/values must match configured repository issue fields; invalid values return actionable errors.
 6. **Cross-Repository**: When `target-repo` configured, created in that repository (must be in `allowed-repos`).
+7. **Temporary ID collision norm**: A temporary ID (`aw_*`) is workflow-run scoped and MUST map to exactly one created object. Reusing the same temporary ID for a different target object in the same run MUST be rejected as ambiguous (`E005`). Reuse that references the same previously-created object is allowed and MUST resolve deterministically to the first mapping.
 
 **Configuration Parameters**:
 
@@ -2103,6 +2116,15 @@ This section provides complete normative definitions for all safe output types. 
 4. **Footer Injection**: Appends footer according to configuration (typically 200-500 characters).
 5. **Cross-Repository**: Supports `target-repo` configuration.
 
+**Status Comment Reuse Extension (`target: "status"`)**:
+
+This extension applies to safe-output processor messages for `add_comment` (including system-generated status updates). It is distinct from the MCP input schema in this section.
+
+1. When `target: "status"` is set and a reusable status comment ID is available, implementations MUST update the existing issue/PR comment instead of creating a new comment.
+2. When `target: "status"` is set but no reusable status comment ID is available, implementations MUST create a new comment.
+3. `target: "status"` and `comment_id` MUST be rejected for discussion comments; they are valid only for issue and pull request comments.
+4. When updating an existing comment through status-comment reuse, implementations SHOULD skip hide-older-comments behavior for that operation.
+
 **Enforced Constraints**:
 
 | Constraint | Limit | Error Code | Example Error Message |
@@ -2116,7 +2138,7 @@ This section provides complete normative definitions for all safe output types. 
 **Configuration Parameters**:
 
 - `max`: Operation limit (default: 1)
-- `target`: Filter by type ("issue", "pull_request", "discussion", "*")
+- `target`: Filter by type ("issue", "pull_request", "discussion", "*"). This configuration field applies to static workflow configuration (`safe-outputs.add-comment.target`) and is distinct from the runtime per-message `target: "status"` extension above.
 - `hide-older-comments`: Hide previous workflow comments
 - `discussions`: Control `discussions:write` permission (default: true)
 - `target-repo`: Cross-repository target
@@ -2220,6 +2242,7 @@ safe-outputs:
 
 - `max`: Operation limit (default: 1)
 - `base-branch`: Target branch
+- `allowed-branches`: Allowed source branch patterns for `branch` tool input
 - `allowed-base-branches`: Allowed base-branch override patterns for per-run `base` tool input
 - `draft`: Draft status
 - `commit-changes`: Auto-commit workspace
@@ -2509,6 +2532,8 @@ This section provides complete definitions for all remaining safe output types. 
 }
 ```
 
+> **Note**: The schema above reflects the default configuration (`allow-body: true`). When `allow-body: false` is configured, the `body` field MUST be removed from the `required` array at compile time and the tool description MUST be amended with the additional constraint: "Closing comments are disabled: do not include a body field."
+
 **Operational Semantics**:
 
 1. **Comment First**: A closing comment is posted before the issue state is changed to `closed`.
@@ -2516,6 +2541,7 @@ This section provides complete definitions for all remaining safe output types. 
 3. **Idempotent Comment**: If the issue is already closed, the closing comment is still posted.
 4. **Cross-Repository**: When `target-repo` is configured, operates on that repository (must be in `allowed-repos`).
 5. **Footer Injection**: Appends attribution footer to the closing comment when configured.
+6. **Body Suppression**: When `allow-body` is `false`, the handler MUST NOT post a closing comment. Any `body` value provided by the agent SHALL be discarded before the close operation is executed. The implementation MUST log a warning if a non-empty `body` value was discarded.
 
 **Configuration Parameters**:
 
@@ -2524,6 +2550,7 @@ This section provides complete definitions for all remaining safe output types. 
 - `allowed-repos`: Cross-repo allowlist
 - `footer`: Footer override
 - `staged`: Staged mode override
+- `allow-body`: Controls whether the agent MAY include a closing comment body. When set to `false`, the handler MUST NOT post a closing comment; any `body` field emitted by the agent SHALL be discarded and the implementation MUST log a warning if a non-empty value was discarded. The `body` field MUST be removed from the MCP tool's `required` array at compile time and the tool description MUST be amended with the constraint "Closing comments are disabled: do not include a body field." Defaults to `true`.
 
 **Security Requirements**:
 
@@ -2654,11 +2681,14 @@ This section provides complete definitions for all remaining safe output types. 
 3. **Footer Injection**: Appends attribution footer to the discussion body when configured.
 4. **Cross-Repository**: When `target-repo` is configured, creates in that repository (must be in `allowed-repos`).
 5. **Temporary ID Support**: Supports `temporary_id` field for referencing before creation.
+6. **Body Length Guard**: When `min-body-length` is configured, discussion creation is rejected if the body is shorter than the configured minimum.
 
 **Configuration Parameters**:
 
 - `max`: Operation limit (default: 1)
 - `category`: Default discussion category
+- `title-prefix`: Prepend to titles
+- `min-body-length`: Minimum required body length (characters, before footer/metadata)
 - `target-repo`: Cross-repository target
 - `allowed-repos`: Cross-repo allowlist
 - `footer`: Footer override
@@ -2789,6 +2819,8 @@ This section provides complete definitions for all remaining safe output types. 
 }
 ```
 
+> **Note**: The schema above reflects the default configuration (`allow-body: true`). When `allow-body: false` is configured, the `body` field MUST be removed from the `required` array at compile time and the tool description MUST be amended with the additional constraint: "Closing comments are disabled: do not include a body field."
+
 **Operational Semantics**:
 
 1. **Comment First**: A closing comment is posted before the discussion state is changed to `closed`.
@@ -2796,6 +2828,7 @@ This section provides complete definitions for all remaining safe output types. 
 3. **Context Resolution**: When `discussion_number` is omitted, resolves from the workflow trigger context.
 4. **Idempotent Comment**: If the discussion is already closed, the closing comment is still posted.
 5. **Cross-Repository**: When `target-repo` is configured, operates on that repository (must be in `allowed-repos`).
+6. **Body Suppression**: When `allow-body` is `false`, the handler MUST NOT post a closing comment. Any `body` value provided by the agent SHALL be discarded before the close operation is executed. The implementation MUST log a warning if a non-empty `body` value was discarded.
 
 **Configuration Parameters**:
 
@@ -2804,6 +2837,7 @@ This section provides complete definitions for all remaining safe output types. 
 - `allowed-repos`: Cross-repo allowlist
 - `footer`: Footer override
 - `staged`: Staged mode override
+- `allow-body`: Controls whether the agent MAY include a closing comment body. When set to `false`, the handler MUST NOT post a closing comment; any `body` field emitted by the agent SHALL be discarded and the implementation MUST log a warning if a non-empty value was discarded. The `body` field MUST be removed from the MCP tool's `required` array at compile time and the tool description MUST be amended with the constraint "Closing comments are disabled: do not include a body field." Defaults to `true`.
 
 **Security Requirements**:
 
@@ -2928,9 +2962,9 @@ This section provides complete definitions for all remaining safe output types. 
 **Configuration Parameters**:
 
 - `max`: Operation limit (default: 1)
-- `required-labels`: Labels that must exist on the pull request
-- `allowed-labels`: Exact label names; at least one pull request label must exactly match when configured
-- `allowed-branches`: Source branch glob patterns
+- `required-labels`: Labels that must ALL be present on the pull request
+- `required-title-prefix`: Title prefix the pull request must start with
+- `allowed-branches`: Source branch glob patterns; the PR's branch must match at least one
 - `target-repo`: Cross-repository target
 - `allowed-repos`: Cross-repository allowlist
 - `staged`: Staged mode override
@@ -3091,6 +3125,8 @@ This section provides complete definitions for all remaining safe output types. 
 **Notes**:
 
 - Higher default max (10) enables resolving multiple threads per review cycle
+- GitHub can reject `resolveReviewThread` with `Resource not accessible by integration` for some `GITHUB_TOKEN` contexts even with `pull-requests: write`; gh-aw treats this specific response as a soft-skip warning for this handler
+- For reliable resolution, configure `safe-outputs.resolve-pull-request-review-thread.github-token` with a token that can resolve review threads in the target repository
 
 ---
 
@@ -4225,7 +4261,77 @@ Operations execute in:
 
 **Error Reporting**: All errors collected; execution summary reports per-type results.
 
-### 10.5 Edge Case Behavior
+### 10.5 Warn-Mode Threat Detection Failure Policy
+
+When threat detection executes in `warn` mode and reports a threat signal for a safe output, implementations MUST apply a type-specific fallback policy before any safe output side effect is committed.
+
+**Requirement WTD1 (Reviewable Annotation)**: For safe output types classified as **Reviewable** in Table WTD-A, implementations MUST convert the output into a review-first artifact that includes all of the following:
+
+1. A prominent caution section:
+
+   > [!CAUTION]
+   > agentic threat detected
+   > Threat detection flagged this output in warn mode. Manual review is REQUIRED before any follow-up automation.
+
+2. A visible threat label string: `agentic threat detected`.
+3. An XML comment marker in emitted markdown content: `<!-- gh-aw-threat-detected -->`.
+
+**Requirement WTD2 (Convertible Fallback)**: For safe output types classified as **Convertible**, implementations MUST transform the operation into the mapped Reviewable type before execution. For this specification, `push_to_pull_request_branch` (also referred to as `update-pull-request-branch`) MUST fall back to `create_pull_request` with the WTD1 caution, label, and XML marker.
+
+**Requirement WTD3 (Non-Reviewable Abort)**: For safe output types classified as **Abort**, implementations MUST NOT apply the original safe output. Implementations MUST activate a threat-detected code path, emit an explicit failure summary, and return a machine-readable threat-detected error outcome.
+
+**Table WTD-A: Warn-Mode Threat Detection Failure Policy by Safe Output Type**
+
+| Safe output type | Warn-mode failure policy |
+|---|---|
+| `create_issue` | Reviewable |
+| `add_comment` | Reviewable |
+| `create_pull_request` | Reviewable |
+| `noop` | Abort |
+| `comment_memory` | Reviewable |
+| `update_issue` | Reviewable |
+| `close_issue` | Abort |
+| `link_sub_issue` | Abort |
+| `create_discussion` | Reviewable |
+| `update_discussion` | Reviewable |
+| `close_discussion` | Abort |
+| `update_pull_request` | Reviewable |
+| `close_pull_request` | Abort |
+| `merge_pull_request` | Abort |
+| `mark_pull_request_as_ready_for_review` | Abort |
+| `push_to_pull_request_branch` | Convertible (`create_pull_request`) |
+| `create_pull_request_review_comment` | Reviewable |
+| `submit_pull_request_review` | Reviewable |
+| `resolve_pull_request_review_thread` | Abort |
+| `reply_to_pull_request_review_comment` | Reviewable |
+| `add_labels` | Abort |
+| `remove_labels` | Abort |
+| `add_reviewer` | Abort |
+| `assign_milestone` | Abort |
+| `assign_to_agent` | Abort |
+| `assign_to_user` | Abort |
+| `unassign_from_user` | Abort |
+| `hide_comment` | Abort |
+| `create_project` | Abort |
+| `update_project` | Abort |
+| `create_project_status_update` | Reviewable |
+| `update_release` | Reviewable |
+| `upload_asset` | Abort |
+| `dispatch_workflow` | Abort |
+| `create_code_scanning_alert` | Reviewable |
+| `autofix_code_scanning_alert` | Abort |
+| `create_agent_session` | Abort |
+| `missing_tool` | Reviewable |
+| `missing_data` | Reviewable |
+| `report_incomplete` | Reviewable |
+
+**Compliance Testing**:
+
+- **T-WTD-001**: Reviewable outputs include CAUTION block, label text `agentic threat detected`, and XML comment marker.
+- **T-WTD-002**: `push_to_pull_request_branch` in warn-mode threat failure is converted to `create_pull_request`.
+- **T-WTD-003**: Abort-class outputs are not applied and produce threat-detected error outcomes.
+
+### 10.6 Edge Case Behavior
 
 This section defines required behavior for unusual or boundary conditions.
 
@@ -4912,6 +5018,29 @@ safe-outputs:
 ---
 
 ## Appendix F: Document History
+
+### Changelog Alignment (Reviewer and Status-Comment Updates)
+
+This specification revision aligns with directly relevant `CHANGELOG.md` entries and with the current reviewer/status-comment PR updates:
+
+- **v0.40.1**: `add_comment` discussion handling was updated to auto-detect discussion context without requiring a `discussion` flag.
+- **v0.40.1**: append-only status comment behavior was documented for smoke workflow execution.
+- **Earlier changelog entry**: status comments were decoupled from default AI reaction behavior; explicit `on.status-comment` configuration is required when status comments are desired.
+- **Earlier changelog entry**: `command` trigger was renamed to `slash_command` with deprecation compatibility.
+
+**Version 1.21.0** (2026-05-19):
+
+- **Added**: `add_comment` status-comment reuse extension semantics in Section 7.1 for `target: "status"` behavior and issue/PR-only restrictions.
+- **Added**: Changelog alignment subsection mapping safe-output/reviewer changelog items to this specification revision.
+- **Updated**: Publication metadata to 1.21.0.
+
+**Version 1.20.0** (2026-05-15):
+
+- **Added**: Section 10.5 warn-mode threat-detection failure policy with mandatory reviewable annotation requirements (`agentic threat detected` caution, label, and XML marker).
+- **Added**: Per-type policy matrix (Table WTD-A) annotating every safe output type as Reviewable, Convertible, or Abort during warn-mode threat failures.
+- **Added**: Normative conversion fallback from `push_to_pull_request_branch` (`update-pull-request-branch`) to `create_pull_request`.
+- **Added**: Compliance tests T-WTD-001 through T-WTD-003 for warn-mode threat-detection failure handling.
+- **Updated**: Publication metadata to 1.20.0.
 
 **Version 1.19.0** (2026-04-30):
 

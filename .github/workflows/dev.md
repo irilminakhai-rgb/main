@@ -1,7 +1,10 @@
 ---
+emoji: "💻"
 on:
   workflow_dispatch:
-  label_command: dev
+  label_command:
+    name: dev
+    strategy: decentralized
   schedule:
     - cron: 'daily around 9:00'  # ~9 AM UTC
 name: Dev
@@ -9,8 +12,8 @@ description: Daily status report for gh-aw project
 timeout-minutes: 30
 strict: false
 engine:
-  id: pi
-  model: copilot/claude-sonnet-4-20250514
+  id: codex
+  model: gpt-5.4
 
 permissions:
   contents: read
@@ -23,7 +26,7 @@ safe-outputs:
     title-prefix: "[Daily Report] "
 
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   github:
     mode: gh-proxy

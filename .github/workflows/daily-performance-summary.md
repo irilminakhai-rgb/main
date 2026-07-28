@@ -1,4 +1,5 @@
 ---
+emoji: "⚡"
 description: Daily project performance summary (90-day window) with trend charts using mcp-scripts
 on:
   schedule: daily
@@ -29,7 +30,7 @@ imports:
   - shared/github-queries-mcp-script.md
 
 
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}

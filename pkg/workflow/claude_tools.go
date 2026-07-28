@@ -8,38 +8,12 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/typeutil"
 )
 
 var claudeToolsLog = logger.New("workflow:claude_tools")
 
-// hasBashWildcardInTools returns true when the neutral tools map grants unrestricted
-// bash access — either because bash is not a list (e.g. bash: true) or because the
-// list contains a "*" or ":*" wildcard entry.
-//
-// When bash is unrestricted the agent can already reach any tool via the shell, so
-// --permission-mode bypassPermissions is safe and produces a smoother headless
-// experience than acceptEdits (which can stall on some non-file-edit permission
-// requests that do not match the acceptEdits auto-approval pattern).
-func hasBashWildcardInTools(tools map[string]any) bool {
-	if tools == nil {
-		return false
-	}
-	bashVal, hasBash := tools["bash"]
-	if !hasBash {
-		return false
-	}
-	// bash: true (non-list value) means unrestricted bash
-	bashCommands, ok := bashVal.([]any)
-	if !ok {
-		return true
-	}
-	for _, cmd := range bashCommands {
-		if cmdStr, ok := cmd.(string); ok && (cmdStr == "*" || cmdStr == ":*") {
-			return true
-		}
-	}
-	return false
-}
+const defaultClaudeTmpWritePath = "/tmp"
 
 // expandNeutralToolsToClaudeTools converts neutral tool names to Claude-specific tool configurations
 func (e *ClaudeEngine) expandNeutralToolsToClaudeTools(tools map[string]any) map[string]any {
@@ -115,7 +89,7 @@ func (e *ClaudeEngine) expandNeutralToolsToClaudeTools(tools map[string]any) map
 		claudeAllowed["WebSearch"] = nil
 	}
 
-	if editTool, hasEdit := tools["edit"]; hasEdit {
+	if editTool, hasEdit := tools["edit"]; hasEdit && !isExplicitlyDisabledTool(editTool) {
 		// edit -> Edit, MultiEdit, NotebookEdit, Write
 		claudeAllowed["Edit"] = nil
 		claudeAllowed["MultiEdit"] = nil
@@ -144,6 +118,11 @@ func (e *ClaudeEngine) expandNeutralToolsToClaudeTools(tools map[string]any) map
 	return result
 }
 
+func isExplicitlyDisabledTool(tool any) bool {
+	enabled, ok := tool.(bool)
+	return ok && !enabled
+}
+
 // computeAllowedClaudeToolsString generates the tool specification string for Claude's --allowed-tools flag.
 //
 // Why --allowed-tools instead of --tools (introduced in v2.0.31)?
@@ -162,7 +141,8 @@ func (e *ClaudeEngine) expandNeutralToolsToClaudeTools(tools map[string]any) map
 // user-visible tools map but must be explicitly added to --allowed-tools when
 // --permission-mode acceptEdits is in use, because acceptEdits actually enforces the
 // allowlist (unlike bypassPermissions which silently ignores it).
-func (e *ClaudeEngine) computeAllowedClaudeToolsString(tools map[string]any, safeOutputs *SafeOutputsConfig, cacheMemoryConfig *CacheMemoryConfig, mcpScripts *MCPScriptsConfig) string {
+// Panics if callers pass a Claude-specific tools section instead of neutral tools.
+func (e *ClaudeEngine) computeAllowedClaudeToolsString(tools map[string]any, safeOutputs *SafeOutputsConfig, cacheMemoryConfig *CacheMemoryConfig, mcpScripts *MCPScriptsConfig, sandboxConfig *SandboxConfig) string {
 	claudeToolsLog.Print("Computing allowed Claude tools string")
 
 	// Initialize tools map if nil
@@ -173,7 +153,7 @@ func (e *ClaudeEngine) computeAllowedClaudeToolsString(tools map[string]any, saf
 	// Enforce that only neutral tools are provided - fail if claude section is present
 	if _, hasClaudeSection := tools["claude"]; hasClaudeSection {
 		claudeToolsLog.Print("ERROR: Claude section found in input tools, should only contain neutral tools")
-		panic("computeAllowedClaudeToolsString should only receive neutral tools, not claude section tools")
+		panic("BUG: computeAllowedClaudeToolsString should only receive neutral tools, not claude section tools")
 	}
 
 	// Convert neutral tools to Claude-specific tools
@@ -242,52 +222,50 @@ func (e *ClaudeEngine) computeAllowedClaudeToolsString(tools map[string]any, saf
 	var allowedTools []string
 
 	// Process claude-specific tools from the claude section (new format only)
-	if claudeSection, hasClaudeSection := tools["claude"]; hasClaudeSection {
-		if claudeConfig, ok := claudeSection.(map[string]any); ok {
-			if allowed, hasAllowed := claudeConfig["allowed"]; hasAllowed {
-				// In the new format, allowed is a map where keys are tool names
-				if allowedMap, ok := allowed.(map[string]any); ok {
-					for toolName, toolValue := range allowedMap {
-						if toolName == "Bash" {
-							// Handle Bash tool with specific commands
-							if bashCommands, ok := toolValue.([]any); ok {
-								// Check for :* wildcard first - if present, ignore all other bash commands
-								for _, cmd := range bashCommands {
-									if cmdStr, ok := cmd.(string); ok {
-										if cmdStr == ":*" {
-											// :* means allow all bash and ignore other commands
-											allowedTools = append(allowedTools, "Bash")
-											goto nextClaudeTool
-										}
-									}
-								}
-								// Process the allowed bash commands (no :* found)
-								for _, cmd := range bashCommands {
-									if cmdStr, ok := cmd.(string); ok {
-										if cmdStr == "*" {
-											// Wildcard means allow all bash
-											allowedTools = append(allowedTools, "Bash")
-											goto nextClaudeTool
-										}
-									}
-								}
-								// Add individual bash commands with Bash() prefix
-								for _, cmd := range bashCommands {
-									if cmdStr, ok := cmd.(string); ok {
-										allowedTools = append(allowedTools, fmt.Sprintf("Bash(%s)", cmdStr))
-									}
-								}
-							} else {
-								// Bash with no specific commands or null value - allow all bash
+	claudeConfig, ok := typeutil.LookupMap(tools, "claude")
+	if ok {
+		allowedMap, ok := typeutil.LookupMap(claudeConfig, "allowed")
+		if ok {
+			// In the new format, allowed is a map where keys are tool names
+			for toolName, toolValue := range allowedMap {
+				if toolName == "Bash" {
+					// Handle Bash tool with specific commands
+					if bashCommands, ok := toolValue.([]any); ok {
+						// Check for :* wildcard first - if present, ignore all other bash commands
+						for _, cmd := range bashCommands {
+							if cmdStr, ok := cmd.(string); ok && cmdStr == ":*" {
+								// :* means allow all bash and ignore other commands
 								allowedTools = append(allowedTools, "Bash")
+								goto nextClaudeTool
 							}
-						} else if strings.HasPrefix(toolName, strings.ToUpper(toolName[:1])) {
-							// Tool name starts with uppercase letter - regular Claude tool
-							allowedTools = append(allowedTools, toolName)
 						}
-					nextClaudeTool:
+						// Process the allowed bash commands (no :* found)
+						for _, cmd := range bashCommands {
+							if cmdStr, ok := cmd.(string); ok && cmdStr == "*" {
+								// Wildcard means allow all bash
+								allowedTools = append(allowedTools, "Bash")
+								goto nextClaudeTool
+							}
+						}
+						// Add individual bash commands with Bash() prefix
+						for _, cmd := range bashCommands {
+							if cmdStr, ok := cmd.(string); ok {
+								// Normalize trailing " *" wildcard (e.g. "jq *" → "jq") so that
+								// all engines emit the canonical prefix form (Bash(jq)) regardless
+								// of whether the command was written with or without the wildcard.
+								normalized, _ := normalizeBashCommand(cmdStr)
+								allowedTools = append(allowedTools, fmt.Sprintf("Bash(%s)", normalized))
+							}
+						}
+					} else {
+						// Bash with no specific commands or null value - allow all bash
+						allowedTools = append(allowedTools, "Bash")
 					}
+				} else if strings.HasPrefix(toolName, strings.ToUpper(toolName[:1])) {
+					// Tool name starts with uppercase letter - regular Claude tool
+					allowedTools = append(allowedTools, toolName)
 				}
+			nextClaudeTool:
 			}
 		}
 	}
@@ -437,6 +415,46 @@ func (e *ClaudeEngine) computeAllowedClaudeToolsString(tools map[string]any, saf
 		}
 	}
 
+	// Grant path-scoped file tool access for sandbox writable paths.
+	// Claude workflows should always be able to use /tmp even when not explicitly
+	// listed in sandbox.agent.config.filesystem.allowWrite.
+	if sandboxConfig != nil {
+		writablePaths := []string{defaultClaudeTmpWritePath}
+		if sandboxConfig.Agent != nil && sandboxConfig.Agent.Config != nil && sandboxConfig.Agent.Config.Filesystem != nil {
+			writablePaths = append(writablePaths, sandboxConfig.Agent.Config.Filesystem.AllowWrite...)
+		}
+		seenPatterns := make(map[string]struct{}, len(writablePaths))
+		for _, writablePath := range writablePaths {
+			path := strings.TrimSpace(writablePath)
+			if path == "" {
+				continue
+			}
+			// Claude path-scoped tool permissions must be absolute.
+			if !strings.HasPrefix(path, "/") {
+				continue
+			}
+			pattern := path
+			// Treat plain directory paths as "directory contents" grants to mirror cache-memory behavior.
+			if !strings.ContainsAny(pattern, "*?[]{}") {
+				pattern = strings.TrimRight(pattern, "/") + "/*"
+			}
+			if _, seen := seenPatterns[pattern]; seen {
+				continue
+			}
+			seenPatterns[pattern] = struct{}{}
+			for _, toolPattern := range []string{
+				fmt.Sprintf("Read(%s)", pattern),
+				fmt.Sprintf("Write(%s)", pattern),
+				fmt.Sprintf("Edit(%s)", pattern),
+				fmt.Sprintf("MultiEdit(%s)", pattern),
+			} {
+				if !slices.Contains(allowedTools, toolPattern) {
+					allowedTools = append(allowedTools, toolPattern)
+				}
+			}
+		}
+	}
+
 	// Handle SafeOutputs: grant access to all safe-outputs MCP tools and Write permission.
 	// The safeoutputs MCP server is started whenever safe-outputs is configured; with
 	// --permission-mode acceptEdits its tools must be explicitly listed in --allowed-tools
@@ -462,6 +480,21 @@ func (e *ClaudeEngine) computeAllowedClaudeToolsString(tools map[string]any, saf
 	// --permission-mode acceptEdits its tools must be explicitly listed in --allowed-tools.
 	if HasMCPScripts(mcpScripts) {
 		allowedTools = append(allowedTools, "mcp__"+string(constants.MCPScriptsMCPServerID))
+	}
+
+	// Deduplicate tools before sorting/joining to avoid duplicate Bash(...) entries
+	// when equivalent wildcard/non-wildcard bash commands normalize to the same form.
+	if len(allowedTools) > 1 {
+		seen := make(map[string]struct{}, len(allowedTools))
+		deduped := make([]string, 0, len(allowedTools))
+		for _, tool := range allowedTools {
+			if _, ok := seen[tool]; ok {
+				continue
+			}
+			seen[tool] = struct{}{}
+			deduped = append(deduped, tool)
+		}
+		allowedTools = deduped
 	}
 
 	// Sort the allowed tools alphabetically for consistent output

@@ -71,6 +71,11 @@ type importAccumulator struct {
 	// First engine.model found in imports that have no engine.id (first-wins strategy).
 	// These express a model preference without selecting a specific engine.
 	mergedEngineModel string
+	// First top-level max-runs / max-effective-tokens found across imports (first-wins).
+	// Values are stored as JSON-encoded raw values so numeric literals and strings
+	// round-trip consistently through import processing.
+	mergedMaxRuns            string
+	mergedMaxEffectiveTokens string
 	// Best-effort sub-agent frontmatter warnings collected during BFS traversal.
 	warnings []string
 }
@@ -93,138 +98,17 @@ func newImportAccumulator() *importAccumulator {
 // and accumulates the results. Handles tools, engines, mcp-servers, safe-outputs,
 // mcp-scripts, steps, runtimes, services, network, permissions, secret-masking, bots,
 // skip-roles, skip-bots, pre-steps, pre-agent-steps, post-steps, labels, cache, and features.
+// The work is delegated to focused helper methods, each handling one logical phase.
 func (acc *importAccumulator) extractAllImportFields(content []byte, item importQueueItem, visited map[string]bool) error {
-	log.Printf("Extracting all import fields: path=%s, section=%s, inputs=%d, content_size=%d bytes", item.fullPath, item.sectionName, len(item.inputs), len(content))
+	parserLog.Printf("Extracting all import fields: path=%s, section=%s, inputs=%d, content_size=%d bytes", item.fullPath, item.sectionName, len(item.inputs), len(content))
 
-	// Parse frontmatter once from the original content. This parse is reused for
-	// import-schema default extraction and schema validation, avoiding redundant YAML parsing.
-	// For builtin files we use the process-level cache.
-	origContent := string(content)
-	var origParsed *FrontmatterResult
-	var origParseErr error
-	if strings.HasPrefix(item.fullPath, BuiltinPathPrefix) {
-		origParsed, origParseErr = ExtractFrontmatterFromBuiltinFile(item.fullPath, content)
-	} else {
-		origParsed, origParseErr = ExtractFrontmatterFromContent(origContent)
-	}
-	var origFm map[string]any
-	if origParseErr == nil {
-		origFm = origParsed.Frontmatter
-	} else {
-		origFm = make(map[string]any)
+	// Phase 1: Parse, apply defaults, substitute inputs, extract tools and markdown.
+	origFm, fm, err := acc.prepareFrontmatter(content, item, visited)
+	if err != nil {
+		return err
 	}
 
-	// Apply import-schema defaults before any YAML or markdown processing, even when no
-	// explicit 'with:' inputs were provided by the importing workflow. This enables
-	// ${{ github.aw.import-inputs.* }} expressions in the imported workflow's frontmatter
-	// fields (engine, safe-outputs, tools, runtimes, etc.) and markdown body to resolve
-	// to their declared default values rather than remaining as literal strings.
-	// Array and map values are serialized as JSON so they produce valid YAML inline syntax.
-	// We reuse the already-parsed frontmatter to avoid a second YAML parse.
-	inputsWithDefaults := applyImportSchemaDefaultsFromFrontmatter(origFm, item.inputs)
-	rawContent := origContent
-	if len(inputsWithDefaults) > 0 {
-		rawContent = substituteImportInputsInContent(origContent, inputsWithDefaults)
-		// Add resolved defaults to acc.importInputs so the compile-time markdown
-		// substitution pass (generatePrompt) also has access to them.
-		maps.Copy(acc.importInputs, inputsWithDefaults)
-	}
-	wasSubstituted := rawContent != origContent
-
-	// Best-effort: detect and validate inline sub-agent frontmatter in the imported file.
-	// Unknown fields in sub-agent frontmatter blocks are surfaced as advisory warnings.
-	// Validation failures never abort the import — they are accumulated for later display.
-	//
-	// When content was NOT substituted we reuse origParsed.Markdown (already parsed above)
-	// to avoid a redundant YAML parse. When content was substituted we pass the full
-	// substituted content so ValidateInlineSubAgentsFrontmatter can extract the body itself.
-	var bodyForValidation string
-	if !wasSubstituted && origParseErr == nil {
-		bodyForValidation = origParsed.Markdown
-	}
-	var agentWarnings []string
-	if bodyForValidation != "" {
-		agentWarnings = ValidateInlineSubAgentsInBody(bodyForValidation)
-	} else {
-		agentWarnings = ValidateInlineSubAgentsFrontmatter(rawContent)
-	}
-	for _, w := range agentWarnings {
-		msg := fmt.Sprintf("import '%s': %s", item.importPath, w)
-		acc.warnings = append(acc.warnings, msg)
-		log.Printf("%s", msg)
-	}
-
-	// Extract tools from imported file.
-	// When content was modified by substitution (either explicit inputs or schema defaults),
-	// we use the already-substituted content (to pick up any ${{ github.aw.import-inputs.* }}
-	// expressions in the tools/mcp-servers frontmatter) rather than re-reading the original file.
-	var toolsContent string
-	if wasSubstituted {
-		var err error
-		toolsContent, err = extractToolsFromContent(rawContent)
-		if err != nil {
-			return fmt.Errorf("failed to extract tools from '%s': %w", item.fullPath, err)
-		}
-	} else {
-		var err error
-		toolsContent, err = processIncludedFileWithVisited(item.fullPath, item.sectionName, true, visited)
-		if err != nil {
-			return fmt.Errorf("failed to process imported file '%s': %w", item.fullPath, err)
-		}
-	}
-	acc.toolsBuilder.WriteString(toolsContent + "\n")
-
-	// Track import path for runtime-import macro generation (only if no substitution happened).
-	// Imports with substituted inputs (explicit or via schema defaults) must be inlined for
-	// compile-time substitution so that ${{ github.aw.import-inputs.* }} expressions are resolved.
-	// Builtin paths (@builtin:…) are pure configuration — they carry no user-visible
-	// prompt content and must not generate runtime-import macros.
-	importRelPath := computeImportRelPath(item.fullPath, item.importPath)
-
-	if !wasSubstituted && !strings.HasPrefix(importRelPath, BuiltinPathPrefix) {
-		// No substitution happened and not a builtin - use runtime-import macro
-		acc.importPaths = append(acc.importPaths, importRelPath)
-		log.Printf("Added import path for runtime-import: %s", importRelPath)
-	} else if wasSubstituted {
-		// Content was modified by substitution - inline for compile-time substitution.
-		// Extract markdown from the already-substituted content so that import-inputs
-		// expressions embedded in the markdown body are resolved here.
-		log.Printf("Import %s has substituted inputs - will be inlined for compile-time substitution", importRelPath)
-		markdownContent, err := ExtractMarkdownContent(rawContent)
-		if err != nil {
-			return fmt.Errorf("failed to extract markdown from imported file '%s': %w", item.fullPath, err)
-		}
-		if markdownContent != "" {
-			acc.markdownBuilder.WriteString(markdownContent)
-			// Add blank line separator between imported files
-			if !strings.HasSuffix(markdownContent, "\n\n") {
-				if strings.HasSuffix(markdownContent, "\n") {
-					acc.markdownBuilder.WriteString("\n")
-				} else {
-					acc.markdownBuilder.WriteString("\n\n")
-				}
-			}
-		}
-	}
-
-	// Parse frontmatter from the (possibly substituted) content for field extraction.
-	// All subsequent field extractions use this pre-parsed result.
-	// When substitution changed the content, reparse from rawContent so that all
-	// frontmatter fields (runtimes, mcp-servers, engine, safe-outputs, etc.) reflect
-	// the resolved values. When content is unchanged we reuse origFm, which was already
-	// parsed above — for builtin files the cache also applies.
-	var fm map[string]any
-	if wasSubstituted {
-		if reparsed, rerr := ExtractFrontmatterFromContent(rawContent); rerr == nil {
-			fm = reparsed.Frontmatter
-		} else {
-			fm = make(map[string]any)
-		}
-	} else {
-		fm = origFm
-	}
-
-	// Validate 'with'/'inputs' values against the imported workflow's 'import-schema' (if present).
+	// Phase 2: Validate 'with'/'inputs' values against the imported workflow's 'import-schema'.
 	// Always use the ORIGINAL (unsubstituted) frontmatter for schema lookup so the import-schema
 	// declaration itself is not affected by expression substitution.
 	if _, hasSchema := origFm["import-schema"]; hasSchema {
@@ -233,246 +117,433 @@ func (acc *importAccumulator) extractAllImportFields(content []byte, item import
 		}
 	}
 
-	// Extract engines from imported file.
-	// Engine configs with only `mcp` sub-keys (no `id` or `runtime`) are not counted
-	// as engine specifications — they only carry MCP gateway settings. This prevents
-	// "multiple engine fields" errors when a shared workflow declares engine.mcp.*
-	// without specifying an engine ID.
-	if engineVal, hasEngine := fm["engine"]; hasEngine {
-		log.Printf("Found engine config in import: %s", item.fullPath)
+	// Phase 3: Extract engine configuration (id, runtime, mcp timeouts, model preference).
+	acc.extractEngineConfig(fm, item.fullPath)
 
-		switch v := engineVal.(type) {
-		case string:
-			// String engine (e.g. "copilot") — always counts as an engine spec.
+	// Phase 4: Extract scalar and builder-based configuration fields.
+	acc.extractConfigFields(fm, item.fullPath)
+
+	// Phase 5: Extract activation, authentication, and access-control fields.
+	acc.extractActivationFields(fm, item)
+
+	// Phase 6: Extract step, job, and environment fields.
+	if err := acc.extractStepAndJobFields(fm, item.importPath); err != nil {
+		return err
+	}
+
+	// Phase 7: Extract feature flags, model aliases, run-install-scripts, and observability.
+	acc.extractFeatureAndObservabilityFields(fm, item.fullPath)
+
+	return nil
+}
+
+// prepareFrontmatter handles the parse → defaults → substitution → re-parse pipeline for
+// a single imported file. It parses the original content, applies import-schema defaults,
+// substitutes import-inputs expressions in the raw content, extracts tools and markdown
+// (handling the substituted vs. unsubstituted cases), and re-parses the possibly-modified
+// frontmatter for use in subsequent field extractions.
+//
+// Side effects: acc.toolsBuilder, acc.markdownBuilder, acc.importPaths, acc.warnings,
+// acc.importInputs.
+//
+// Returns: origFm (parsed from unsubstituted content, used for schema validation),
+// fm (parsed from possibly-substituted content, used for all field extraction), and
+// any error that should abort processing for this import.
+func (acc *importAccumulator) prepareFrontmatter(content []byte, item importQueueItem, visited map[string]bool) (origFm, fm map[string]any, err error) {
+	origContent := string(content)
+	origParsed, origParseErr := parseOriginalFrontmatter(content, item.fullPath, origContent)
+	origFm = frontmatterMapOrEmpty(origParsed, origParseErr)
+	rawContent, wasSubstituted := acc.applyImportDefaultsToContent(origContent, origFm, item.inputs)
+	acc.collectInlineSubAgentWarnings(item.importPath, rawContent, wasSubstituted, origParsed, origParseErr)
+	toolsContent, err := acc.extractToolsContent(rawContent, item, visited, wasSubstituted)
+	if err != nil {
+		return nil, nil, err
+	}
+	acc.toolsBuilder.WriteString(toolsContent + "\n")
+	importRelPath := computeImportRelPath(item.fullPath, item.importPath)
+	if err := acc.trackRuntimeOrInlineImport(item.fullPath, importRelPath, rawContent, wasSubstituted); err != nil {
+		return nil, nil, err
+	}
+
+	fm = parseFrontmatterForExtraction(rawContent, wasSubstituted, origFm)
+	return origFm, fm, nil
+}
+
+func parseOriginalFrontmatter(content []byte, fullPath, origContent string) (*FrontmatterResult, error) {
+	if strings.HasPrefix(fullPath, BuiltinPathPrefix) {
+		return ExtractFrontmatterFromBuiltinFile(fullPath, content)
+	}
+	return ExtractFrontmatterFromContent(origContent)
+}
+
+func frontmatterMapOrEmpty(result *FrontmatterResult, parseErr error) map[string]any {
+	if parseErr != nil {
+		return make(map[string]any)
+	}
+	return result.Frontmatter
+}
+
+func (acc *importAccumulator) applyImportDefaultsToContent(origContent string, origFm, inputs map[string]any) (string, bool) {
+	inputsWithDefaults := applyImportSchemaDefaultsFromFrontmatter(origFm, inputs)
+	if len(inputsWithDefaults) == 0 {
+		return origContent, false
+	}
+	maps.Copy(acc.importInputs, inputsWithDefaults)
+	rawContent := substituteImportInputsInContent(origContent, inputsWithDefaults)
+	return rawContent, rawContent != origContent
+}
+
+func (acc *importAccumulator) collectInlineSubAgentWarnings(importPath, rawContent string, wasSubstituted bool, origParsed *FrontmatterResult, origParseErr error) {
+	var bodyForValidation string
+	if !wasSubstituted && origParseErr == nil {
+		bodyForValidation = origParsed.Markdown
+	}
+	agentWarnings := validateSubAgentFrontmatterWarnings(bodyForValidation, rawContent)
+	for _, w := range agentWarnings {
+		msg := fmt.Sprintf("import '%s': %s", importPath, w)
+		acc.warnings = append(acc.warnings, msg)
+		parserLog.Printf("%s", msg)
+	}
+}
+
+func validateSubAgentFrontmatterWarnings(bodyForValidation, rawContent string) []string {
+	if bodyForValidation != "" {
+		return ValidateInlineSubAgentsInBody(bodyForValidation)
+	}
+	return ValidateInlineSubAgentsFrontmatter(rawContent)
+}
+
+func (acc *importAccumulator) extractToolsContent(rawContent string, item importQueueItem, visited map[string]bool, wasSubstituted bool) (string, error) {
+	if wasSubstituted {
+		toolsContent, err := extractToolsFromContent(rawContent)
+		if err != nil {
+			return "", fmt.Errorf("failed to extract tools from '%s': %w", item.fullPath, err)
+		}
+		return toolsContent, nil
+	}
+	toolsContent, err := processIncludedFileWithVisited(item.fullPath, item.sectionName, true, visited)
+	if err != nil {
+		return "", fmt.Errorf("failed to process imported file '%s': %w", item.fullPath, err)
+	}
+	return toolsContent, nil
+}
+
+func (acc *importAccumulator) trackRuntimeOrInlineImport(fullPath, importRelPath, rawContent string, wasSubstituted bool) error {
+	if !wasSubstituted && !strings.HasPrefix(importRelPath, BuiltinPathPrefix) {
+		acc.importPaths = append(acc.importPaths, importRelPath)
+		parserLog.Printf("Added import path for runtime-import: %s", importRelPath)
+		return nil
+	}
+	if !wasSubstituted {
+		return nil
+	}
+	parserLog.Printf("Import %s has substituted inputs - will be inlined for compile-time substitution", importRelPath)
+	markdownContent, err := ExtractMarkdownContent(rawContent)
+	if err != nil {
+		return fmt.Errorf("failed to extract markdown from imported file '%s': %w", fullPath, err)
+	}
+	appendMarkdownWithSeparator(&acc.markdownBuilder, markdownContent)
+	return nil
+}
+
+func appendMarkdownWithSeparator(builder *strings.Builder, markdownContent string) {
+	if markdownContent == "" {
+		return
+	}
+	builder.WriteString(markdownContent)
+	if strings.HasSuffix(markdownContent, "\n\n") {
+		return
+	}
+	if strings.HasSuffix(markdownContent, "\n") {
+		builder.WriteString("\n")
+		return
+	}
+	builder.WriteString("\n\n")
+}
+
+func parseFrontmatterForExtraction(rawContent string, wasSubstituted bool, origFm map[string]any) map[string]any {
+	if !wasSubstituted {
+		return origFm
+	}
+	reparsed, err := ExtractFrontmatterFromContent(rawContent)
+	if err != nil {
+		return make(map[string]any)
+	}
+	return reparsed.Frontmatter
+}
+
+// extractEngineConfig extracts engine-related settings from the imported frontmatter map
+// and accumulates them. Engine configs with only `mcp` sub-keys (no `id` or `runtime`)
+// are not counted as engine specifications — they carry MCP gateway settings only.
+//
+// Side effects: acc.engines, acc.mergedEngineMCPToolTimeout,
+// acc.mergedEngineMCPSessionTimeout, acc.mergedEngineModel.
+func (acc *importAccumulator) extractEngineConfig(fm map[string]any, fullPath string) {
+	engineVal, hasEngine := fm["engine"]
+	if !hasEngine {
+		return
+	}
+	parserLog.Printf("Found engine config in import: %s", fullPath)
+
+	switch v := engineVal.(type) {
+	case string:
+		// String engine (e.g. "copilot") — always counts as an engine spec.
+		if engineJSON, merr := json.Marshal(v); merr == nil {
+			acc.engines = append(acc.engines, string(engineJSON))
+		}
+	case map[string]any:
+		// Object engine — extract engine.mcp.* settings first, then decide
+		// whether to add to engines based on whether an engine ID is present.
+		if mcpVal, hasMCP := v["mcp"]; hasMCP {
+			if mcpMap, ok := mcpVal.(map[string]any); ok {
+				// Extract tool-timeout (first-wins across all imports)
+				if acc.mergedEngineMCPToolTimeout == "" {
+					if ttStr, ok := mcpMap["tool-timeout"].(string); ok && ttStr != "" {
+						acc.mergedEngineMCPToolTimeout = ttStr
+						parserLog.Printf("Extracted engine.mcp.tool-timeout from import %s: %s", fullPath, ttStr)
+					}
+				}
+				// Extract session-timeout (first-wins across all imports)
+				if acc.mergedEngineMCPSessionTimeout == "" {
+					if stStr, ok := mcpMap["session-timeout"].(string); ok && stStr != "" {
+						acc.mergedEngineMCPSessionTimeout = stStr
+						parserLog.Printf("Extracted engine.mcp.session-timeout from import %s: %s", fullPath, stStr)
+					}
+				}
+			}
+		}
+		// Only add to engines list if this config specifies an actual engine
+		// (i.e. it carries an 'id' or 'runtime' field). Configs with only
+		// 'model' or 'mcp' settings are preferences, not engine selections,
+		// and must not trigger the "multiple engine fields" validation error.
+		_, hasID := v["id"]
+		_, hasRuntime := v["runtime"]
+		if hasID || hasRuntime {
 			if engineJSON, merr := json.Marshal(v); merr == nil {
 				acc.engines = append(acc.engines, string(engineJSON))
 			}
-		case map[string]any:
-			// Object engine — extract engine.mcp.* settings first, then decide
-			// whether to add to engines based on whether an engine ID is present.
-			if mcpVal, hasMCP := v["mcp"]; hasMCP {
-				if mcpMap, ok := mcpVal.(map[string]any); ok {
-					// Extract tool-timeout (first-wins across all imports)
-					if acc.mergedEngineMCPToolTimeout == "" {
-						if ttStr, ok := mcpMap["tool-timeout"].(string); ok && ttStr != "" {
-							acc.mergedEngineMCPToolTimeout = ttStr
-							log.Printf("Extracted engine.mcp.tool-timeout from import %s: %s", item.fullPath, ttStr)
-						}
-					}
-					// Extract session-timeout (first-wins across all imports)
-					if acc.mergedEngineMCPSessionTimeout == "" {
-						if stStr, ok := mcpMap["session-timeout"].(string); ok && stStr != "" {
-							acc.mergedEngineMCPSessionTimeout = stStr
-							log.Printf("Extracted engine.mcp.session-timeout from import %s: %s", item.fullPath, stStr)
-						}
-					}
+		} else {
+			// No engine ID or runtime — this is a model/MCP-only preference.
+			// Extract the model hint (first-wins) so it can be applied to the
+			// resolved engine after all imports are processed.
+			if modelStr, ok := v["model"].(string); ok && modelStr != "" {
+				if acc.mergedEngineModel == "" {
+					acc.mergedEngineModel = modelStr
+					parserLog.Printf("Extracted engine.model preference from import %s: %s", fullPath, modelStr)
 				}
 			}
-			// Only add to engines list if this config specifies an actual engine
-			// (i.e. it carries an 'id' or 'runtime' field). Configs with only
-			// 'model' or 'mcp' settings are preferences, not engine selections,
-			// and must not trigger the "multiple engine fields" validation error.
-			_, hasID := v["id"]
-			_, hasRuntime := v["runtime"]
-			if hasID || hasRuntime {
-				if engineJSON, merr := json.Marshal(v); merr == nil {
-					acc.engines = append(acc.engines, string(engineJSON))
-				}
-			} else {
-				// No engine ID or runtime — this is a model/MCP-only preference.
-				// Extract the model hint (first-wins) so it can be applied to the
-				// resolved engine after all imports are processed.
-				if modelStr, ok := v["model"].(string); ok && modelStr != "" {
-					if acc.mergedEngineModel == "" {
-						acc.mergedEngineModel = modelStr
-						log.Printf("Extracted engine.model preference from import %s: %s", item.fullPath, modelStr)
-					}
-				}
-			}
-		default:
-			// Unexpected type — marshal and add to preserve existing behavior.
-			if engineJSON, merr := json.Marshal(engineVal); merr == nil {
-				acc.engines = append(acc.engines, string(engineJSON))
-			}
+		}
+	default:
+		// Unexpected type — marshal and add to preserve existing behavior.
+		if engineJSON, merr := json.Marshal(engineVal); merr == nil {
+			acc.engines = append(acc.engines, string(engineJSON))
+		}
+	}
+}
+
+// extractConfigFields extracts scalar and builder-based configuration fields from the
+// frontmatter map and writes them into the appropriate accumulator builders and slices.
+//
+// Side effects: acc.mergedMaxRuns, acc.mergedMaxEffectiveTokens, acc.mcpServersBuilder,
+// acc.safeOutputs, acc.mcpScripts, acc.stepsBuilder, acc.runtimesBuilder,
+// acc.servicesBuilder, acc.networkBuilder, acc.permissionsBuilder,
+// acc.secretMaskingBuilder.
+func (acc *importAccumulator) extractConfigFields(fm map[string]any, fullPath string) {
+	// Extract max-runs (first-wins across imports).
+	if acc.mergedMaxRuns == "" {
+		if maxRunsJSON, merr := extractFieldJSONFromMap(fm, "max-runs", ""); merr == nil &&
+			maxRunsJSON != "" && maxRunsJSON != "null" {
+			acc.mergedMaxRuns = maxRunsJSON
+			parserLog.Printf("Extracted max-runs from import: %s", fullPath)
 		}
 	}
 
-	// Extract mcp-servers from imported file
-	mcpServersContent, err := extractFieldJSONFromMap(fm, "mcp-servers", "{}")
-	if err == nil && mcpServersContent != "" && mcpServersContent != "{}" {
+	// Extract max-effective-tokens (first-wins across imports).
+	if acc.mergedMaxEffectiveTokens == "" {
+		if maxTokensJSON, merr := extractFieldJSONFromMap(fm, "max-effective-tokens", ""); merr == nil &&
+			maxTokensJSON != "" && maxTokensJSON != "null" {
+			acc.mergedMaxEffectiveTokens = maxTokensJSON
+			parserLog.Printf("Extracted max-effective-tokens from import: %s", fullPath)
+		}
+	}
+
+	if mcpServersContent, err := extractFieldJSONFromMap(fm, "mcp-servers", "{}"); err == nil && mcpServersContent != "" && mcpServersContent != "{}" {
 		acc.mcpServersBuilder.WriteString(mcpServersContent + "\n")
 	}
 
-	// Extract safe-outputs from imported file
-	safeOutputsContent, err := extractFieldJSONFromMap(fm, "safe-outputs", "{}")
-	if err == nil && safeOutputsContent != "" && safeOutputsContent != "{}" {
+	if safeOutputsContent, err := extractFieldJSONFromMap(fm, "safe-outputs", "{}"); err == nil && safeOutputsContent != "" && safeOutputsContent != "{}" {
 		acc.safeOutputs = append(acc.safeOutputs, safeOutputsContent)
 	}
 
-	// Extract mcp-scripts from imported file
-	mcpScriptsContent, err := extractFieldJSONFromMap(fm, "mcp-scripts", "{}")
-	if err == nil && mcpScriptsContent != "" && mcpScriptsContent != "{}" {
+	if mcpScriptsContent, err := extractFieldJSONFromMap(fm, "mcp-scripts", "{}"); err == nil && mcpScriptsContent != "" && mcpScriptsContent != "{}" {
 		acc.mcpScripts = append(acc.mcpScripts, mcpScriptsContent)
 	}
 
-	// Extract steps from imported file
-	stepsContent, err := extractYAMLFieldFromMap(fm, "steps")
-	if err == nil && stepsContent != "" {
+	if stepsContent, err := extractYAMLFieldFromMap(fm, "steps"); err == nil && stepsContent != "" {
 		acc.stepsBuilder.WriteString(stepsContent + "\n")
 	}
 
-	// Extract runtimes from imported file
-	runtimesContent, err := extractFieldJSONFromMap(fm, "runtimes", "{}")
-	if err == nil && runtimesContent != "" && runtimesContent != "{}" {
+	if runtimesContent, err := extractFieldJSONFromMap(fm, "runtimes", "{}"); err == nil && runtimesContent != "" && runtimesContent != "{}" {
 		acc.runtimesBuilder.WriteString(runtimesContent + "\n")
 	}
 
-	// Extract services from imported file
-	servicesContent, err := extractYAMLFieldFromMap(fm, "services")
-	if err == nil && servicesContent != "" {
+	if servicesContent, err := extractYAMLFieldFromMap(fm, "services"); err == nil && servicesContent != "" {
 		acc.servicesBuilder.WriteString(servicesContent + "\n")
 	}
 
-	// Extract network from imported file
-	networkContent, err := extractFieldJSONFromMap(fm, "network", "{}")
-	if err == nil && networkContent != "" && networkContent != "{}" {
+	if networkContent, err := extractFieldJSONFromMap(fm, "network", "{}"); err == nil && networkContent != "" && networkContent != "{}" {
 		acc.networkBuilder.WriteString(networkContent + "\n")
 	}
 
-	// Extract permissions from imported file
-	permissionsContent, err := extractFieldJSONFromMap(fm, "permissions", "{}")
-	if err == nil && permissionsContent != "" && permissionsContent != "{}" {
+	if permissionsContent, err := extractFieldJSONFromMap(fm, "permissions", "{}"); err == nil && permissionsContent != "" && permissionsContent != "{}" {
 		acc.permissionsBuilder.WriteString(permissionsContent + "\n")
 	}
 
-	// Extract secret-masking from imported file
-	secretMaskingContent, err := extractFieldJSONFromMap(fm, "secret-masking", "{}")
-	if err == nil && secretMaskingContent != "" && secretMaskingContent != "{}" {
+	if secretMaskingContent, err := extractFieldJSONFromMap(fm, "secret-masking", "{}"); err == nil && secretMaskingContent != "" && secretMaskingContent != "{}" {
 		acc.secretMaskingBuilder.WriteString(secretMaskingContent + "\n")
 	}
+}
 
-	// Extract and merge bots from imported file (merge into set to avoid duplicates)
-	botsContent, err := extractFieldJSONFromMap(fm, "bots", "[]")
-	if err == nil && botsContent != "" && botsContent != "[]" {
-		var importedBots []string
-		if jsonErr := json.Unmarshal([]byte(botsContent), &importedBots); jsonErr == nil {
-			for _, bot := range importedBots {
-				if !acc.botsSet[bot] {
-					acc.botsSet[bot] = true
-					acc.bots = append(acc.bots, bot)
-				}
-			}
+// extractActivationFields extracts activation and authentication-related fields from
+// the frontmatter map: bots, skip-roles, skip-bots, skip-if-match, skip-if-no-match,
+// on.github-token, on.github-app, top-level github-app, and checkout.
+//
+// Side effects: acc.bots, acc.botsSet, acc.skipRoles, acc.skipRolesSet, acc.skipBots,
+// acc.skipBotsSet, acc.skipIfMatch, acc.skipIfNoMatch, acc.activationGitHubToken,
+// acc.activationGitHubApp, acc.topLevelGitHubApp, acc.checkouts.
+func (acc *importAccumulator) extractActivationFields(fm map[string]any, item importQueueItem) {
+	acc.mergeBots(fm)
+	acc.mergeSkipRoles(fm)
+	acc.mergeSkipBots(fm)
+	acc.extractActivationSkipMatchFields(fm, item.fullPath)
+	acc.extractActivationGitHubToken(fm, item.fullPath)
+	acc.extractActivationGitHubAppFields(fm, item.fullPath)
+	acc.extractCheckoutField(fm, item.fullPath)
+}
+
+func (acc *importAccumulator) mergeBots(fm map[string]any) {
+	mergeJSONStringListField(fm, "bots", "[]", acc.botsSet, &acc.bots, func(m map[string]any, field string) (string, error) {
+		return extractFieldJSONFromMap(m, field, "[]")
+	})
+}
+
+func (acc *importAccumulator) mergeSkipRoles(fm map[string]any) {
+	mergeJSONStringListField(fm, "skip-roles", "[]", acc.skipRolesSet, &acc.skipRoles, extractOnSectionFieldFromMap)
+}
+
+func (acc *importAccumulator) mergeSkipBots(fm map[string]any) {
+	mergeJSONStringListField(fm, "skip-bots", "[]", acc.skipBotsSet, &acc.skipBots, extractOnSectionFieldFromMap)
+}
+
+func mergeJSONStringListField(
+	fm map[string]any,
+	field, emptyValue string,
+	seen map[string]bool,
+	merged *[]string,
+	extractor func(map[string]any, string) (string, error),
+) {
+	content, err := extractor(fm, field)
+	if err != nil || content == "" || content == emptyValue {
+		return
+	}
+	var imported []string
+	if jsonErr := json.Unmarshal([]byte(content), &imported); jsonErr != nil {
+		return
+	}
+	for _, value := range imported {
+		if !seen[value] {
+			seen[value] = true
+			*merged = append(*merged, value)
 		}
 	}
+}
 
-	// Extract and merge skip-roles from imported file (merge into set to avoid duplicates)
-	skipRolesContent, err := extractOnSectionFieldFromMap(fm, "skip-roles")
-	if err == nil && skipRolesContent != "" && skipRolesContent != "[]" {
-		var importedSkipRoles []string
-		if jsonErr := json.Unmarshal([]byte(skipRolesContent), &importedSkipRoles); jsonErr == nil {
-			for _, role := range importedSkipRoles {
-				if !acc.skipRolesSet[role] {
-					acc.skipRolesSet[role] = true
-					acc.skipRoles = append(acc.skipRoles, role)
-				}
-			}
-		}
-	}
-
-	// Extract and merge skip-bots from imported file (merge into set to avoid duplicates)
-	skipBotsContent, err := extractOnSectionFieldFromMap(fm, "skip-bots")
-	if err == nil && skipBotsContent != "" && skipBotsContent != "[]" {
-		var importedSkipBots []string
-		if jsonErr := json.Unmarshal([]byte(skipBotsContent), &importedSkipBots); jsonErr == nil {
-			for _, user := range importedSkipBots {
-				if !acc.skipBotsSet[user] {
-					acc.skipBotsSet[user] = true
-					acc.skipBots = append(acc.skipBots, user)
-				}
-			}
-		}
-	}
-
-	// Extract on.skip-if-match from imported file (first-wins: only set if not yet populated)
+func (acc *importAccumulator) extractActivationSkipMatchFields(fm map[string]any, fullPath string) {
 	if acc.skipIfMatch == "" {
 		if skipJSON, skipErr := extractOnSectionAnyFieldFromMap(fm, "skip-if-match"); skipErr == nil && skipJSON != "" && skipJSON != "null" {
 			acc.skipIfMatch = skipJSON
-			log.Printf("Extracted on.skip-if-match from import: %s", item.fullPath)
+			parserLog.Printf("Extracted on.skip-if-match from import: %s", fullPath)
 		}
 	}
-
-	// Extract on.skip-if-no-match from imported file (first-wins: only set if not yet populated)
 	if acc.skipIfNoMatch == "" {
 		if skipJSON, skipErr := extractOnSectionAnyFieldFromMap(fm, "skip-if-no-match"); skipErr == nil && skipJSON != "" && skipJSON != "null" {
 			acc.skipIfNoMatch = skipJSON
-			log.Printf("Extracted on.skip-if-no-match from import: %s", item.fullPath)
+			parserLog.Printf("Extracted on.skip-if-no-match from import: %s", fullPath)
 		}
 	}
+}
 
-	// Extract on.github-token from imported file (first-wins: only set if not yet populated)
-	if acc.activationGitHubToken == "" {
-		if tokenJSON, tokenErr := extractOnSectionAnyFieldFromMap(fm, "github-token"); tokenErr == nil && tokenJSON != "" && tokenJSON != "null" {
-			var token string
-			if jsonErr := json.Unmarshal([]byte(tokenJSON), &token); jsonErr == nil && token != "" {
-				acc.activationGitHubToken = token
-				log.Printf("Extracted on.github-token from import: %s", item.fullPath)
-			}
-		}
+func (acc *importAccumulator) extractActivationGitHubToken(fm map[string]any, fullPath string) {
+	if acc.activationGitHubToken != "" {
+		return
 	}
+	tokenJSON, tokenErr := extractOnSectionAnyFieldFromMap(fm, "github-token")
+	if tokenErr != nil || tokenJSON == "" || tokenJSON == "null" {
+		return
+	}
+	var token string
+	if jsonErr := json.Unmarshal([]byte(tokenJSON), &token); jsonErr == nil && token != "" {
+		acc.activationGitHubToken = token
+		parserLog.Printf("Extracted on.github-token from import: %s", fullPath)
+	}
+}
 
-	// Extract on.github-app from imported file (first-wins: only set if not yet populated)
+func (acc *importAccumulator) extractActivationGitHubAppFields(fm map[string]any, fullPath string) {
 	if acc.activationGitHubApp == "" {
 		if appJSON, appErr := extractOnSectionAnyFieldFromMap(fm, "github-app"); appErr == nil {
 			if validated := validateGitHubAppJSON(appJSON); validated != "" {
 				acc.activationGitHubApp = validated
-				log.Printf("Extracted on.github-app from import: %s", item.fullPath)
+				parserLog.Printf("Extracted on.github-app from import: %s", fullPath)
 			}
 		}
 	}
-
-	// Extract top-level github-app from imported file (first-wins: only set if not yet populated)
 	if acc.topLevelGitHubApp == "" {
 		if appJSON, appErr := extractFieldJSONFromMap(fm, "github-app", ""); appErr == nil {
 			if validated := validateGitHubAppJSON(appJSON); validated != "" {
 				acc.topLevelGitHubApp = validated
-				log.Printf("Extracted top-level github-app from import: %s", item.fullPath)
+				parserLog.Printf("Extracted top-level github-app from import: %s", fullPath)
 			}
 		}
 	}
+}
 
-	// Extract checkout from imported file (append in order; main workflow's checkouts take precedence).
-	// The checkout field may be a single object or an array of objects; store the raw JSON for
-	// later parsing by the compiler.
-	if checkoutJSON, checkoutErr := extractFieldJSONFromMap(fm, "checkout", ""); checkoutErr == nil && checkoutJSON != "" && checkoutJSON != "null" && checkoutJSON != "false" {
-		acc.checkouts = append(acc.checkouts, checkoutJSON)
-		log.Printf("Extracted checkout from import: %s", item.fullPath)
+func (acc *importAccumulator) extractCheckoutField(fm map[string]any, fullPath string) {
+	checkoutJSON, checkoutErr := extractFieldJSONFromMap(fm, "checkout", "")
+	if checkoutErr != nil || checkoutJSON == "" || checkoutJSON == "null" || checkoutJSON == "false" {
+		return
 	}
+	acc.checkouts = append(acc.checkouts, checkoutJSON)
+	parserLog.Printf("Extracted checkout from import: %s", fullPath)
+}
 
-	// Extract pre-steps from imported file (prepend in order)
-	preStepsContent, err := extractYAMLFieldFromMap(fm, "pre-steps")
-	if err == nil && preStepsContent != "" {
+// extractStepAndJobFields extracts step and job configuration fields from the frontmatter
+// map. Environment variable conflict detection is performed: if the same env var is
+// defined in two different imports, an error is returned.
+//
+// Side effects: acc.preStepsBuilder, acc.preAgentStepsBuilder, acc.postStepsBuilder,
+// acc.jobsBuilder, acc.envBuilder, acc.envSources.
+func (acc *importAccumulator) extractStepAndJobFields(fm map[string]any, importPath string) error {
+	// Extract pre-steps (prepend in order).
+	if preStepsContent, err := extractYAMLFieldFromMap(fm, "pre-steps"); err == nil && preStepsContent != "" {
 		acc.preStepsBuilder.WriteString(preStepsContent + "\n")
 	}
 
-	// Extract pre-agent-steps from imported file (prepend in order)
-	preAgentStepsContent, err := extractYAMLFieldFromMap(fm, "pre-agent-steps")
-	if err == nil && preAgentStepsContent != "" {
+	// Extract pre-agent-steps (prepend in order).
+	if preAgentStepsContent, err := extractYAMLFieldFromMap(fm, "pre-agent-steps"); err == nil && preAgentStepsContent != "" {
 		acc.preAgentStepsBuilder.WriteString(preAgentStepsContent + "\n")
 	}
 
-	// Extract post-steps from imported file (append in order)
-	postStepsContent, err := extractYAMLFieldFromMap(fm, "post-steps")
-	if err == nil && postStepsContent != "" {
+	// Extract post-steps (append in order).
+	if postStepsContent, err := extractYAMLFieldFromMap(fm, "post-steps"); err == nil && postStepsContent != "" {
 		acc.postStepsBuilder.WriteString(postStepsContent + "\n")
 	}
 
-	// Extract jobs from imported file (append in order; merged into custom jobs map)
-	jobsContent, err := extractFieldJSONFromMap(fm, "jobs", "{}")
-	if err == nil && jobsContent != "" && jobsContent != "{}" {
+	// Extract jobs (append in order; merged into custom jobs map).
+	if jobsContent, err := extractFieldJSONFromMap(fm, "jobs", "{}"); err == nil && jobsContent != "" && jobsContent != "{}" {
 		acc.jobsBuilder.WriteString(jobsContent + "\n")
 	}
 
-	// Extract env from imported file (append in order; main workflow env takes precedence).
+	// Extract env (append in order; main workflow env takes precedence).
 	// Conflicts between two imports are disallowed — only the main workflow may override imported vars.
 	envContent, err := extractFieldJSONFromMap(fm, "env", "{}")
 	if err == nil && envContent != "" && envContent != "{}" {
@@ -480,111 +551,152 @@ func (acc *importAccumulator) extractAllImportFields(content []byte, item import
 		if jsonErr := json.Unmarshal([]byte(envContent), &envMap); jsonErr == nil {
 			for key := range envMap {
 				if existingSource, exists := acc.envSources[key]; exists {
-					return fmt.Errorf("env variable %q is defined in multiple imports: %q and %q; remove the duplicate definition from one of the imports, or move it to the main workflow to override imported values", key, existingSource, item.importPath)
+					return fmt.Errorf("env variable %q is defined in multiple imports: %q and %q; remove the duplicate definition from one of the imports, or move it to the main workflow to override imported values", key, existingSource, importPath)
 				}
-				acc.envSources[key] = item.importPath
+				acc.envSources[key] = importPath
 			}
 			acc.envBuilder.WriteString(envContent + "\n")
 		}
 	}
 
-	// Extract labels from imported file (merge into set to avoid duplicates)
-	labelsContent, err := extractFieldJSONFromMap(fm, "labels", "[]")
-	if err == nil && labelsContent != "" && labelsContent != "[]" {
-		var importedLabels []string
-		if jsonErr := json.Unmarshal([]byte(labelsContent), &importedLabels); jsonErr == nil {
-			for _, label := range importedLabels {
-				if !acc.labelsSet[label] {
-					acc.labelsSet[label] = true
-					acc.labels = append(acc.labels, label)
-				}
-			}
-		}
-	}
+	return nil
+}
 
-	// Extract cache from imported file (append to list of caches)
-	cacheContent, err := extractFieldJSONFromMap(fm, "cache", "{}")
-	if err == nil && cacheContent != "" && cacheContent != "{}" {
+// extractFeatureAndObservabilityFields extracts labels, cache, feature flags, model
+// aliases, the run-install-scripts flag, and observability configuration from the
+// frontmatter map.
+//
+// Side effects: acc.labels, acc.labelsSet, acc.caches, acc.features, acc.models,
+// acc.runInstallScripts, acc.observabilityConfigs.
+func (acc *importAccumulator) extractFeatureAndObservabilityFields(fm map[string]any, fullPath string) {
+	acc.mergeLabels(fm)
+	acc.appendCacheField(fm)
+	acc.appendFeaturesField(fm)
+	acc.appendModelsField(fm)
+	acc.extractRunInstallScripts(fm, fullPath)
+	acc.appendObservabilityField(fm, fullPath)
+}
+
+func (acc *importAccumulator) mergeLabels(fm map[string]any) {
+	mergeJSONStringListField(fm, "labels", "[]", acc.labelsSet, &acc.labels, func(m map[string]any, field string) (string, error) {
+		return extractFieldJSONFromMap(m, field, "[]")
+	})
+}
+
+func (acc *importAccumulator) appendCacheField(fm map[string]any) {
+	if cacheContent, err := extractFieldJSONFromMap(fm, "cache", "{}"); err == nil && cacheContent != "" && cacheContent != "{}" {
 		acc.caches = append(acc.caches, cacheContent)
 	}
+}
 
-	// Extract features from imported file (parse as map structure)
+func (acc *importAccumulator) appendFeaturesField(fm map[string]any) {
 	featuresContent, err := extractFieldJSONFromMap(fm, "features", "{}")
-	if err == nil && featuresContent != "" && featuresContent != "{}" {
-		var featuresMap map[string]any
-		if jsonErr := json.Unmarshal([]byte(featuresContent), &featuresMap); jsonErr == nil {
-			acc.features = append(acc.features, featuresMap)
-			log.Printf("Extracted features from import: %d entries", len(featuresMap))
-		}
+	if err != nil || featuresContent == "" || featuresContent == "{}" {
+		return
 	}
+	var featuresMap map[string]any
+	if jsonErr := json.Unmarshal([]byte(featuresContent), &featuresMap); jsonErr == nil {
+		acc.features = append(acc.features, featuresMap)
+		parserLog.Printf("Extracted features from import: %d entries", len(featuresMap))
+	}
+}
 
-	// Extract model aliases from imported file (parse as map[string][]string structure)
+func (acc *importAccumulator) appendModelsField(fm map[string]any) {
 	modelsContent, err := extractFieldJSONFromMap(fm, "models", "{}")
-	if err == nil && modelsContent != "" && modelsContent != "{}" {
-		var rawModels map[string]any
-		if jsonErr := json.Unmarshal([]byte(modelsContent), &rawModels); jsonErr == nil {
-			modelsMap := make(map[string][]string, len(rawModels))
-			for k, v := range rawModels {
-				if patterns, ok := v.([]any); ok {
-					strs := make([]string, 0, len(patterns))
-					for _, p := range patterns {
-						if s, ok := p.(string); ok {
-							strs = append(strs, s)
-						}
-					}
-					modelsMap[k] = strs
-				}
-			}
-			if len(modelsMap) > 0 {
-				acc.models = append(acc.models, modelsMap)
-				log.Printf("Extracted model aliases from import: %d entries", len(modelsMap))
-			}
-		}
+	if err != nil || modelsContent == "" || modelsContent == "{}" {
+		return
 	}
-
-	// Extract run-install-scripts flag from imported file.
-	// If global run-install-scripts: true is set OR if runtimes.node.run-install-scripts: true is set,
-	// propagate to the accumulator (OR semantics: any import enabling it enables it overall).
-	if !acc.runInstallScripts {
-		if rsAny, hasRS := fm["run-install-scripts"]; hasRS {
-			if rsBool, ok := rsAny.(bool); ok && rsBool {
-				acc.runInstallScripts = true
-				log.Printf("Extracted run-install-scripts: true from import: %s", item.fullPath)
-			}
-		}
-		// Also check runtimes.node.run-install-scripts
-		if runtimesAny, hasRuntimes := fm["runtimes"]; hasRuntimes {
-			if runtimesMap, ok := runtimesAny.(map[string]any); ok {
-				if nodeAny, hasNode := runtimesMap["node"]; hasNode {
-					if nodeMap, ok := nodeAny.(map[string]any); ok {
-						if rsAny, hasRS := nodeMap["run-install-scripts"]; hasRS {
-							if rsBool, ok := rsAny.(bool); ok && rsBool {
-								acc.runInstallScripts = true
-								log.Printf("Extracted runtimes.node.run-install-scripts: true from import: %s", item.fullPath)
-							}
-						}
-					}
-				}
-			}
-		}
+	var rawModels map[string]any
+	if jsonErr := json.Unmarshal([]byte(modelsContent), &rawModels); jsonErr != nil {
+		return
 	}
+	modelsMap := normalizeModelAliases(rawModels)
+	if len(modelsMap) > 0 {
+		acc.models = append(acc.models, modelsMap)
+		parserLog.Printf("Extracted model aliases from import: %d entries", len(modelsMap))
+	}
+}
 
-	// Extract observability from imported file. All imports' OTLP endpoints are collected
-	// so that each import can contribute endpoints for fan-out observability.
-	// Deduplication and merging into a single array happens in toImportsResult.
+func normalizeModelAliases(rawModels map[string]any) map[string][]string {
+	modelsMap := make(map[string][]string, len(rawModels))
+	for k, v := range rawModels {
+		patterns, ok := v.([]any)
+		if !ok {
+			continue
+		}
+		strs := make([]string, 0, len(patterns))
+		for _, p := range patterns {
+			if s, ok := p.(string); ok {
+				strs = append(strs, s)
+			}
+		}
+		modelsMap[k] = strs
+	}
+	return modelsMap
+}
+
+func (acc *importAccumulator) extractRunInstallScripts(fm map[string]any, fullPath string) {
+	if acc.runInstallScripts {
+		return
+	}
+	if hasTopLevelRunInstallScripts(fm) {
+		acc.runInstallScripts = true
+		parserLog.Printf("Extracted run-install-scripts: true from import: %s", fullPath)
+		return
+	}
+	if hasNodeRuntimeRunInstallScripts(fm) {
+		acc.runInstallScripts = true
+		parserLog.Printf("Extracted runtimes.node.run-install-scripts: true from import: %s", fullPath)
+	}
+}
+
+func hasTopLevelRunInstallScripts(fm map[string]any) bool {
+	rsAny, hasRS := fm["run-install-scripts"]
+	if !hasRS {
+		return false
+	}
+	rsBool, ok := rsAny.(bool)
+	return ok && rsBool
+}
+
+func hasNodeRuntimeRunInstallScripts(fm map[string]any) bool {
+	runtimesAny, hasRuntimes := fm["runtimes"]
+	if !hasRuntimes {
+		return false
+	}
+	runtimesMap, ok := runtimesAny.(map[string]any)
+	if !ok {
+		return false
+	}
+	nodeAny, hasNode := runtimesMap["node"]
+	if !hasNode {
+		return false
+	}
+	nodeMap, ok := nodeAny.(map[string]any)
+	if !ok {
+		return false
+	}
+	rsAny, hasRS := nodeMap["run-install-scripts"]
+	if !hasRS {
+		return false
+	}
+	rsBool, ok := rsAny.(bool)
+	return ok && rsBool
+}
+
+func (acc *importAccumulator) appendObservabilityField(fm map[string]any, fullPath string) {
 	obsContent, obsErr := extractFieldJSONFromMap(fm, "observability", "{}")
-	if obsErr == nil && obsContent != "" && obsContent != "{}" {
-		acc.observabilityConfigs = append(acc.observabilityConfigs, obsContent)
-		log.Printf("Extracted observability from import: %s", item.fullPath)
+	if obsErr != nil || obsContent == "" || obsContent == "{}" {
+		return
 	}
-
-	return nil
+	acc.observabilityConfigs = append(acc.observabilityConfigs, obsContent)
+	parserLog.Printf("Extracted observability from import: %s", fullPath)
 }
 
 // toImportsResult converts the accumulated state to a final ImportsResult.
 // topologicalOrder is the result from topologicalSortImports.
 func (acc *importAccumulator) toImportsResult(topologicalOrder []string) *ImportsResult {
-	log.Printf("Building ImportsResult: importedFiles=%d, importPaths=%d, engines=%d, bots=%d, labels=%d",
+	parserLog.Printf("Building ImportsResult: importedFiles=%d, importPaths=%d, engines=%d, bots=%d, labels=%d",
 		len(topologicalOrder), len(acc.importPaths), len(acc.engines), len(acc.bots), len(acc.labels))
 	return &ImportsResult{
 		MergedTools:                   acc.toolsBuilder.String(),
@@ -630,6 +742,8 @@ func (acc *importAccumulator) toImportsResult(topologicalOrder []string) *Import
 		MergedEngineMCPToolTimeout:    acc.mergedEngineMCPToolTimeout,
 		MergedEngineMCPSessionTimeout: acc.mergedEngineMCPSessionTimeout,
 		MergedEngineModel:             acc.mergedEngineModel,
+		MergedMaxRuns:                 acc.mergedMaxRuns,
+		MergedMaxEffectiveTokens:      acc.mergedMaxEffectiveTokens,
 		Warnings:                      acc.warnings,
 	}
 }
@@ -700,11 +814,13 @@ func extractOTLPEndpointsFromObsMap(obs map[string]any) []observabilityImportEnd
 // mergeObservabilityConfigs takes a slice of observability config JSON strings (one per
 // import), extracts all OTLP endpoint entries from each (supporting string, object, and
 // array forms), deduplicates by URL (first occurrence wins), and returns a single merged
-// observability JSON string with all endpoints expressed as an array.
-// Returns "" when no valid endpoints are found.
+// observability JSON string with all endpoints expressed as an array.  Custom OTLP
+// attributes are also merged across imports (first occurrence wins per key).
+// Returns "" when no valid endpoints or attributes are found.
 func mergeObservabilityConfigs(configs []string) string {
 	seen := make(map[string]bool)
 	var allEndpoints []observabilityImportEndpoint
+	mergedAttrs := make(map[string]string)
 
 	for i, cfgJSON := range configs {
 		if cfgJSON == "" {
@@ -712,7 +828,7 @@ func mergeObservabilityConfigs(configs []string) string {
 		}
 		var obs map[string]any
 		if err := json.Unmarshal([]byte(cfgJSON), &obs); err != nil {
-			log.Printf("Failed to unmarshal observability config from import %d during merge: %v", i, err)
+			parserLog.Printf("Failed to unmarshal observability config from import %d during merge: %v", i, err)
 			continue
 		}
 		for _, e := range extractOTLPEndpointsFromObsMap(obs) {
@@ -721,25 +837,72 @@ func mergeObservabilityConfigs(configs []string) string {
 				allEndpoints = append(allEndpoints, e)
 			}
 		}
+		for k, v := range extractOTLPAttributesFromObsMap(obs) {
+			if _, exists := mergedAttrs[k]; !exists {
+				mergedAttrs[k] = v
+			}
+		}
 	}
 
-	if len(allEndpoints) == 0 {
+	if len(allEndpoints) == 0 && len(mergedAttrs) == 0 {
 		return ""
 	}
 
 	// Produce a merged config with the endpoint field as an array so that the
-	// workflow package's collectAllOTLPEndpoints handles it uniformly.
-	merged := map[string]any{
-		"otlp": map[string]any{
-			"endpoint": allEndpoints,
-		},
+	// workflow package's collectAllOTLPEndpoints handles it uniformly.  Include
+	// any merged custom attributes so the orchestrator can propagate them.
+	otlpMap := map[string]any{}
+	if len(allEndpoints) > 0 {
+		otlpMap["endpoint"] = allEndpoints
 	}
+	if len(mergedAttrs) > 0 {
+		otlpMap["attributes"] = mergedAttrs
+	}
+	merged := map[string]any{"otlp": otlpMap}
 	b, err := json.Marshal(merged)
 	if err != nil {
-		log.Printf("Failed to marshal %d merged OTLP endpoints: %v", len(allEndpoints), err)
+		parserLog.Printf("Failed to marshal %d merged OTLP endpoints: %v", len(allEndpoints), err)
 		return ""
 	}
 	return string(b)
+}
+
+// extractOTLPAttributesFromObsMap reads the custom OTLP attributes map from a
+// raw observability section (as parsed from an import's frontmatter).  Only
+// string values are accepted; non-string values are silently ignored.
+// Returns nil when the field is absent or empty.
+//
+// Note: this intentionally duplicates the logic of
+// workflow.extractOTLPCustomAttributesFromObsMap.  The parser package must not
+// import the workflow package (circular-dependency risk), so the helper lives
+// here as a local copy.  Both implementations must stay in sync.
+func extractOTLPAttributesFromObsMap(obs map[string]any) map[string]string {
+	if obs == nil {
+		return nil
+	}
+	otlpAny, ok := obs["otlp"]
+	if !ok {
+		return nil
+	}
+	otlpMap, ok := otlpAny.(map[string]any)
+	if !ok {
+		return nil
+	}
+	attrsAny, ok := otlpMap["attributes"]
+	if !ok {
+		return nil
+	}
+	attrsMap, ok := attrsAny.(map[string]any)
+	if !ok {
+		return nil
+	}
+	result := make(map[string]string, len(attrsMap))
+	for k, v := range attrsMap {
+		if s, ok := v.(string); ok && k != "" {
+			result[k] = s
+		}
+	}
+	return result
 }
 
 // suitable for use in a {{#runtime-import ...}} macro.
@@ -1019,84 +1182,101 @@ func substituteImportInputsInContent(content string, inputs map[string]any) stri
 		return content
 	}
 
-	resolve := func(path string) (string, bool) {
-		top, sub, hasDot := strings.Cut(path, ".")
-		var value any
-		var ok bool
-		if !hasDot {
-			value, ok = inputs[top]
-		} else {
-			// one-level deep: "obj.sub"
-			topVal, topOK := inputs[top]
-			if !topOK {
-				return "", false
-			}
-			if obj, isMap := topVal.(map[string]any); isMap {
-				value, ok = obj[sub]
-			}
-		}
-		if !ok {
-			return "", false
-		}
-		// Serialize the value: arrays and maps as JSON (valid YAML inline syntax),
-		// scalars with fmt.Sprintf.
-		// goccy/go-yaml may produce typed slices (e.g. []string) instead of []any,
-		// so a reflection fallback handles those cases.
-		switch v := value.(type) {
-		case []any:
-			if b, err := json.Marshal(v); err == nil {
-				return string(b), true
-			}
-		case map[string]any:
-			if b, err := json.Marshal(v); err == nil {
-				return string(b), true
-			}
-		case nil:
-			// Null import input — skip substitution to avoid panicking on reflect.ValueOf(nil).
-			return "", false
-		default:
-			rv := reflect.ValueOf(v)
-			switch rv.Kind() {
-			case reflect.Slice:
-				normalized := make([]any, rv.Len())
-				for i := range rv.Len() {
-					normalized[i] = rv.Index(i).Interface()
-				}
-				if b, err := json.Marshal(normalized); err == nil {
-					return string(b), true
-				}
-			case reflect.Map:
-				keys := make([]string, 0, rv.Len())
-				for _, key := range rv.MapKeys() {
-					keys = append(keys, key.String())
-				}
-				sort.Strings(keys)
-				normalized := make(map[string]any, rv.Len())
-				for _, k := range keys {
-					normalized[k] = rv.MapIndex(reflect.ValueOf(k)).Interface()
-				}
-				if b, err := json.Marshal(normalized); err == nil {
-					return string(b), true
-				}
-			}
-		}
-		return fmt.Sprintf("%v", value), true
-	}
+	result := legacyInputsExprRegex.ReplaceAllStringFunc(content, buildImportInputReplaceFunc(legacyInputsExprRegex, inputs))
+	result = importInputsExprRegex.ReplaceAllStringFunc(result, buildImportInputReplaceFunc(importInputsExprRegex, inputs))
+	return result
+}
 
-	replaceFunc := func(regex *regexp.Regexp) func(string) string {
-		return func(match string) string {
-			m := regex.FindStringSubmatch(match)
-			if len(m) < 2 {
-				return match
-			}
-			if strVal, found := resolve(m[1]); found {
-				return strVal
-			}
+func buildImportInputReplaceFunc(regex *regexp.Regexp, inputs map[string]any) func(string) string {
+	return func(match string) string {
+		m := regex.FindStringSubmatch(match)
+		if len(m) < 2 {
 			return match
 		}
+		strVal, found := resolveImportInputPath(inputs, m[1])
+		if found {
+			return strVal
+		}
+		return match
 	}
+}
 
-	result := legacyInputsExprRegex.ReplaceAllStringFunc(content, replaceFunc(legacyInputsExprRegex))
-	result = importInputsExprRegex.ReplaceAllStringFunc(result, replaceFunc(importInputsExprRegex))
-	return result
+func resolveImportInputPath(inputs map[string]any, inputPath string) (string, bool) {
+	value, ok := resolveImportInputValue(inputs, inputPath)
+	if !ok {
+		return "", false
+	}
+	return formatResolvedImportInputValue(value)
+}
+
+func resolveImportInputValue(inputs map[string]any, inputPath string) (any, bool) {
+	top, sub, hasDot := strings.Cut(inputPath, ".")
+	if !hasDot {
+		value, ok := inputs[top]
+		return value, ok
+	}
+	topVal, topOK := inputs[top]
+	if !topOK {
+		return nil, false
+	}
+	obj, isMap := topVal.(map[string]any)
+	if !isMap {
+		return nil, false
+	}
+	value, ok := obj[sub]
+	return value, ok
+}
+
+func formatResolvedImportInputValue(value any) (string, bool) {
+	switch v := value.(type) {
+	case []any:
+		return marshalImportInputValue(v)
+	case map[string]any:
+		return marshalImportInputValue(v)
+	case nil:
+		return "", false
+	default:
+		return formatReflectiveImportInputValue(v)
+	}
+}
+
+func formatReflectiveImportInputValue(value any) (string, bool) {
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Slice:
+		return marshalImportInputValue(normalizeSliceForImportInput(rv))
+	case reflect.Map:
+		return marshalImportInputValue(normalizeMapForImportInput(rv))
+	default:
+		return fmt.Sprintf("%v", value), true
+	}
+}
+
+func marshalImportInputValue(value any) (string, bool) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+func normalizeSliceForImportInput(rv reflect.Value) []any {
+	normalized := make([]any, rv.Len())
+	for i := range rv.Len() {
+		normalized[i] = rv.Index(i).Interface()
+	}
+	return normalized
+}
+
+func normalizeMapForImportInput(rv reflect.Value) map[string]any {
+	keys := make([]string, 0, rv.Len())
+	for _, key := range rv.MapKeys() {
+		keys = append(keys, key.String())
+	}
+	sort.Strings(keys)
+	normalized := make(map[string]any, rv.Len())
+	for _, k := range keys {
+		normalized[k] = rv.MapIndex(reflect.ValueOf(k)).Interface()
+	}
+	return normalized
 }

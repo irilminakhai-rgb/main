@@ -266,6 +266,12 @@ mcp-scripts:
 - Dependency installation failures MUST result in tool execution errors
 - Package names MUST be valid for the target package manager
 - Implementations MAY enforce security policies on allowed packages
+- Deterministic dependency failures (for example, package not found, unsupported platform, invalid
+  version specifier, or permission denied) MUST fail fast without retries
+- Transient dependency failures (for example, network timeout or temporary registry unavailability)
+  MAY be retried with bounded backoff (maximum 2 retries after the initial attempt)
+- If transient retries are exhausted, execution MUST fail with a terminal tool error and MUST NOT
+  continue to user code
 
 ### 4.4 Input Parameter Schema
 
@@ -345,6 +351,12 @@ Implementations SHOULD validate:
 4. **Description Length**: Tool descriptions are clear and concise (recommended 10-200 characters)
 5. **Timeout Reasonableness**: Timeout values are reasonable for tool purpose (warn if >600 seconds)
 
+**Sync note (2026-05-25)**: SM-IS-01 enforcement was reviewed against the current runtime path.
+`actions/setup/js/mcp_scripts_mcp_server_http.cjs` calls
+`validateRequiredFields` in `actions/setup/js/mcp_scripts_validation.cjs`, which validates required
+presence but does not yet enforce a per-string 10KB limit. A follow-up implementation issue SHOULD
+be opened before treating SM-IS-01 as fully implemented.
+
 ---
 
 ## 5. Tool Execution
@@ -358,6 +370,27 @@ Implementations SHOULD validate:
 5. Handler executes tool implementation
 6. Handler captures output and errors
 7. Server returns JSON-RPC response to agent
+
+### 5.1.1 Operations Ordering
+
+A conforming implementation MUST preserve the following operation order for each tool invocation
+attempt:
+
+1. Authenticate the request and resolve the target tool name before executing any user-defined code.
+2. Apply input validation and default-value expansion before runtime startup or dependency
+   installation.
+3. Complete any required dependency installation or runtime bootstrap before invoking the tool body.
+4. Execute the tool body exactly once for the current attempt.
+5. Sanitize stdout-derived results before classifying success, generating previews, or writing
+   oversized payloads to disk.
+6. Apply the large-output transformation in §8 only after the sanitized success payload has been
+   fully materialized for the current attempt.
+7. Classify failures and set `data.recoverable` before cleanup, then clean up ephemeral resources
+   before the server returns the final JSON-RPC response.
+
+Implementations MUST NOT reorder these steps in a way that allows unsanitized output to bypass
+§7.4 (Output Sanitization) or allows retry classification to observe partially cleaned-up state from
+a different attempt.
 
 ### 5.2 Input Validation
 
@@ -382,6 +415,20 @@ Error responses MUST include:
 - Standard JSON-RPC error structure
 - Human-readable error message
 - Error details in `data` field (stack trace, line numbers, etc.)
+- A `data.recoverable` boolean indicating whether a retry MAY succeed (§5.7)
+
+The `data.recoverable` field MUST conform to the following requirements:
+
+1. The field **MUST** be present and **MUST** be a JSON boolean (`true` or `false`) for all
+   execution errors (`-32603`).
+2. `recoverable: true` **MUST** only be used for transient failures where the same invocation
+   MAY succeed on a subsequent attempt (e.g., timeout, temporary runtime startup failure).
+3. `recoverable: false` **MUST** be used for permanent failures where retry would not change
+   the result (e.g., invalid script syntax, unsupported runtime dependency, deterministic
+   input-validation failure detected during execution).
+4. Implementations **MUST NOT** infer retryability solely from the JSON-RPC code; clients
+   **MUST** use `data.recoverable` as the authoritative retryability signal in conjunction with
+   the retry policy in §5.7.
 
 ### 5.4 Execution Isolation
 
@@ -424,6 +471,35 @@ Each runtime handler (`script`, `run`, `py`, and `go`) **MUST** enforce a config
 Implementations **SHOULD** default this timeout to 30 seconds or less unless the workflow author explicitly configures a different value.
 
 When a timeout occurs, the server **MUST** return a JSON-RPC execution error (`-32603`) that explicitly identifies timeout termination.
+
+### 5.7 Retry Policy
+
+Retry behavior is caller-controlled and uses the `data.recoverable` signal from §5.3.
+In this section, **retry budget** means the maximum number of total attempts (initial attempt
+plus retries) permitted for a single invocation.
+
+1. MCP Scripts servers **MUST NOT** automatically retry failed tool invocations.
+2. A caller **MUST** treat `data.recoverable: false` from §5.3 as terminal for that invocation
+   and **MUST NOT** retry unless operator policy explicitly overrides this requirement.
+3. A caller **MAY** retry when `data.recoverable: true` from §5.3. When retrying, callers
+   **SHOULD** use exponential backoff with jitter:
+   - Initial delay: 250 ms (or higher)
+   - Backoff multiplier: 2x
+   - Maximum delay: 5 s
+4. The default retry budget for recoverable failures **SHOULD NOT** exceed 3 attempts total
+   (initial attempt + up to 2 retries) unless workflow-specific reliability requirements justify
+   a higher budget.
+5. Because tool invocations may be non-idempotent, callers **MUST** treat retry safety as a
+   caller responsibility and **MUST** apply idempotency safeguards (e.g., idempotency keys or
+   side-effect checks) before retrying state-changing tools.
+6. Each retry **MUST** begin from a fresh invocation attempt: callers and servers **MUST NOT** reuse
+   partially emitted stdout, partially written large-output files, or partially initialized runtime
+   state from a previous failed attempt as the result for the retry.
+7. When a recoverable attempt fails after producing side effects outside the tool process (for
+   example, creating a remote resource before timing out), callers **SHOULD** perform explicit
+   side-effect checks or compensating cleanup before retrying.
+8. Once the retry budget is exhausted, the caller **MUST** surface the final failure as terminal and
+   **SHOULD** include the total attempts made when reporting the error to operators.
 
 ---
 
@@ -483,6 +559,10 @@ mcp-scripts:
 - Tools MAY use these globals alongside user code
 - Implementations MUST provide same version of libraries as GitHub Actions runtime
 - No restrictions on where tools execute (in-process or containerized)
+- Tool code MUST NOT invoke workflow-control side effects via global objects (`core.setFailed()`,
+  `core.setOutput()`, workflow summary writes, or equivalent run-level mutators)
+- Tool failures MUST be expressed by returning structured error payloads or by throwing exceptions
+  handled as tool-level failures, not by mutating workflow/job status directly
 
 #### 6.1.3 Code Wrapping
 
@@ -685,11 +765,13 @@ Implementations MUST provide:
 3. **Resource Limits**: Containers enforce CPU, memory, and filesystem limits
 4. **Network Restrictions**: Network access controlled by workflow configuration
 
-JavaScript tools SHOULD provide:
+JavaScript tools MUST provide:
 
 1. **Module Isolation**: Tools execute in isolated module scope
 2. **Limited Execution**: Use V8 isolates or similar for CPU/memory limits
 3. **No Server Access**: Tools cannot access server internals or other tools
+
+**SM-JS-01**: JavaScript tools MUST execute in a sandboxed V8 context with restricted global scope. Implementations MUST NOT expose Node.js global objects (e.g., `process`, `require`, `__dirname`) to tool scripts unless explicitly permitted by the tool configuration.
 
 ### 7.3 Input Sanitization
 
@@ -698,7 +780,9 @@ Implementations MUST:
 1. Validate input types against schema before execution
 2. Reject inputs that do not conform to schema
 3. Prevent code injection via input validation
-4. Apply length limits to string inputs (SHOULD be at least 10KB)
+4. Apply length limits to string inputs (MUST enforce a maximum input string length of at least 10KB)
+
+**SM-IS-01**: Implementations MUST enforce a maximum input string length of at least 10KB for each string-typed input parameter. Inputs exceeding the configured maximum MUST be rejected with a validation error before the tool script is invoked. Implementations MUST NOT silently truncate oversized inputs.
 
 ### 7.4 Output Sanitization
 
@@ -708,6 +792,29 @@ Implementations MUST:
 2. Reject non-JSON output from Shell/Python/Go tools
 3. Apply size limits to output (see Section 8)
 4. Remove or mask any accidental secret exposure in output
+
+**SM-01**: Implementations MUST sanitize tool stdout before forwarding the result to the MCP
+client. Any string value in the tool's output that matches a **registered secret pattern** MUST be
+redacted and replaced with the string `"[REDACTED]"` prior to serialization. This requirement
+applies to all output fields, including nested JSON objects and arrays.
+
+A *registered secret pattern* is any secret value that the GitHub Actions runner has registered
+for masking (i.e., any value sourced from `${{ secrets.NAME }}` references declared in the
+workflow's `env:` block, as described in §7.1). Implementations MUST obtain the list of active
+secret values from the runner's masking registry (GitHub Actions `::add-mask::` mechanism) to
+determine which patterns to redact. See §7.1 for the secret isolation model that governs which
+secrets are in scope.
+
+**SM-02**: The secret pattern matching used for output sanitization MUST be consistent with the
+masking logic applied to runner logs. Implementations MUST reuse or delegate to the sanitization
+helper functions provided in `actions/setup/js/` (specifically the output-redaction utilities in
+`actions/setup/js/mcp_scripts_mcp_server_http.cjs` and related helpers) rather than implementing
+independent redaction logic.
+
+**SM-03**: Implementations MUST NOT forward raw tool stdout to the MCP client without first
+passing it through the output sanitization pipeline. This applies regardless of whether the tool
+declares secrets in its `env:` field; residual secret values that appear in stdout through indirect
+means (e.g., subprocess output, error messages) MUST also be redacted.
 
 ### 7.5 Timeout Enforcement
 
@@ -762,6 +869,19 @@ When tool output exceeds 500 characters, implementations MUST:
 - `preview.schema`: JSON schema of content
 - `preview.first_item`: First item in array/list
 - `preview.item_count`: Number of items in collection
+
+### 8.2.1 Response Structure Norms
+
+- The large-output response **MUST** preserve the original tool result envelope and replace only the
+  oversized content payload with the `content` metadata object shown above.
+- The `content` object **MUST NOT** embed the full original payload inline once the file indirection
+  path is chosen.
+- `preview` is OPTIONAL, but when present it **MUST** summarize sanitized content from the same
+  attempt that produced `content.path`; implementations **MUST NOT** mix preview data from a prior
+  failed or retried attempt.
+- For collection-shaped outputs, `preview.first_item` and `preview.item_count` SHOULD describe the
+  collection shape without requiring the client to open the file immediately. For non-collection
+  outputs, implementations MAY omit these fields and return only `preview.schema`.
 
 ### 8.3 File Access
 
@@ -875,6 +995,8 @@ A conforming implementation MUST pass the following test categories:
 - **T-SEC-006**: Secret masking in logs
 - **T-SEC-007**: Dependency installation security
 - **T-SEC-008**: GitHub Actions global objects access control
+- **T-MCP-050**: Go sandbox network isolation (no unrestricted outbound access without explicit
+  `network.allowed` entries)
 
 #### 10.1.5 Large Output Tests
 
@@ -901,6 +1023,11 @@ A conforming implementation MUST pass the following test categories:
 - **T-INT-004**: JSON-RPC request handling
 - **T-INT-005**: Error response format
 
+#### 10.1.8 Negative Tests
+
+- **T-MS-NEG-001**: Tool definition with missing `script` (or `run`, `py`, `go`) field — implementation MUST reject the configuration at compile time with an error identifying the missing implementation field. The error MUST reference the tool name and the required field names.
+- **T-MS-NEG-002**: Tool input schema referencing an undefined type (e.g., `type: "uuid"`) — implementation MUST reject the schema at validation time with an error indicating the unsupported type. The error MUST include the tool name, parameter name, and the invalid type value.
+
 ### 10.2 Compliance Checklist
 
 | Requirement | Test ID | Level | Status |
@@ -912,11 +1039,14 @@ A conforming implementation MUST pass the following test categories:
 | Input validation | T-VAL-* | 1 | Required |
 | Secret isolation | T-SEC-001, T-SEC-002 | 1 | Required |
 | Process isolation | T-SEC-003 | 2 | Standard |
+| Go sandbox network isolation | T-MCP-050 | 3 | Complete |
 | Timeout handling | T-EXE-006 | 2 | Standard |
 | Large output handling | T-OUT-* | 3 | Complete |
 | Dependencies support | T-DEP-* | 2 | Standard |
 | GitHub Actions globals | T-SEC-008 | 1 | Required |
 | MCP Gateway integration | T-INT-* | 1 | Required |
+| Missing implementation field rejection | T-MS-NEG-001 | 1 | Required |
+| Invalid input schema type rejection | T-MS-NEG-002 | 1 | Required |
 
 ### 10.3 Test Execution
 
@@ -1309,6 +1439,40 @@ mcp-scripts:
 
 ---
 
+### Appendix D: Safeguards
+
+#### D.1 Threat Model
+
+Primary threat classes for MCP Scripts deployments:
+
+1. **Secret leakage vectors**: tool stdout/stderr, JSON responses, dependency installer logs, and
+   exception stack traces may expose secret values.
+2. **Container escape scenarios**: shell/python/go tools may attempt privilege escalation through
+   host mounts, kernel interfaces, or unrestricted network egress.
+3. **Cross-tool contamination**: one tool invocation attempting to read another tool's environment
+   or temporary output artifacts.
+
+#### D.2 Required Mitigations
+
+- **Secret isolation**: only explicitly declared `env` keys are injected; undeclared secrets MUST be
+  inaccessible.
+- **Output sanitization**: all tool output MUST pass through redaction before client return (see
+  §7.4 SM-01..SM-03).
+- **Execution isolation**: shell/python/go tools MUST execute in isolated containers/processes with
+  bounded resources and no host workspace mount by default.
+- **Network isolation**: outbound access from containerized tools MUST be denied by default and MUST
+  be granted only for explicitly allowed domains.
+- **Dependency controls**: dependency installation MUST fail closed when package integrity cannot be
+  established.
+
+#### D.3 Residual Risk
+
+Residual risk remains for logic-level exfiltration via intentionally returned non-secret metadata
+and for zero-day container runtime vulnerabilities. Operators SHOULD pair this specification with
+repository-level least privilege and continuous runtime patching.
+
+---
+
 ## Sync Notes
 
 This section maps each normative section of the MCP Scripts Specification to the Go source
@@ -1327,6 +1491,14 @@ and run `go test ./pkg/workflow/...` to verify conformance.
 | §7 | Security Model | `pkg/workflow/mcp_scripts_renderer.go` (`collectMCPScriptsSecrets`, `renderMCPScriptsMCPConfigWithOptions`), `pkg/workflow/mcp_scripts_parser.go` (env/secret field parsing) |
 | §8 | Large Output Handling | `pkg/workflow/mcp_scripts_generator.go` (output truncation logic), `actions/setup/js/mcp_scripts_mcp_server_http.cjs` (HTTP transport output streaming) |
 | §9 | Integration with MCP Gateway | `pkg/workflow/mcp_scripts_renderer.go` (`renderMCPScriptsMCPConfigWithOptions`), `pkg/workflow/mcp_scripts_generator.go` (`GenerateMCPScriptsMCPServerScript`, `GenerateMCPScriptsToolsConfig`) |
+
+### Security Marker Sync Map
+
+| Marker | Implementation File(s) | Enforcement Path |
+|---|---|---|
+| SM-JS-01 | `pkg/workflow/mcp_scripts_generator.go`, `actions/setup/js/mcp_server_core.cjs` | `GenerateMCPScriptJavaScriptToolScript` emits per-tool JS handlers; `loadToolHandlers` in `mcp_server_core.cjs` executes handlers in isolated subprocesses |
+| SM-IS-01 | `actions/setup/js/mcp_scripts_mcp_server_http.cjs`, `actions/setup/js/mcp_scripts_validation.cjs` | `createMCPServer` → `validateRequiredFields` (presence checks only; 10KB string-length enforcement not currently implemented) |
+| SM-03 | `actions/setup/js/mcp_server_core.cjs`, `actions/setup/js/mcp_scripts_mcp_server_http.cjs` | Tool-call response path serializes handler output before returning MCP `content`; raw passthrough handling is centralized in server transport/handler pipeline |
 
 ### Implementation Notes
 
@@ -1397,34 +1569,17 @@ queueing. No additional ordering norm is required.
 
 #### Retry Semantics
 
-**Status: Not specified — gap confirmed.**
+**Status: Specified in §5.7 — no gap.**
 
-The specification does not define retry behavior for transient failures (e.g., container
-startup failures, intermittent network errors for shell tools with network access, or
-Node.js process crashes). The current behavior is implementation-defined.
-
-_Recommendation for a future revision_: Add a normative subsection (e.g., §5.7 Retry
-Semantics) specifying: (a) tools MUST NOT be automatically retried by the MCP server
-without explicit caller instruction; (b) transient container startup failures SHOULD surface
-as a `-32603` execution error so the caller (agent) may decide whether to retry; (c)
-idempotency of tool invocations is the caller's responsibility.
+Section §5.7 now defines normative retry semantics, including caller-controlled retry,
+retry budgets, backoff strategy guidance, and idempotency responsibilities.
 
 #### Error Propagation
 
-**Status: Partially specified — minor gap.**
+**Status: Specified in §5.3 and §5.7 — no gap.**
 
-Section 5.3 specifies JSON-RPC error codes for missing tool (`-32601`), invalid parameters
-(`-32602`), and execution/internal errors (`-32603`). Timeout errors are covered in §5.6
-(code `-32603`). However, the specification does not distinguish between:
-
-- **Recoverable errors**: transient failures where the caller might retry (e.g., timeout,
-  container startup failure)
-- **Non-recoverable errors**: permanent failures where retry would not help (e.g., syntax
-  error in tool script, missing dependency)
-
-_Recommendation for a future revision_: Extend §5.3 to include a `recoverable` boolean in
-the error `data` field, allowing agents to make informed retry decisions without parsing
-error messages.
+Section §5.3 now defines a required `data.recoverable` boolean with normative semantics,
+and §5.7 defines how callers MUST/SHOULD interpret that signal for retries.
 
 ---
 
@@ -1457,8 +1612,12 @@ error messages.
 - **Added**: GitHub Actions global objects for JavaScript tools (Section 6.1.2)
   - Global `github`, `context`, `core`, `io`, `exec`, `glob`, `artifact` objects
   - Available without explicit `require()` statements
+  - Added side-effect constraint: tools MUST NOT call workflow control mutators (for example, `core.setFailed()`)
   - No restrictions on execution location (in-process or containerized)
   - Example demonstrating GitHub API usage via global objects
+- **Clarified**: `dependencies` installation failure semantics in Section 4.3 (fail-fast for deterministic failures, bounded retry for transient failures)
+- **Added**: Appendix D safeguards threat model covering secret leakage vectors, container escape scenarios, and residual risk
+- **Added**: Compliance test ID `T-MCP-050` for Go sandbox network isolation
 - **Updated**: Section numbering to accommodate new sections
 
 ### Version 1.0.0 (Draft)

@@ -8,11 +8,11 @@
  * for safe-output workflows.
  */
 
-const { getMessages, renderTemplate, toSnakeCase } = require("./messages_core.cjs");
+const { getMessages, renderTemplate, renderTemplateFromFile, toSnakeCase, getPromptPath } = require("./messages_core.cjs");
 const { getMissingInfoSections } = require("./missing_messages_helper.cjs");
 const { getBlockedDomains, generateBlockedDomainsSection } = require("./firewall_blocked_domains.cjs");
 const { getDifcFilteredEvents, generateDifcFilteredSection } = require("./gateway_difc_filtered.cjs");
-const { formatET } = require("./effective_tokens.cjs");
+const { formatET, reduceModelNameToIdentifier, resolveActualModelName } = require("./effective_tokens.cjs");
 const { getDetectionWarningMessage } = require("./messages_run_status.cjs");
 
 /**
@@ -37,16 +37,27 @@ function getDetectionCautionAlert(workflowName, runUrl) {
  * both the raw count, compact formatted string, and a pre-formatted suffix.
  * Returns undefined/empty for all fields when the variable is absent or the parsed value
  * is not a positive integer.
+ * @param {string} modelName
  * @returns {{ effectiveTokens: number|undefined, effectiveTokensFormatted: string|undefined, effectiveTokensSuffix: string }}
  */
-function getEffectiveTokensFromEnv() {
+function getEffectiveTokensFromEnv(modelName) {
   const raw = process.env.GH_AW_EFFECTIVE_TOKENS;
   const parsed = raw ? parseInt(raw, 10) : NaN;
   if (!isNaN(parsed) && parsed > 0) {
+    const modelPrefix = buildModelPrefix(modelName);
     const effectiveTokensFormatted = formatET(parsed);
-    return { effectiveTokens: parsed, effectiveTokensFormatted, effectiveTokensSuffix: ` · ● ${effectiveTokensFormatted}` };
+    return { effectiveTokens: parsed, effectiveTokensFormatted, effectiveTokensSuffix: ` · ${modelPrefix}${effectiveTokensFormatted}` };
   }
   return { effectiveTokens: undefined, effectiveTokensFormatted: undefined, effectiveTokensSuffix: "" };
+}
+
+/**
+ * @param {string} modelName
+ * @returns {string}
+ */
+function buildModelPrefix(modelName) {
+  const reducedModel = reduceModelNameToIdentifier(modelName);
+  return reducedModel ? `${reducedModel} ` : "";
 }
 
 /**
@@ -59,7 +70,9 @@ function getEffectiveTokensFromEnv() {
  * @property {number|string} [triggeringNumber] - Issue, PR, or discussion number that triggered this workflow
  * @property {string} [historyUrl] - GitHub search URL for items created by this workflow (for the history link)
  * @property {string} [historyLink] - Pre-formatted markdown history link (e.g. " · [◷](url)"), or "" if unavailable
- * @property {number} [effectiveTokens] - Total effective token count for the run (shown as ● N when > 0, in compact format)
+ * @property {number} [effectiveTokens] - Total effective token count for the run (shown as N when > 0, in compact format)
+ * @property {string} [model] - Model name used for the run, used to build a compact model identifier in ET suffixes
+ * @property {string} [emoji] - Optional emoji representing the workflow (from frontmatter)
  */
 
 /**
@@ -70,6 +83,15 @@ function getEffectiveTokensFromEnv() {
 function getFooterMessage(ctx) {
   const messages = getMessages();
 
+  // Use effectiveTokens from context if provided, otherwise fall back to env var.
+  // This ensures callers that don't pass effectiveTokens (e.g. update_activation_comment.cjs)
+  // still get the effective token count in the footer when GH_AW_EFFECTIVE_TOKENS is set.
+  // Prefer the actual model name from token-usage data (primary_model in agent_usage.json)
+  // over GH_AW_ENGINE_MODEL, which may be a user-supplied alias (e.g. "agent").
+  const resolvedModelName = ctx.model || resolveActualModelName();
+  const { effectiveTokens: envEffectiveTokens, effectiveTokensFormatted: envEffectiveTokensFormatted, effectiveTokensSuffix: envEffectiveTokensSuffix } = getEffectiveTokensFromEnv(resolvedModelName);
+  const effectiveTokens = ctx.effectiveTokens ?? envEffectiveTokens;
+
   // Pre-compute history_link as a ready-to-use markdown suffix (empty string when unavailable)
   const historyLink = ctx.historyUrl ? ` · [◷](${ctx.historyUrl})` : "";
 
@@ -77,26 +99,37 @@ function getFooterMessage(ctx) {
   const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
   // Pre-compute effective_tokens_formatted and effective_tokens_suffix for use in custom templates
-  const effectiveTokensFormatted = ctx.effectiveTokens ? formatET(ctx.effectiveTokens) : undefined;
-  // effective_tokens_suffix is always a string: either " · ● 1.2K" or "" (for safe use in templates)
-  const effectiveTokensSuffix = effectiveTokensFormatted ? ` · ● ${effectiveTokensFormatted}` : "";
+  const hasExplicitContextEffectiveTokens = ctx.effectiveTokens !== undefined && ctx.effectiveTokens !== null;
+  let effectiveTokensFormatted = envEffectiveTokensFormatted;
+  // effective_tokens_suffix is always a string: either " · 1.2K" or "" (for safe use in templates)
+  let effectiveTokensSuffix = envEffectiveTokensSuffix;
+  if (hasExplicitContextEffectiveTokens) {
+    effectiveTokensFormatted = effectiveTokens ? formatET(effectiveTokens) : undefined;
+    if (effectiveTokensFormatted) {
+      const modelPrefix = buildModelPrefix(resolvedModelName);
+      effectiveTokensSuffix = ` · ${modelPrefix}${effectiveTokensFormatted}`;
+    } else {
+      effectiveTokensSuffix = "";
+    }
+  }
 
   // Create context with both camelCase and snake_case keys, including computed history_link and agentic_workflow_url
-  const templateContext = toSnakeCase({ ...ctx, historyLink, agenticWorkflowUrl, effectiveTokensFormatted, effectiveTokensSuffix });
+  const templateContext = toSnakeCase({ ...ctx, effectiveTokens, historyLink, agenticWorkflowUrl, effectiveTokensFormatted, effectiveTokensSuffix });
 
   // Use custom footer template if configured (no automatic suffix appended)
   if (messages?.footer) {
     return renderTemplate(messages.footer, templateContext);
   }
 
-  // Default footer template - includes triggering reference if available
-  let defaultFooter = "> Generated by [{workflow_name}]({agentic_workflow_url})";
+  // Default footer template - includes emoji prefix when available
+  const workflowLabel = ctx.emoji ? `${ctx.emoji} {workflow_name}` : "{workflow_name}";
+  let defaultFooter = `> Generated by [${workflowLabel}]({run_url})`;
   if (ctx.triggeringNumber) {
     defaultFooter += " for issue #{triggering_number}";
   }
-  // Append effective tokens with ● symbol when available (compact format, no "ET" label)
-  if (ctx.effectiveTokens) {
-    defaultFooter += ` · ● ${formatET(ctx.effectiveTokens)}`;
+  // Append effective tokens when available (compact format, no "ET" label)
+  if (effectiveTokens) {
+    defaultFooter += effectiveTokensSuffix;
   }
   // Append history link when available
   if (ctx.historyUrl) {
@@ -123,11 +156,10 @@ function getFooterInstallMessage(ctx) {
   // Create context with both camelCase and snake_case keys, including computed agentic_workflow_url
   const templateContext = toSnakeCase({ ...ctx, agenticWorkflowUrl });
 
-  // Default installation template
-  const defaultInstall = "> To install this [agentic workflow]({workflow_source_url}), run\n> ```\n> gh aw add {workflow_source}\n> ```";
+  const defaultInstallTemplatePath = getPromptPath("workflow_install_note.md");
 
   // Use custom installation message if configured
-  return messages?.footerInstall ? renderTemplate(messages.footerInstall, templateContext) : renderTemplate(defaultInstall, templateContext);
+  return messages?.footerInstall ? renderTemplate(messages.footerInstall, templateContext) : renderTemplateFromFile(defaultInstallTemplatePath, templateContext);
 }
 
 /**
@@ -150,13 +182,14 @@ function getFooterWorkflowRecompileMessage(ctx) {
   const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
   // Read effective tokens from environment variable if available
-  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv();
+  const modelName = resolveActualModelName();
+  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv(modelName);
 
   // Create context with both camelCase and snake_case keys
   const templateContext = toSnakeCase({ ...ctx, agenticWorkflowUrl, effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix });
 
   // Default footer template
-  const defaultFooter = "> Generated by [{workflow_name}]({agentic_workflow_url})";
+  const defaultFooter = "> Generated by [{workflow_name}]({run_url})";
 
   // Use custom workflow recompile footer if configured, otherwise use default footer
   let footer = messages?.footerWorkflowRecompile ? renderTemplate(messages.footerWorkflowRecompile, templateContext) : renderTemplate(defaultFooter, templateContext);
@@ -176,13 +209,14 @@ function getFooterWorkflowRecompileCommentMessage(ctx) {
   const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
   // Read effective tokens from environment variable if available
-  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv();
+  const modelName = resolveActualModelName();
+  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv(modelName);
 
   // Create context with both camelCase and snake_case keys
   const templateContext = toSnakeCase({ ...ctx, agenticWorkflowUrl, effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix });
 
   // Default footer template
-  const defaultFooter = "> Updated by [{workflow_name}]({agentic_workflow_url})";
+  const defaultFooter = "> Updated by [{workflow_name}]({run_url})";
 
   // Use custom workflow recompile comment footer if configured, otherwise use default footer
   let footer = messages?.footerWorkflowRecompileComment ? renderTemplate(messages.footerWorkflowRecompileComment, templateContext) : renderTemplate(defaultFooter, templateContext);
@@ -215,7 +249,8 @@ function getFooterAgentFailureIssueMessage(ctx) {
   const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
   // Read effective tokens from environment variable if available
-  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv();
+  const modelName = resolveActualModelName();
+  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv(modelName);
 
   // Create context with both camelCase and snake_case keys, including computed history_link and agentic_workflow_url
   const templateContext = toSnakeCase({ ...ctx, historyLink, agenticWorkflowUrl, effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix });
@@ -226,8 +261,8 @@ function getFooterAgentFailureIssueMessage(ctx) {
     footer = renderTemplate(messages.agentFailureIssue, templateContext);
   } else {
     // Default footer template with link to workflow run
-    let defaultFooter = "> Generated from [{workflow_name}]({agentic_workflow_url})";
-    // Append effective tokens with ● symbol when available (compact format, no "ET" label)
+    let defaultFooter = "> Generated from [{workflow_name}]({run_url})";
+    // Append effective tokens when available (compact format, no "ET" label)
     if (effectiveTokens) {
       defaultFooter += `{effective_tokens_suffix}`;
     }
@@ -256,7 +291,8 @@ function getFooterAgentFailureCommentMessage(ctx) {
   const agenticWorkflowUrl = ctx.agenticWorkflowUrl || (ctx.runUrl ? `${ctx.runUrl}/agentic_workflow` : "");
 
   // Read effective tokens from environment variable if available
-  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv();
+  const modelName = resolveActualModelName();
+  const { effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix } = getEffectiveTokensFromEnv(modelName);
 
   // Create context with both camelCase and snake_case keys, including computed history_link and agentic_workflow_url
   const templateContext = toSnakeCase({ ...ctx, historyLink, agenticWorkflowUrl, effectiveTokens, effectiveTokensFormatted, effectiveTokensSuffix });
@@ -267,8 +303,8 @@ function getFooterAgentFailureCommentMessage(ctx) {
     footer = renderTemplate(messages.agentFailureComment, templateContext);
   } else {
     // Default footer template with link to workflow run
-    let defaultFooter = "> Generated from [{workflow_name}]({agentic_workflow_url})";
-    // Append effective tokens with ● symbol when available (compact format, no "ET" label)
+    let defaultFooter = "> Generated from [{workflow_name}]({run_url})";
+    // Append effective tokens when available (compact format, no "ET" label)
     if (effectiveTokens) {
       defaultFooter += `{effective_tokens_suffix}`;
     }
@@ -379,7 +415,12 @@ function generateFooterWithMessages(workflowName, runUrl, workflowSource, workfl
   // Read effective tokens from environment variable if available.
   // GH_AW_EFFECTIVE_TOKENS is set by parse_mcp_gateway_log.cjs after computing ET
   // from the token-usage.jsonl produced by the firewall proxy.
-  const { effectiveTokens } = getEffectiveTokensFromEnv();
+  // Prefer the actual model name from token-usage data over GH_AW_ENGINE_MODEL alias.
+  const modelName = resolveActualModelName();
+  const { effectiveTokens } = getEffectiveTokensFromEnv(modelName);
+
+  // Read workflow emoji from environment variable if available.
+  const emoji = process.env.GH_AW_WORKFLOW_EMOJI || undefined;
 
   const ctx = {
     workflowName,
@@ -389,6 +430,7 @@ function generateFooterWithMessages(workflowName, runUrl, workflowSource, workfl
     triggeringNumber,
     historyUrl: historyUrl || undefined,
     effectiveTokens,
+    emoji,
   };
 
   const { skipDetectionCaution = false } = options || {};

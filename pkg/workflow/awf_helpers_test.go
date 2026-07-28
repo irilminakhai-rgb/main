@@ -3,6 +3,8 @@
 package workflow
 
 import (
+	"fmt"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -1169,6 +1171,138 @@ func TestAWFSupportsAllowHostPorts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := awfSupportsAllowHostPorts(tt.firewallConfig)
 			assert.Equal(t, tt.want, got, "awfSupportsAllowHostPorts result")
+		})
+	}
+}
+
+// TestAWFSupportsDockerHostPathPrefix tests the awfSupportsDockerHostPathPrefix version gate.
+func TestAWFSupportsDockerHostPathPrefix(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.43 supports --docker-host-path-prefix (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.25.43"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.42 does not support --docker-host-path-prefix",
+			firewallConfig: &FirewallConfig{Version: "v0.25.42"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsDockerHostPathPrefix(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsDockerHostPathPrefix result")
+		})
+	}
+}
+
+// TestArcDindDockerHostDetection exercises the generated shell snippet that probes
+// DOCKER_HOST and sets --docker-host-path-prefix. It runs the snippet in a real
+// bash subprocess with various DOCKER_HOST values to verify runtime behavior.
+func TestArcDindDockerHostDetection(t *testing.T) {
+	tests := []struct {
+		name       string
+		dockerHost string
+		wantSet    bool
+	}{
+		{"tcp://localhost:2375", "tcp://localhost:2375", true},
+		{"tcp://127.0.0.1:2375", "tcp://127.0.0.1:2375", true},
+		{"tcp://dind:2375 (K8s service name)", "tcp://dind:2375", true},
+		{"tcp://172.30.0.5:2375 (pod IP)", "tcp://172.30.0.5:2375", true},
+		{"tcp://dind-sidecar.default.svc:2376", "tcp://dind-sidecar.default.svc:2376", true},
+		{"unix socket (not tcp)", "unix:///var/run/docker.sock", false},
+		{"bare path", "/var/run/docker.sock", false},
+		{"empty (unset)", "", false},
+	}
+
+	// Build the shell snippet from the constant (same code the compiler emits).
+	scriptTemplate := fmt.Sprintf(`#!/bin/bash
+export DOCKER_HOST="%%s"
+GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS=""
+if [[ "${DOCKER_HOST:-}" =~ %s ]]; then
+  GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS="%s"
+fi
+echo "$GH_AW_DOCKER_HOST_PATH_PREFIX_ARGS"
+`, awfArcDindDockerHostRegex, awfArcDindHostPathPrefixFlag)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := fmt.Sprintf(scriptTemplate, tt.dockerHost)
+			cmd := exec.Command("bash", "-c", script)
+			out, err := cmd.Output()
+			require.NoError(t, err, "bash script should succeed")
+
+			got := strings.TrimSpace(string(out))
+			if tt.wantSet {
+				assert.Equal(t, awfArcDindHostPathPrefixFlag, got,
+					"expected --docker-host-path-prefix to be set for DOCKER_HOST=%s", tt.dockerHost)
+			} else {
+				assert.Empty(t, got,
+					"expected --docker-host-path-prefix to NOT be set for DOCKER_HOST=%s", tt.dockerHost)
+			}
+		})
+	}
+}
+
+// TestAWFSupportsTokenSteering tests the awfSupportsTokenSteering version gate.
+func TestAWFSupportsTokenSteering(t *testing.T) {
+	tests := []struct {
+		name           string
+		firewallConfig *FirewallConfig
+		want           bool
+	}{
+		{
+			name:           "nil firewall config returns true (uses default version)",
+			firewallConfig: nil,
+			want:           true,
+		},
+		{
+			name:           "empty version returns true (uses default version)",
+			firewallConfig: &FirewallConfig{},
+			want:           true,
+		},
+		{
+			name:           "latest returns true",
+			firewallConfig: &FirewallConfig{Version: "latest"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.44 supports token steering (exact minimum version)",
+			firewallConfig: &FirewallConfig{Version: "v0.25.44"},
+			want:           true,
+		},
+		{
+			name:           "v0.25.43 does not support token steering",
+			firewallConfig: &FirewallConfig{Version: "v0.25.43"},
+			want:           false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := awfSupportsTokenSteering(tt.firewallConfig)
+			assert.Equal(t, tt.want, got, "awfSupportsTokenSteering result")
 		})
 	}
 }

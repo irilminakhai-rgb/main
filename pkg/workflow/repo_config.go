@@ -7,10 +7,14 @@
 // Configuration reference:
 //
 //	{
+//	  "ghes": true,               // enables GHES compatibility mode (v3 artifact pins)
 //	  "maintenance": {              // enables generation of agentics-maintenance.yml
 //	    "runs_on": "custom runner", // string or string[] – runner label(s) for all
 //	    "action_failure_issue_expires": 72, // expiration (hours) for conclusion failure issues
-//	    "label_triggers": true // set to true to enable all label-triggered jobs (opt-in)
+//	    "label_triggers": true, // set to true to enable all label-triggered jobs (opt-in)
+//	    "compile": {
+//	      "create_pull_request_github_token": "MY_REPO_TOKEN" // create/update a deduplicated PR instead of an issue
+//	    }
 //	  }                            // maintenance jobs (default: ubuntu-slim)
 //	}
 //
@@ -25,12 +29,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
 )
 
 var repoConfigLog = logger.New("workflow:repo_config")
+var repoConfigSecretNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // RepoConfigFileName is the path of the repository-level configuration file
 // relative to the git root.
@@ -66,6 +72,14 @@ func (r *RunsOnValue) UnmarshalJSON(data []byte) error {
 }
 
 // MaintenanceConfig holds maintenance-workflow-specific settings from aw.json.
+type MaintenanceCompileConfig struct {
+	// CreatePullRequestGitHubToken is the secret name used by the compile-workflows
+	// maintenance job for GitHub API calls and branch pushes. When configured,
+	// out-of-sync compiled workflows are reported via a deduplicated pull request
+	// instead of an issue.
+	CreatePullRequestGitHubToken string `json:"create_pull_request_github_token,omitempty"`
+}
+
 type MaintenanceConfig struct {
 	// RunsOn is the runner label or labels used for all jobs in agentics-maintenance.yml.
 	RunsOn RunsOnValue `json:"runs_on,omitempty"`
@@ -80,6 +94,9 @@ type MaintenanceConfig struct {
 	// nil (omitted) or false both disable label-triggered jobs.
 	// To opt in, set label_triggers: true in aw.json.
 	LabelTriggers *bool `json:"label_triggers,omitempty"`
+
+	// Compile controls compile-workflows maintenance job behavior.
+	Compile *MaintenanceCompileConfig `json:"compile,omitempty"`
 }
 
 // IsLabelTriggerEnabled returns true only when label_triggers is explicitly set to true.
@@ -93,6 +110,12 @@ func (m *MaintenanceConfig) IsLabelTriggerEnabled() bool {
 
 // RepoConfig is the parsed representation of aw.json.
 type RepoConfig struct {
+	// GHES enables GitHub Enterprise Server compatibility mode.
+	// When true, the compiler emits GHES-compatible artifact action versions
+	// (upload-artifact@v3, download-artifact@v3) instead of the latest v7/v8
+	// which are not supported on GHES.
+	GHES bool
+
 	// MaintenanceDisabled is true when maintenance has been explicitly set to false
 	// in aw.json, disabling agentic-maintenance generation and any features that
 	// depend on it (such as expires).
@@ -109,11 +132,14 @@ type RepoConfig struct {
 func (r *RepoConfig) UnmarshalJSON(data []byte) error {
 	// Use an intermediate struct with json.RawMessage to defer maintenance parsing.
 	var raw struct {
+		GHES        bool            `json:"ghes,omitempty"`
 		Maintenance json.RawMessage `json:"maintenance,omitempty"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+
+	r.GHES = raw.GHES
 
 	if len(raw.Maintenance) == 0 || string(raw.Maintenance) == "null" {
 		return nil
@@ -165,6 +191,9 @@ func LoadRepoConfig(gitRoot string) (*RepoConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to parse %s: %w", RepoConfigFileName, err)
 	}
+	if err := validateRepoConfigValues(&cfg); err != nil {
+		return nil, err
+	}
 
 	return &cfg, nil
 }
@@ -188,6 +217,18 @@ func validateRepoConfigJSON(data []byte, filePath string) error {
 	}
 
 	repoConfigLog.Print("Repo config JSON schema validation passed")
+	return nil
+}
+
+func validateRepoConfigValues(cfg *RepoConfig) error {
+	if cfg == nil || cfg.Maintenance == nil || cfg.Maintenance.Compile == nil {
+		return nil
+	}
+	compileCfg := cfg.Maintenance.Compile
+	secretName := compileCfg.CreatePullRequestGitHubToken
+	if secretName != "" && !repoConfigSecretNamePattern.MatchString(secretName) {
+		return fmt.Errorf("invalid %s: maintenance.compile.create_pull_request_github_token must match %s", RepoConfigFileName, repoConfigSecretNamePattern.String())
+	}
 	return nil
 }
 

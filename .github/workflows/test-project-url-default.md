@@ -1,11 +1,12 @@
 ---
+emoji: "🧪"
 name: Test Project URL Explicit Requirement
 engine: copilot
 on:
   workflow_dispatch:
 
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   cli-proxy: true
 safe-outputs:

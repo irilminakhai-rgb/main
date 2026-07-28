@@ -257,7 +257,7 @@ jobs:
       with:
         name: test-result-integration-${{ matrix.test-group.name }}
         path: test-result-integration-*.json
-        retention-days: 14
+        retention-days: 3
 
   update:
     if: ${{ needs.changes.outputs.has_changes == 'true' }}
@@ -335,6 +335,35 @@ jobs:
         # The command may modify workflow files if upstream updates are available
         ./gh-aw update --verbose
         echo "✅ Update command executed successfully" >> $GITHUB_STEP_SUMMARY
+
+  compile-cli-workflows:
+    name: Compile pkg/cli/workflows
+    if: ${{ needs.changes.outputs.has_changes == 'true' }}
+    needs:
+    - changes
+    - update
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-compile-cli-workflows
+      cancel-in-progress: true
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd   # v6.0.2
+
+    - name: Download gh-aw binary artifact
+      uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16   # v4
+      with:
+        name: gh-aw-linux-amd64
+        path: .
+
+    - name: Prepare gh-aw binary
+      run: chmod +x ./gh-aw
+
+    - name: Compile pkg/cli/workflows
+      run: make compile-cli-workflows
 
   js-integration-live-api:
     if: ${{ needs.changes.outputs.has_changes == 'true' && (github.ref == 'refs/heads/main') }}
@@ -979,6 +1008,50 @@ jobs:
 
         echo "✅ **SUCCESS**: All local relative import paths were preserved by gh aw update" >> $GITHUB_STEP_SUMMARY
 
+  integration-update-target-repo:
+    name: Integration Update - Target Repo
+    if: ${{ needs.changes.outputs.has_changes == 'true' }}
+    needs:
+    - changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-integration-update-target-repo
+      cancel-in-progress: true
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd   # v6.0.2
+
+    - name: Set up Go
+      id: setup-go
+      uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+
+    - name: Download dependencies
+      run: go mod download
+
+    - name: Verify dependencies
+      run: go mod verify
+
+    - name: Build gh-aw binary
+      run: make build
+
+    - name: Run gh aw update against githubnext/agentic-ops
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        mkdir -p /tmp/test-update-target-repo-workspace
+        cd /tmp/test-update-target-repo-workspace
+        git init -q
+        git config user.email "test@example.com"
+        git config user.name "Test"
+
+        /home/runner/work/gh-aw/gh-aw/gh-aw update --repo githubnext/agentic-ops --no-compile --verbose
+
   integration-unauthenticated-add:
     name: Integration Unauthenticated Add (Public Repo)
     if: ${{ needs.changes.outputs.has_changes == 'true' }}
@@ -1039,7 +1112,7 @@ jobs:
       with:
         name: test-result-integration-unauthenticated
         path: test-result-integration-unauthenticated.json
-        retention-days: 14
+        retention-days: 3
 
   integration-add-dispatch-workflow:
     name: Integration Add with dispatch-workflow Dependencies
@@ -1097,7 +1170,7 @@ jobs:
       with:
         name: test-result-integration-add-dispatch-workflow
         path: test-result-integration-add-dispatch-workflow.json
-        retention-days: 14
+        retention-days: 3
 
   integration-release-availability:
     name: Integration Release Availability
@@ -1290,8 +1363,18 @@ jobs:
         NODE_EXTRA_CA_CERTS: /tmp/gh-aw/proxy-logs/proxy-tls/ca.crt
       run: |
         echo "Testing gh CLI through DIFC proxy (GH_HOST=${GH_HOST})..."
-        repo_name=$(gh api /repos/${{ github.repository }} --jq '.full_name')
-        echo "✅ gh CLI works through DIFC proxy (repo: $repo_name)"
+        # Use a repository endpoint to verify proxied gh API calls.
+        gh_api_output="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.full_name' 2>&1)" || gh_api_status=$?
+        gh_api_status="${gh_api_status:-0}"
+        if [ "${gh_api_status}" -eq 0 ]; then
+          echo "✅ gh CLI works through DIFC proxy (repo: ${gh_api_output})"
+        elif printf '%s' "${gh_api_output}" | grep -qiE 'api rate limit exceeded|rate limit'; then
+          echo "⚠️ Skipping gh CLI proxy assertion due to GitHub API rate limiting"
+          echo "${gh_api_output}"
+        else
+          echo "${gh_api_output}"
+          exit "${gh_api_status}"
+        fi
 
     - name: Test actions/github-script with proxy env
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3   # v9

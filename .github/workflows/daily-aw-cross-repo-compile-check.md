@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 name: Daily AW Cross-Repo Compile Check
 description: Daily Claude workflow that finds popular repositories using gh-aw lock files, compiles/upgrades them, caches results, and reports compatibility gaps
 on:
@@ -42,9 +43,7 @@ network:
     - go
 imports:
   - shared/reporting.md
-  - shared/otel.md
-
-  - shared/observability-otlp.md
+  - shared/otlp.md
 ---
 
 # Daily AW Cross-Repo Compilation Agent
@@ -69,7 +68,7 @@ Every run must:
 ## Run Context
 
 - Cache root: `/tmp/gh-aw/cache-memory/aw-compat`
-- Work root: `/tmp/gh-aw/aw-compat-work`
+- Work root: `/tmp/gh-aw/agent/aw-compat-work`
 - Use filesystem-safe timestamps only: `YYYY-MM-DD-HH-MM-SS-sss` (no colons).
 
 ## Phase 0: Prepare Workspace and Build Latest gh-aw
@@ -80,7 +79,7 @@ set -euo pipefail
 RUN_TS="$(date -u +%Y-%m-%d-%H-%M-%S)-$(date -u +%3N)"
 CACHE_ROOT="/tmp/gh-aw/cache-memory/aw-compat"
 RUN_DIR="$CACHE_ROOT/runs/$RUN_TS"
-WORK_ROOT="/tmp/gh-aw/aw-compat-work/$RUN_TS"
+WORK_ROOT="/tmp/gh-aw/agent/aw-compat-work/$RUN_TS"
 
 mkdir -p "$RUN_DIR" "$WORK_ROOT" "$CACHE_ROOT/index"
 

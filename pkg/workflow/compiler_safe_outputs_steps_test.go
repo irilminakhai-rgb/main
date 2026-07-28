@@ -12,9 +12,12 @@ import (
 
 // TestBuildSharedPRCheckoutSteps tests shared PR checkout step generation
 func TestBuildSharedPRCheckoutSteps(t *testing.T) {
+	fetchDepthZero := 0
+
 	tests := []struct {
 		name             string
 		safeOutputs      *SafeOutputsConfig
+		checkoutConfigs  []*CheckoutConfig
 		trialMode        bool
 		trialRepo        string
 		checkContains    []string
@@ -26,6 +29,9 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 				CreatePullRequests: &CreatePullRequestsConfig{},
 			},
 			checkContains: []string{
+				"name: Checkout repository (trusted default branch for comment events)",
+				"ref: ${{ github.event.repository.default_branch }}",
+				"github.event_name != 'issue_comment' && github.event_name != 'pull_request_review_comment'",
 				"name: Checkout repository",
 				"uses: actions/checkout@",
 				"token: ${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}",
@@ -34,6 +40,21 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 				"name: Configure Git credentials",
 				"git config --global user.email",
 				"github-actions[bot]@users.noreply.github.com",
+			},
+		},
+		{
+			name: "uses custom checkout fetch-depth",
+			safeOutputs: &SafeOutputsConfig{
+				CreatePullRequests: &CreatePullRequestsConfig{},
+			},
+			checkoutConfigs: []*CheckoutConfig{
+				{FetchDepth: &fetchDepthZero},
+			},
+			checkContains: []string{
+				"fetch-depth: 0",
+			},
+			checkNotContains: []string{
+				"fetch-depth: 1",
 			},
 		},
 		{
@@ -123,6 +144,9 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 				`REPO_NAME: "org/target-repo"`,
 				// Cross-repo checkout must not use github.ref_name
 				"ref: ${{ steps.extract-base-branch.outputs.base-branch || github.base_ref || github.event.pull_request.base.ref || github.event.repository.default_branch }}",
+			},
+			checkNotContains: []string{
+				"name: Checkout repository (trusted default branch for comment events)",
 			},
 		},
 		{
@@ -311,8 +335,9 @@ func TestBuildSharedPRCheckoutSteps(t *testing.T) {
 			}
 
 			workflowData := &WorkflowData{
-				Name:        "Test Workflow",
-				SafeOutputs: tt.safeOutputs,
+				Name:            "Test Workflow",
+				SafeOutputs:     tt.safeOutputs,
+				CheckoutConfigs: tt.checkoutConfigs,
 			}
 
 			steps := compiler.buildSharedPRCheckoutSteps(workflowData)

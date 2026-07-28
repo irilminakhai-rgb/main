@@ -2,11 +2,14 @@ package workflow
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/types"
 	"github.com/github/gh-aw/pkg/typeutil"
@@ -14,12 +17,22 @@ import (
 
 var engineLog = logger.New("workflow:engine")
 
+const WorkflowCallNetworkAllowedEnvVar = "GH_AW_WORKFLOW_CALL_NETWORK_ALLOWED"
+
+func injectWorkflowCallNetworkAllowedEnv(env map[string]string, workflowData *WorkflowData) {
+	if shouldUseWorkflowCallNetworkAllowedInput(workflowData) {
+		env[WorkflowCallNetworkAllowedEnvVar] = fmt.Sprintf("${{ inputs.%s }}", NetworkAllowedInputName)
+	}
+}
+
 // EngineConfig represents the parsed engine configuration
 type EngineConfig struct {
 	ID                 string
 	Version            string
 	Model              string
+	PermissionMode     string
 	MaxTurns           string
+	MaxRuns            int    // Maximum number of LLM invocations per run (AWF apiProxy.maxRuns)
 	MaxContinuations   int    // Maximum number of continuations for autopilot mode (copilot engine only; > 1 enables --autopilot)
 	MaxEffectiveTokens int64  // Maximum allowed effective tokens (ET) budget for AWF apiProxy firewall enforcement
 	Concurrency        string // Agent job-level concurrency configuration (YAML format)
@@ -101,7 +114,8 @@ type EngineAuthConfig struct {
 // Ecosystem identifiers in the Allowed list are expanded to their corresponding domain lists.
 // See GetAllowedDomains() for the list of supported ecosystem identifiers.
 type NetworkPermissions struct {
-	Allowed           []string        `yaml:"allowed,omitempty"`  // List of allowed domains or ecosystem identifiers (e.g., "defaults", "github", "python")
+	Allowed           []string        `yaml:"allowed,omitempty"` // List of allowed domains or ecosystem identifiers (e.g., "defaults", "github", "python")
+	AllowedInput      bool            `yaml:"allowed-input,omitempty"`
 	Blocked           []string        `yaml:"blocked,omitempty"`  // List of blocked domains (takes precedence over allowed)
 	Firewall          *FirewallConfig `yaml:"firewall,omitempty"` // AWF firewall configuration (see firewall.go)
 	ExplicitlyDefined bool            `yaml:"-"`                  // Internal flag: true if network field was explicitly set in frontmatter
@@ -114,21 +128,31 @@ type EngineNetworkConfig struct {
 }
 
 // GetMaxEffectiveTokens returns the configured engine ET budget, falling back to the default.
+// A negative value means "disabled" (no budget enforcement, no token steering).
 func (e *EngineConfig) GetMaxEffectiveTokens() int64 {
-	if e == nil || e.MaxEffectiveTokens <= 0 {
+	if e == nil || e.MaxEffectiveTokens == 0 {
 		return constants.DefaultMaxEffectiveTokens
 	}
 	return e.MaxEffectiveTokens
+}
+
+// GetMaxRuns returns the configured AWF max-runs value, falling back to the default.
+func (e *EngineConfig) GetMaxRuns() int {
+	if e == nil || e.MaxRuns <= 0 {
+		return constants.DefaultMaxRuns
+	}
+	return e.MaxRuns
 }
 
 // parseMaxEffectiveTokensValue parses max-effective-tokens from either integer
 // or numeric-string frontmatter values.
 //
 // A return value of 0 is a sentinel that means "not configured" (missing or
-// invalid); explicit zero is not a valid user value because schema validation
-// enforces minimum 1 before this parser path runs.
+// invalid); explicit zero is not a valid user value. Negative values are
+// passed through as-is and signal that budget enforcement and token steering
+// should be disabled.
 func parseMaxEffectiveTokensValue(raw any) int64 {
-	if val, ok := typeutil.ParseIntValue(raw); ok && val > 0 {
+	if val, ok := typeutil.ParseIntValue(raw); ok && val != 0 {
 		return int64(val)
 	}
 	if rawStr, ok := raw.(string); ok {
@@ -140,9 +164,25 @@ func parseMaxEffectiveTokensValue(raw any) int64 {
 	return 0
 }
 
+// parseMaxRunsValue parses max-runs from either integer or numeric-string
+// frontmatter values.
+func parseMaxRunsValue(raw any) int {
+	if val, ok := typeutil.ParseIntValue(raw); ok && val > 0 {
+		return val
+	}
+	if rawStr, ok := raw.(string); ok {
+		if parsed, err := strconv.Atoi(rawStr); err == nil && parsed > 0 {
+			return parsed
+		}
+		engineLog.Printf("Ignoring invalid max-runs value: %q", rawStr)
+	}
+	return 0
+}
+
 // ExtractEngineConfig extracts engine configuration from frontmatter, supporting both string and object formats
 func (c *Compiler) ExtractEngineConfig(frontmatter map[string]any) (string, *EngineConfig) {
 	topLevelMaxEffectiveTokens := parseMaxEffectiveTokensValue(frontmatter["max-effective-tokens"])
+	topLevelMaxRuns := parseMaxRunsValue(frontmatter["max-runs"])
 
 	if engine, exists := frontmatter["engine"]; exists {
 		engineLog.Print("Extracting engine configuration from frontmatter")
@@ -152,6 +192,7 @@ func (c *Compiler) ExtractEngineConfig(frontmatter map[string]any) (string, *Eng
 			engineLog.Printf("Found engine in string format: %s", engineStr)
 			return engineStr, &EngineConfig{
 				ID:                 engineStr,
+				MaxRuns:            topLevelMaxRuns,
 				MaxEffectiveTokens: topLevelMaxEffectiveTokens,
 			}
 		}
@@ -216,6 +257,13 @@ func (c *Compiler) ExtractEngineConfig(frontmatter map[string]any) (string, *Eng
 						engineLog.Printf("Extracted bare mode (inline): %v", config.Bare)
 					}
 				}
+				// Extract optional 'permission-mode' field (shared with non-inline path)
+				if permissionMode, hasPermissionMode := engineObj["permission-mode"]; hasPermissionMode {
+					if permissionModeStr, ok := permissionMode.(string); ok {
+						config.PermissionMode = permissionModeStr
+					}
+				}
+				config.MaxRuns = topLevelMaxRuns
 				config.MaxEffectiveTokens = topLevelMaxEffectiveTokens
 
 				engineLog.Printf("Extracted inline engine definition: runtimeID=%s, providerID=%s", config.ID, config.InlineProviderID)
@@ -238,6 +286,13 @@ func (c *Compiler) ExtractEngineConfig(frontmatter map[string]any) (string, *Eng
 			if model, hasModel := engineObj["model"]; hasModel {
 				if modelStr, ok := model.(string); ok {
 					config.Model = modelStr
+				}
+			}
+
+			// Extract optional 'permission-mode' field
+			if permissionMode, hasPermissionMode := engineObj["permission-mode"]; hasPermissionMode {
+				if permissionModeStr, ok := permissionMode.(string); ok {
+					config.PermissionMode = permissionModeStr
 				}
 			}
 
@@ -278,6 +333,13 @@ func (c *Compiler) ExtractEngineConfig(frontmatter map[string]any) (string, *Eng
 						if cancelBool, ok := cancel.(bool); ok && cancelBool {
 							if len(parts) > 0 {
 								parts[0] += "\n  cancel-in-progress: true"
+							}
+						}
+					}
+					if queue, hasQueue := concurrencyObj["queue"]; hasQueue {
+						if queueStr, ok := queue.(string); ok && queueStr != "" {
+							if len(parts) > 0 {
+								parts[0] += "\n  queue: " + queueStr
 							}
 						}
 					}
@@ -426,14 +488,18 @@ func (c *Compiler) ExtractEngineConfig(frontmatter map[string]any) (string, *Eng
 			}
 
 			// Return the ID as the engineSetting for backwards compatibility
+			config.MaxRuns = topLevelMaxRuns
 			config.MaxEffectiveTokens = topLevelMaxEffectiveTokens
 			engineLog.Printf("Extracted engine configuration: ID=%s", config.ID)
 			return config.ID, config
 		}
 	}
 
-	if topLevelMaxEffectiveTokens > 0 {
-		return "", &EngineConfig{MaxEffectiveTokens: topLevelMaxEffectiveTokens}
+	if topLevelMaxEffectiveTokens != 0 || topLevelMaxRuns > 0 {
+		return "", &EngineConfig{
+			MaxRuns:            topLevelMaxRuns,
+			MaxEffectiveTokens: topLevelMaxEffectiveTokens,
+		}
 	}
 
 	// No engine specified
@@ -464,10 +530,23 @@ func (c *Compiler) getAgenticEngine(engineSetting string) (CodingAgentEngine, er
 	engine, err := c.engineRegistry.GetEngineByPrefix(engineSetting)
 	if err == nil {
 		engineLog.Printf("Found engine by prefix match: %s", engine.GetID())
-	} else {
-		engineLog.Printf("Failed to find engine for setting %s: %v", engineSetting, err)
+		return engine, nil
 	}
-	return engine, err
+
+	engineLog.Printf("Failed to find engine for setting %s: %v", engineSetting, err)
+
+	validEngines := c.engineRegistry.GetSupportedEngines()
+	suggestions := parser.FindClosestMatches(engineSetting, validEngines, 1)
+	enginesStr := strings.Join(validEngines, ", ")
+
+	errMsg := fmt.Sprintf("invalid engine: %s. Valid engines are: %s.\n\nExample:\nengine: copilot\n\nSee: %s",
+		engineSetting, enginesStr, constants.DocsEnginesURL)
+	if len(suggestions) > 0 {
+		errMsg = fmt.Sprintf("invalid engine: %s. Valid engines are: %s.\n\nDid you mean: %s?\n\nExample:\nengine: copilot\n\nSee: %s",
+			engineSetting, enginesStr, suggestions[0], constants.DocsEnginesURL)
+	}
+
+	return nil, errors.New(errMsg)
 }
 
 // extractEngineConfigFromJSON parses engine configuration from JSON string (from included files)

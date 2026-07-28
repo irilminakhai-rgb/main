@@ -1,7 +1,23 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
-const { defaultTokenClassWeights, getTokenClassWeights, getModelMultiplier, computeBaseWeightedTokens, computeEffectiveTokens, formatET, _resetCache } = require("./effective_tokens.cjs");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const {
+  defaultTokenClassWeights,
+  getTokenClassWeights,
+  getModelMultiplier,
+  computeBaseWeightedTokens,
+  computeEffectiveTokens,
+  formatET,
+  reduceModelNameToIdentifier,
+  resolveActualModelName,
+  getEffectiveTokensSuffix,
+  AGENT_USAGE_PATH,
+  _resetCache,
+} = require("./effective_tokens.cjs");
 
 // Model multipliers JSON used in tests (matches pkg/cli/data/model_multipliers.json)
 const TEST_MULTIPLIERS_JSON = JSON.stringify({
@@ -125,10 +141,11 @@ describe("effective_tokens", () => {
     // T-ET-001: Single invocation with all four token classes produces correct base_weighted_tokens
     test("T-ET-001: computes base weighted tokens with all token classes", () => {
       // From spec Appendix A.2:
-      // root: base = (1.0 × 500) + (0.1 × 200) + (4.0 × 150) + (0 reasoning) = 500 + 20 + 600 = 1120
+      // root: base = (1.0 × max(500-200,0)) + (0.1 × 200) + (4.0 × 150) + (0 reasoning)
+      //            = 300 + 20 + 600 = 920
       // Note: cache_write is 0 in this example
       const base = computeBaseWeightedTokens(500, 150, 200, 0, 0);
-      expect(base).toBe(1120);
+      expect(base).toBe(920);
     });
 
     test("computes base weighted tokens for retrieval invocation", () => {
@@ -138,9 +155,9 @@ describe("effective_tokens", () => {
     });
 
     test("computes base weighted tokens for synthesis invocation", () => {
-      // synthesis: base = (1.0 × 200) + (0.1 × 100) + (4.0 × 250) = 200 + 10 + 1000 = 1210
+      // synthesis: base = (1.0 × max(200-100,0)) + (0.1 × 100) + (4.0 × 250) = 100 + 10 + 1000 = 1110
       const base = computeBaseWeightedTokens(200, 250, 100, 0, 0);
-      expect(base).toBe(1210);
+      expect(base).toBe(1110);
     });
 
     // T-ET-003: Zero-value token classes do not affect the result
@@ -179,14 +196,33 @@ describe("effective_tokens", () => {
       const base = computeBaseWeightedTokens(100, 50, 0, 0, 0);
       expect(base).toBe(600);
     });
+
+    // T-ET-005: Cached/input overlap must not be double-counted
+    test("T-ET-005: uses input minus cached input to avoid double counting", () => {
+      const effectiveInput = Math.max(100 - 80, 0);
+      expect(effectiveInput).toBe(20);
+      const base = computeBaseWeightedTokens(100, 0, 80, 0, 0);
+      expect(base).toBe(28); // 1.0 × max(100-80,0) + 0.1 × 80
+    });
+
+    // T-ET-007: Clamp overlap subtraction when cached exceeds input
+    test("T-ET-007: clamps effective input at zero when cached exceeds input", () => {
+      const base = computeBaseWeightedTokens(50, 0, 80, 0, 0);
+      expect(base).toBe(8); // 1.0 × max(50-80,0) + 0.1 × 80
+    });
+
+    test("clamps effective input to zero when cached equals input", () => {
+      const base = computeBaseWeightedTokens(80, 0, 80, 0, 0);
+      expect(base).toBe(8); // 1.0 × max(80-80,0) + 0.1 × 80
+    });
   });
 
   describe("computeEffectiveTokens", () => {
     // T-ET-002: Single invocation ET equals m × base_weighted_tokens
     test("T-ET-002: ET equals m × base_weighted_tokens", () => {
-      // root: base=1120, m=2.0, ET=2240
+      // root: base=920, m=2.0, ET=1840
       const et = computeEffectiveTokens("model-a", 500, 150, 200, 0, 0);
-      expect(et).toBe(2240);
+      expect(et).toBe(1840);
     });
 
     test("computes ET for retrieval invocation (m=1.0)", () => {
@@ -196,9 +232,9 @@ describe("effective_tokens", () => {
     });
 
     test("computes ET for synthesis invocation (m=2.0)", () => {
-      // synthesis: base=1210, m=2.0, ET=2420
+      // synthesis: base=1110, m=2.0, ET=2220
       const et = computeEffectiveTokens("model-a", 200, 250, 100, 0, 0);
-      expect(et).toBe(2420);
+      expect(et).toBe(2220);
     });
 
     test("returns 0 for zero token inputs", () => {
@@ -236,16 +272,16 @@ describe("effective_tokens", () => {
   describe("Spec Appendix A: Worked Example (T-ET-010, T-ET-011, T-ET-012)", () => {
     // Complete worked example from spec Appendix A.2-A.4
     test("T-ET-010: multi-invocation ET_total equals sum of per-invocation ETs", () => {
-      const rootET = computeEffectiveTokens("model-a", 500, 150, 200, 0, 0); // 2240
+      const rootET = computeEffectiveTokens("model-a", 500, 150, 200, 0, 0); // 1840
       const retrievalET = computeEffectiveTokens("model-b", 300, 100, 0, 0, 0); // 700
-      const synthesisET = computeEffectiveTokens("model-a", 200, 250, 100, 0, 0); // 2420
+      const synthesisET = computeEffectiveTokens("model-a", 200, 250, 100, 0, 0); // 2220
 
-      expect(rootET).toBe(2240);
+      expect(rootET).toBe(1840);
       expect(retrievalET).toBe(700);
-      expect(synthesisET).toBe(2420);
+      expect(synthesisET).toBe(2220);
 
       const totalET = rootET + retrievalET + synthesisET;
-      expect(totalET).toBe(5360);
+      expect(totalET).toBe(4760);
     });
 
     test("T-ET-011: raw_total_tokens equals sum of all raw tokens", () => {
@@ -309,6 +345,152 @@ describe("effective_tokens", () => {
       expect(formatET(999)).toBe("999");
     });
 
+    describe("reduceModelNameToIdentifier", () => {
+      test("returns empty string for null input", () => {
+        expect(reduceModelNameToIdentifier(null)).toBe("");
+      });
+
+      test("returns empty string for undefined input", () => {
+        expect(reduceModelNameToIdentifier(undefined)).toBe("");
+      });
+
+      test("returns empty string for empty string input", () => {
+        expect(reduceModelNameToIdentifier("")).toBe("");
+      });
+
+      test("uses well-known sonnet shortcut", () => {
+        expect(reduceModelNameToIdentifier("claude-sonnet-4.6")).toBe("sonnet46");
+      });
+
+      test("uses well-known gpt shortcut", () => {
+        expect(reduceModelNameToIdentifier("gpt-5.5")).toBe("gpt55");
+      });
+
+      test("uses well-known opus shortcut", () => {
+        expect(reduceModelNameToIdentifier("claude-opus-4-7")).toBe("opus47");
+      });
+
+      test("uses well-known haiku shortcut", () => {
+        expect(reduceModelNameToIdentifier("claude-haiku-4.5")).toBe("haiku45");
+      });
+
+      test("allows short alias model names", () => {
+        expect(reduceModelNameToIdentifier("opus")).toBe("opus");
+        expect(reduceModelNameToIdentifier("sonnet")).toBe("sonnet");
+        expect(reduceModelNameToIdentifier("haiku")).toBe("haiku");
+      });
+
+      test("uses well-known gemini shortcut", () => {
+        expect(reduceModelNameToIdentifier("gemini-2.5-pro")).toBe("gem25");
+      });
+
+      test("handles date-like suffixes deterministically", () => {
+        expect(reduceModelNameToIdentifier("gpt-5-2025-08-07")).toBe("gpt50");
+        expect(reduceModelNameToIdentifier("claude-sonnet-4-20250514")).toBe("sonnet40");
+        expect(reduceModelNameToIdentifier("gpt-4-100")).toBe("gpt40");
+      });
+
+      test("returns deterministic 5-character fallback for unknown models", () => {
+        expect(reduceModelNameToIdentifier("my-custom-engine-v2")).toBe("myc20");
+      });
+    });
+
+    describe("resolveActualModelName", () => {
+      let originalAgentUsagePath;
+
+      beforeEach(() => {
+        if (fs.existsSync(AGENT_USAGE_PATH)) {
+          originalAgentUsagePath = fs.readFileSync(AGENT_USAGE_PATH, "utf8");
+          fs.unlinkSync(AGENT_USAGE_PATH);
+        }
+      });
+
+      afterEach(() => {
+        delete process.env.GH_AW_ENGINE_MODEL;
+        if (originalAgentUsagePath !== undefined) {
+          fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+          fs.writeFileSync(AGENT_USAGE_PATH, originalAgentUsagePath);
+          originalAgentUsagePath = undefined;
+        } else if (fs.existsSync(AGENT_USAGE_PATH)) {
+          fs.unlinkSync(AGENT_USAGE_PATH);
+        }
+      });
+
+      test("returns primary_model from agent_usage.json when present", () => {
+        fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+        fs.writeFileSync(AGENT_USAGE_PATH, JSON.stringify({ primary_model: "claude-sonnet-4.6", effective_tokens: 1000 }) + "\n");
+        process.env.GH_AW_ENGINE_MODEL = "agent";
+        expect(resolveActualModelName()).toBe("claude-sonnet-4.6");
+      });
+
+      test("falls back to GH_AW_ENGINE_MODEL when agent_usage.json has no primary_model", () => {
+        fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+        fs.writeFileSync(AGENT_USAGE_PATH, JSON.stringify({ effective_tokens: 1000 }) + "\n");
+        process.env.GH_AW_ENGINE_MODEL = "claude-sonnet-4.6";
+        expect(resolveActualModelName()).toBe("claude-sonnet-4.6");
+      });
+
+      test("falls back to GH_AW_ENGINE_MODEL when agent_usage.json is absent", () => {
+        process.env.GH_AW_ENGINE_MODEL = "claude-sonnet-4.6";
+        expect(resolveActualModelName()).toBe("claude-sonnet-4.6");
+      });
+
+      test("falls back to GH_AW_ENGINE_MODEL when agent_usage.json contains invalid JSON", () => {
+        fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+        fs.writeFileSync(AGENT_USAGE_PATH, "not valid json");
+        process.env.GH_AW_ENGINE_MODEL = "claude-sonnet-4.6";
+        expect(resolveActualModelName()).toBe("claude-sonnet-4.6");
+      });
+
+      test("returns empty string when neither agent_usage.json nor GH_AW_ENGINE_MODEL is available", () => {
+        delete process.env.GH_AW_ENGINE_MODEL;
+        expect(resolveActualModelName()).toBe("");
+      });
+    });
+
+    describe("getEffectiveTokensSuffix", () => {
+      let originalAgentUsagePath;
+
+      beforeEach(() => {
+        if (fs.existsSync(AGENT_USAGE_PATH)) {
+          originalAgentUsagePath = fs.readFileSync(AGENT_USAGE_PATH, "utf8");
+          fs.unlinkSync(AGENT_USAGE_PATH);
+        }
+      });
+
+      afterEach(() => {
+        delete process.env.GH_AW_EFFECTIVE_TOKENS;
+        delete process.env.GH_AW_ENGINE_MODEL;
+        if (originalAgentUsagePath !== undefined) {
+          fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+          fs.writeFileSync(AGENT_USAGE_PATH, originalAgentUsagePath);
+          originalAgentUsagePath = undefined;
+        } else if (fs.existsSync(AGENT_USAGE_PATH)) {
+          fs.unlinkSync(AGENT_USAGE_PATH);
+        }
+      });
+
+      test("prepends reduced model identifier when model is available via GH_AW_ENGINE_MODEL", () => {
+        process.env.GH_AW_EFFECTIVE_TOKENS = "12500";
+        process.env.GH_AW_ENGINE_MODEL = "claude-sonnet-4.6";
+        expect(getEffectiveTokensSuffix()).toBe(" · sonnet46 12.5K");
+      });
+
+      test("uses actual model from agent_usage.json primary_model, ignoring alias in GH_AW_ENGINE_MODEL", () => {
+        process.env.GH_AW_EFFECTIVE_TOKENS = "12500";
+        process.env.GH_AW_ENGINE_MODEL = "agent";
+        fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+        fs.writeFileSync(AGENT_USAGE_PATH, JSON.stringify({ primary_model: "claude-sonnet-4.6", effective_tokens: 12500 }) + "\n");
+        expect(getEffectiveTokensSuffix()).toBe(" · sonnet46 12.5K");
+      });
+
+      test("falls back to token-only suffix when model is unavailable", () => {
+        process.env.GH_AW_EFFECTIVE_TOKENS = "12500";
+        delete process.env.GH_AW_ENGINE_MODEL;
+        expect(getEffectiveTokensSuffix()).toBe(" · 12.5K");
+      });
+    });
+
     test("formats values in the thousands as K", () => {
       expect(formatET(1000)).toBe("1K");
       expect(formatET(1200)).toBe("1.2K");
@@ -326,6 +508,75 @@ describe("effective_tokens", () => {
     test("omits trailing .0 in K/M format", () => {
       expect(formatET(2000)).toBe("2K");
       expect(formatET(5_000_000)).toBe("5M");
+    });
+  });
+
+  describe("buildETComputationTable", () => {
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    let tmpDir;
+
+    beforeEach(() => {
+      _resetCache();
+      delete process.env.GH_AW_MODEL_MULTIPLIERS;
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "et-table-test-"));
+    });
+
+    afterEach(() => {
+      _resetCache();
+      delete process.env.GH_AW_MODEL_MULTIPLIERS;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it("shows weights-only table when no tokenUsageMarkdown and agent_usage.json is absent", () => {
+      const { buildETComputationTable, AGENT_USAGE_PATH } = require("./effective_tokens.cjs");
+      // Ensure agent_usage.json does not exist
+      if (fs.existsSync(AGENT_USAGE_PATH)) fs.unlinkSync(AGENT_USAGE_PATH);
+      const result = buildETComputationTable("10000000");
+      expect(result).toContain("<details>");
+      expect(result).toContain("</details>");
+      expect(result).toContain("ET computation details");
+      expect(result).toContain("Input");
+      expect(result).toContain("Output");
+      expect(result).toContain("| Token class | Weight |");
+      expect(result).not.toContain("| Token class | Count | Weight | Weighted tokens |");
+    });
+
+    it("shows aggregated weighted table when agent_usage.json is present and no tokenUsageMarkdown", () => {
+      const { buildETComputationTable, AGENT_USAGE_PATH } = require("./effective_tokens.cjs");
+      const origContent = fs.existsSync(AGENT_USAGE_PATH) ? fs.readFileSync(AGENT_USAGE_PATH, "utf8") : null;
+      const usage = { input_tokens: 600000, output_tokens: 10000, cache_read_tokens: 500000, cache_write_tokens: 5000, effective_tokens: 200000 };
+      fs.mkdirSync(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+      fs.writeFileSync(AGENT_USAGE_PATH, JSON.stringify(usage));
+      try {
+        const result = buildETComputationTable("200000");
+        expect(result).toContain("Input (minus cached)");
+        expect(result).toContain("100,000");
+        expect(result).toContain("10,000");
+        expect(result).toContain("500,000");
+        expect(result).toContain("5,000");
+        expect(result).toContain("Base weighted");
+      } finally {
+        if (origContent !== null) {
+          fs.writeFileSync(AGENT_USAGE_PATH, origContent);
+        } else if (fs.existsSync(AGENT_USAGE_PATH)) {
+          fs.unlinkSync(AGENT_USAGE_PATH);
+        }
+      }
+    });
+
+    it("uses tokenUsageMarkdown directly when provided, ignoring agent_usage.json", () => {
+      const { buildETComputationTable } = require("./effective_tokens.cjs");
+      const mockTable = "| Model | Input |\n|-------|------:|\n| claude-sonnet-4.5 | 100,000 |";
+      const result = buildETComputationTable("200000", mockTable);
+      expect(result).toContain("<details>");
+      expect(result).toContain("ET computation details");
+      expect(result).toContain("claude-sonnet-4.5");
+      expect(result).toContain("100,000");
+      // Should not include the fallback aggregated table headers
+      expect(result).not.toContain("Token class");
+      expect(result).not.toContain("Weighted tokens");
     });
   });
 });

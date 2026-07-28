@@ -465,27 +465,6 @@ jobs:
 
 // TestExtractWorkflowCallInputsFromParsed tests the parsing of workflow_call inputs
 // from an already-parsed workflow map
-func TestExtractWorkflowCallInputsFromParsed(t *testing.T) {
-	workflow := map[string]any{
-		"on": map[string]any{
-			"workflow_call": map[string]any{
-				"inputs": map[string]any{
-					"payload": map[string]any{
-						"type":     "string",
-						"required": false,
-					},
-				},
-			},
-		},
-	}
-
-	inputs := extractWorkflowCallInputsFromParsed(workflow)
-	assert.Contains(t, inputs, "payload", "Should extract payload input")
-
-	payloadInput, ok := inputs["payload"].(map[string]any)
-	require.True(t, ok, "payload input should be a map")
-	assert.Equal(t, "string", payloadInput["type"], "payload should be string type")
-}
 
 // TestCallWorkflowConfig_WithGeneratedYAML tests that the compiled YAML for a gateway workflow
 // includes the expected call-workflow fan-out jobs structure
@@ -580,10 +559,6 @@ Analyse the issue and determine which worker to run.
 	assert.Contains(t, yamlOutput, "call_workflow_payload", "Should reference call_workflow_payload")
 
 	// Verify if conditions
-	assert.True(t, strings.Contains(yamlOutput, "call_workflow_name == 'worker-a'") ||
-		strings.Contains(yamlOutput, "call_workflow_name == \"worker-a\""),
-		"Should contain if condition for worker-a")
-	assert.True(t, strings.Contains(yamlOutput, "call_workflow_name == 'worker-b'") ||
-		strings.Contains(yamlOutput, "call_workflow_name == \"worker-b\""),
-		"Should contain if condition for worker-b")
+	assert.Regexp(t, `call_workflow_name == ['"]worker-a['"]`, yamlOutput, "Should contain if condition for worker-a")
+	assert.Regexp(t, `call_workflow_name == ['"]worker-b['"]`, yamlOutput, "Should contain if condition for worker-b")
 }

@@ -1,4 +1,5 @@
 ---
+emoji: "🔧"
 description: Repair safe Dependabot PR failures locally inside a product repository.
 on:
   pull_request:
@@ -7,7 +8,7 @@ on:
 permissions: read-all
 
 imports:
-  - shared/observability-otlp.md
+  - shared/otlp.md
 tools:
   github:
     toolsets: [default]

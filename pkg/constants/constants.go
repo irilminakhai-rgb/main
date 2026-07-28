@@ -1,6 +1,8 @@
 package constants
 
 import (
+	"io/fs"
+	"os"
 	"path/filepath"
 	"time"
 )
@@ -68,6 +70,28 @@ const MaxExpressionLineLength LineLength = 120
 // ExpressionBreakThreshold is the threshold for breaking long lines at logical points.
 const ExpressionBreakThreshold LineLength = 100
 
+// File-permission policy for files and directories written by gh-aw.
+const (
+	// FilePermSensitive is owner-only read/write (0o600). Use for files that may
+	// contain secrets, credentials, downloaded remote content, or audit/log output.
+	FilePermSensitive fs.FileMode = 0o600
+
+	// FilePermPublic is owner read/write + world read (0o644). Use for files that
+	// are intentionally world-readable (e.g. generated files for inspection).
+	FilePermPublic fs.FileMode = 0o644
+
+	// FilePermExecutable is owner/group/world executable (0o755). Use for generated
+	// scripts or binaries that must be executed.
+	FilePermExecutable fs.FileMode = 0o755
+
+	// DirPermSensitive is owner+group access (0o750). Use for directories that
+	// contain sensitive files.
+	DirPermSensitive fs.FileMode = 0o750
+
+	// DirPermPublic is standard non-sensitive directory access (0o755).
+	DirPermPublic fs.FileMode = 0o755
+)
+
 // Network port constants
 //
 // These constants define standard network port values used throughout the codebase
@@ -103,12 +127,20 @@ const (
 
 	// GeminiLLMGatewayPort is the port for the Gemini LLM gateway
 	GeminiLLMGatewayPort = 10003
+
+	// AntigravityLLMGatewayPort is the port for the Antigravity LLM gateway.
+	// Aliased to GeminiLLMGatewayPort because the two share the same port value.
+	AntigravityLLMGatewayPort = GeminiLLMGatewayPort
 )
 
 // DefaultGitHubLockdown is the default value for the GitHub MCP server lockdown setting.
 // Lockdown mode restricts the GitHub MCP server to the triggering repository only.
 // Defaults to false (lockdown disabled).
 const DefaultGitHubLockdown = false
+
+// OTELSentryEndpointSecretName is the well-known secret name used by shared OTLP
+// workflow imports for Sentry endpoint configuration.
+const OTELSentryEndpointSecretName = "GH_AW_OTEL_SENTRY_ENDPOINT"
 
 // AWF (Agentic Workflow Firewall) constants
 
@@ -228,8 +260,14 @@ const DefaultToolTimeout = 60 * time.Second
 // DefaultMCPStartupTimeout is the default timeout for MCP server startup
 const DefaultMCPStartupTimeout = 120 * time.Second
 
+// DefaultHTTPClientTimeout is the default timeout for internal HTTP clients
+const DefaultHTTPClientTimeout = 30 * time.Second
+
 // DefaultMaxEffectiveTokens is the default ET budget enforced by the AWF API proxy.
-const DefaultMaxEffectiveTokens int64 = 10000000
+const DefaultMaxEffectiveTokens int64 = 25000000
+
+// DefaultMaxRuns is the default AWF invocation cap enforced by the AWF API proxy.
+const DefaultMaxRuns = 500
 
 // MCPSessionTimeoutMin is the minimum allowed value for engine.mcp.session-timeout (5 minutes).
 const MCPSessionTimeoutMin = 5 * time.Minute
@@ -305,8 +343,14 @@ var SharedWorkflowForbiddenFields = []string{
 	"tracker-id",      // Tracker ID
 }
 
+// GetWorkflowDir returns the workflows directory path.
+// Always uses forward slashes, which are required for git/GitHub paths.
+// GH_AW_WORKFLOWS_DIR overrides the default; any OS-specific separators are normalized.
 func GetWorkflowDir() string {
-	return filepath.Join(".github", "workflows")
+	if dir := os.Getenv("GH_AW_WORKFLOWS_DIR"); dir != "" {
+		return filepath.ToSlash(dir)
+	}
+	return ".github/workflows"
 }
 
 // MaxSymlinkDepth limits recursive symlink resolution when fetching remote files.

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/goccy/go-yaml"
 )
 
@@ -24,6 +26,11 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 
 	if len(config.Workflows) == 0 {
 		return errors.New("dispatch-workflow: must specify at least one workflow in the list\n\nExample configuration in workflow frontmatter:\nsafe-outputs:\n  dispatch-workflow:\n    workflows: [workflow-name-1, workflow-name-2]\n\nWorkflow names should match the filename without the .md extension")
+	}
+
+	if c.shouldSkipLocalDispatchWorkflowValidation(config.TargetRepoSlug) {
+		dispatchWorkflowValidationLog.Printf("Skipping local dispatch-workflow validation because target-repo is cross-repo: %q", config.TargetRepoSlug)
+		return nil
 	}
 
 	currentWorkflowName := getCurrentWorkflowName(workflowPath)
@@ -52,8 +59,8 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 			currentDir := filepath.Dir(workflowPath)
 			githubDir := filepath.Dir(currentDir)
 			repoRoot := filepath.Dir(githubDir)
-			workflowsDir := filepath.Join(repoRoot, ".github", "workflows")
-			notFoundErr := fmt.Errorf("dispatch-workflow: workflow '%s' not found in %s\n\nChecked for: %s.md, %s.lock.yml, %s.yml\n\nTo fix:\n1. Verify the workflow file exists in .github/workflows/\n2. Ensure the filename matches exactly (case-sensitive)\n3. Use the filename without extension in your configuration", workflowName, workflowsDir, workflowName, workflowName, workflowName)
+			workflowsDir := filepath.Join(repoRoot, constants.GetWorkflowDir())
+			notFoundErr := fmt.Errorf("dispatch-workflow: workflow '%s' not found in %s\n\nChecked for: %s.md, %s.lock.yml, %s.yml\n\nTo fix:\n1. Verify the workflow file exists in %s/\n2. Ensure the filename matches exactly (case-sensitive)\n3. Use the filename without extension in your configuration", workflowName, workflowsDir, workflowName, workflowName, workflowName, workflowsDir)
 			if returnErr := collector.Add(notFoundErr); returnErr != nil {
 				return returnErr
 			}
@@ -138,40 +145,53 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 	return collector.FormattedError("dispatch-workflow")
 }
 
+func (c *Compiler) shouldSkipLocalDispatchWorkflowValidation(targetRepoSlug string) bool {
+	trimmed := strings.TrimSpace(targetRepoSlug)
+	if trimmed == "" {
+		return false
+	}
+
+	normalized := strings.ReplaceAll(trimmed, " ", "")
+	if normalized == "${{github.repository}}" {
+		return false
+	}
+
+	if strings.Contains(normalized, "${{") || strings.Contains(normalized, "}}") {
+		return false
+	}
+
+	targetOwner, targetRepo, ok := parseRepoSlugLiteral(trimmed)
+	if !ok {
+		return false
+	}
+
+	currentOwner, currentRepo, ok := parseRepoSlugLiteral(strings.TrimSpace(c.GetRepositorySlug()))
+	if ok && strings.EqualFold(targetOwner, currentOwner) && strings.EqualFold(targetRepo, currentRepo) {
+		return false
+	}
+
+	return true
+}
+
+func parseRepoSlugLiteral(slug string) (string, string, bool) {
+	// Reject any whitespace to keep target-repo parsing strict and unambiguous.
+	if slug == "" || strings.ContainsAny(slug, " \t\r\n") {
+		return "", "", false
+	}
+
+	owner, repo, found := strings.Cut(slug, "/")
+	if !found || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return "", "", false
+	}
+
+	return owner, repo, true
+}
+
 // extractWorkflowDispatchInputs parses a workflow file and extracts the workflow_dispatch inputs schema
 // Returns a map of input definitions that can be used to generate MCP tool schemas
 func extractWorkflowDispatchInputs(workflowPath string) (map[string]any, error) {
 	dispatchWorkflowValidationLog.Printf("Extracting workflow_dispatch inputs from: %s", workflowPath)
-	workflow, err := readWorkflowYAML(workflowPath)
-	if err != nil {
-		return nil, err
-	}
-
-	onSection, hasOn := workflow["on"]
-	if !hasOn {
-		return make(map[string]any), nil
-	}
-	onMap, ok := onSection.(map[string]any)
-	if !ok {
-		return make(map[string]any), nil
-	}
-	workflowDispatch, hasWorkflowDispatch := onMap["workflow_dispatch"]
-	if !hasWorkflowDispatch {
-		return make(map[string]any), nil
-	}
-	workflowDispatchMap, ok := workflowDispatch.(map[string]any)
-	if !ok {
-		return make(map[string]any), nil
-	}
-	inputs, hasInputs := workflowDispatchMap["inputs"]
-	if !hasInputs {
-		return make(map[string]any), nil
-	}
-	inputsMap, ok := inputs.(map[string]any)
-	if !ok {
-		return make(map[string]any), nil
-	}
-	return inputsMap, nil
+	return extractInputsFromYAML(workflowPath, "workflow_dispatch")
 }
 
 // containsWorkflowDispatch reports whether the given 'on:' section value includes
